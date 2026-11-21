@@ -46,7 +46,7 @@ pip install -r requirements-dev.txt
 
 O `main.py` inicia o `EnhancedMarketBot`. O orquestrador recebe negociações via WebSocket, processa as janelas com o pipeline de dados e o analisador de fluxo e consulta o livro de ofertas da Binance Futures. Os resultados alimentam os eventos e a camada de IA.
 
-Nesta primeira etapa, o `OrderBookAnalyzer` usa a extensão em `rust/` para calcular o VWAP e a distância média ponderada em relação ao melhor preço de cada lado do livro. O evento continua expondo os resultados em `advanced_metrics.microstructure`. Ao iniciar o robô em um ambiente sem a extensão, o analisador usa a implementação Python.
+A extensão em `rust/` acelera os cálculos de VWAP e distância média no livro de ofertas e agrupa por preço os trades do mapa de liquidez. O Python formata os resultados em `advanced_metrics.microstructure` e `liquidity_heatmap`, respectivamente. Quando a extensão está indisponível, o bot usa as implementações Python.
 
 Após instalar as dependências Python, compile a extensão no mesmo ambiente virtual usado pelo robô. O build requer Python 3.11 ou superior e uma toolchain Rust estável disponível no `PATH`. [Instalação do Rust](https://rust-lang.org/tools/install/)
 
@@ -61,6 +61,10 @@ $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
 ```
 
 Em Linux ou macOS, ative o ambiente virtual e use `python -m pip install ./rust`. Após editar o código Rust, reinstale a extensão no mesmo ambiente. A imagem usada pelo Docker Compose já inclui a extensão ao executar `docker compose build`.
+
+### Benchmark do mapa de liquidez
+
+Com a extensão e as dependências de desenvolvimento instaladas, execute `python -m scripts.benchmarks.benchmark_market_window` a partir da raiz. O benchmark reproduz 1.500 trades sintéticos em três janelas e alterna o agrupamento Python e Rust sobre os mesmos dados. Ele mede os tempos de ingestão, do agrupamento, do livro de ofertas e do processamento das janelas. Os snapshots do livro usam dados locais e o benchmark compara o conteúdo de `liquidity_heatmap` em cada janela.
 
 ## MarketOrchestrator
 

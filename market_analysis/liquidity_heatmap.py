@@ -1,11 +1,18 @@
 # liquidity_heatmap.py v2.1.0 - CORREÇÃO DE TIMESTAMPS
 
 from __future__ import annotations
-import numpy as np
-from collections import deque
-from typing import Dict, List, Tuple, Any, Optional
+
 import logging
 import time
+from collections import deque
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+
+try:
+    from robo_sistema_binance_native import liquidity_heatmap_groups as _rust_heatmap_groups
+except ImportError:
+    _rust_heatmap_groups = None
 
 
 def _now_ms() -> int:
@@ -126,26 +133,112 @@ class LiquidityHeatmap:
                 self.clusters = []
                 return
 
-            # Ordena trades por preço
-            idx = sorted(range(len(prices)), key=lambda i: prices[i])
-            sorted_prices = [prices[i] for i in idx]
-            sorted_volumes = [volumes[i] for i in idx]
-            sorted_sides = [sides[i] for i in idx]
-            sorted_timestamps = [timestamps[i] for i in idx]
+            clusters = self._cluster_trades(prices, volumes, sides, timestamps)
 
-            clusters: List[Dict[str, Any]] = []
-            current: Optional[Dict[str, Any]] = None
+            # Ordena clusters por volume total (desc) e recência (desc)
+            clusters.sort(key=lambda c: (c["total_volume"], c["last_seen_ms"]), reverse=True)
+            self.clusters = clusters
 
-            for i in range(len(sorted_prices)):
-                price = float(sorted_prices[i])
-                volume = float(sorted_volumes[i])
-                side = _norm_side(sorted_sides[i])
-                ts = int(sorted_timestamps[i])
+        except Exception as e:
+            logging.error(f"Erro ao atualizar clusters de liquidez: {e}")
+            self.clusters = []
 
-                if current is None:
+    def _cluster_trades(
+        self,
+        prices: List[float],
+        volumes: List[float],
+        sides: List[str],
+        timestamps: List[int],
+    ) -> List[Dict[str, Any]]:
+        if _rust_heatmap_groups is not None:
+            try:
+                groups = _rust_heatmap_groups(
+                    prices,
+                    volumes,
+                    sides,
+                    timestamps,
+                    self.cluster_threshold_pct,
+                    max(1, self.min_trades_per_cluster),
+                )
+            except (TypeError, ValueError, OverflowError):
+                # Dados inseridos diretamente nas deques podem exigir a conversão Python.
+                pass
+            else:
+                return [
+                    self._finalize_cluster(
+                        {
+                            "prices": group_prices,
+                            "volumes": group_volumes,
+                            "timestamps": group_timestamps,
+                            "buy_volume": buy_volume,
+                            "sell_volume": sell_volume,
+                        }
+                    )
+                    for group_prices, group_volumes, group_timestamps, buy_volume, sell_volume in groups
+                ]
+
+        # Ordena trades por preço
+        idx = sorted(range(len(prices)), key=lambda i: prices[i])
+        sorted_prices = [prices[i] for i in idx]
+        sorted_volumes = [volumes[i] for i in idx]
+        sorted_sides = [sides[i] for i in idx]
+        sorted_timestamps = [timestamps[i] for i in idx]
+
+        clusters: List[Dict[str, Any]] = []
+        current: Optional[Dict[str, Any]] = None
+
+        for i in range(len(sorted_prices)):
+            price = float(sorted_prices[i])
+            volume = float(sorted_volumes[i])
+            side = _norm_side(sorted_sides[i])
+            ts = int(sorted_timestamps[i])
+
+            if current is None:
+                # Inicia novo cluster
+                # H3: price_sum/price_count sustentam o centro em O(1);
+                # `prices` mantida para low/high/finalização (semântica intacta).
+                current = {
+                    "prices": [price],
+                    "volumes": [volume],
+                    "sides": [side],
+                    "timestamps": [ts],
+                    "buy_volume": volume if side == "buy" else 0.0,
+                    "sell_volume": volume if side == "sell" else 0.0,
+                    "first_seen_ms": ts,
+                    "last_seen_ms": ts,
+                    "price_sum": float(price),
+                    "price_count": 1,
+                }
+            else:
+                # Verifica se o preço atual está dentro do threshold do cluster (baseado no centro corrente)
+                # H3: centro incremental O(1); equivale a mean(prices) a menos de
+                # erro de arredondamento (~1e-12 relativo << threshold ~1e2 USD).
+                center = current["price_sum"] / current["price_count"]
+                price_threshold = max(0.01, center * self.cluster_threshold_pct)
+                if abs(price - center) <= price_threshold:
+                    # Agrega no cluster atual
+                    current["prices"].append(price)
+                    current["volumes"].append(volume)
+                    current["sides"].append(side)
+                    current["timestamps"].append(ts)
+                    current["price_sum"] += float(price)
+                    current["price_count"] += 1
+                    if side == "buy":
+                        current["buy_volume"] += volume
+                    else:
+                        current["sell_volume"] += volume
+
+                    # 🆕 CORREÇÃO CRÍTICA: Atualizar first_seen e last_seen corretamente
+                    # Como os trades estão ordenados por PREÇO (não timestamp),
+                    # precisamos verificar min/max
+                    current["first_seen_ms"] = min(current["first_seen_ms"], ts)
+                    current["last_seen_ms"] = max(current["last_seen_ms"], ts)
+
+                else:
+                    # Finaliza cluster atual se tiver trades suficientes
+                    if len(current["prices"]) >= self.min_trades_per_cluster:
+                        clusters.append(self._finalize_cluster(current))
                     # Inicia novo cluster
-                    # H3: price_sum/price_count sustentam o centro em O(1);
-                    # `prices` mantida para low/high/finalização (semântica intacta).
                     current = {
                         "prices": [price],
                         "volumes": [volume],
@@ -158,60 +251,11 @@ class LiquidityHeatmap:
                         "price_sum": float(price),
                         "price_count": 1,
                     }
-                else:
-                    # Verifica se o preço atual está dentro do threshold do cluster (baseado no centro corrente)
-                    # H3: centro incremental O(1); equivale a mean(prices) a menos de
-                    # erro de arredondamento (~1e-12 relativo << threshold ~1e2 USD).
-                    center = current["price_sum"] / current["price_count"]
-                    price_threshold = max(0.01, center * self.cluster_threshold_pct)
-                    if abs(price - center) <= price_threshold:
-                        # Agrega no cluster atual
-                        current["prices"].append(price)
-                        current["volumes"].append(volume)
-                        current["sides"].append(side)
-                        current["timestamps"].append(ts)
-                        current["price_sum"] += float(price)
-                        current["price_count"] += 1
-                        if side == "buy":
-                            current["buy_volume"] += volume
-                        else:
-                            current["sell_volume"] += volume
-                        
-                        # 🆕 CORREÇÃO CRÍTICA: Atualizar first_seen e last_seen corretamente
-                        # Como os trades estão ordenados por PREÇO (não timestamp),
-                        # precisamos verificar min/max
-                        current["first_seen_ms"] = min(current["first_seen_ms"], ts)
-                        current["last_seen_ms"] = max(current["last_seen_ms"], ts)
-                        
-                    else:
-                        # Finaliza cluster atual se tiver trades suficientes
-                        if len(current["prices"]) >= self.min_trades_per_cluster:
-                            clusters.append(self._finalize_cluster(current))
-                        # Inicia novo cluster
-                        current = {
-                            "prices": [price],
-                            "volumes": [volume],
-                            "sides": [side],
-                            "timestamps": [ts],
-                            "buy_volume": volume if side == "buy" else 0.0,
-                            "sell_volume": volume if side == "sell" else 0.0,
-                            "first_seen_ms": ts,
-                            "last_seen_ms": ts,
-                            "price_sum": float(price),
-                            "price_count": 1,
-                        }
 
-            # Finaliza último cluster
-            if current and len(current["prices"]) >= self.min_trades_per_cluster:
-                clusters.append(self._finalize_cluster(current))
-
-            # Ordena clusters por volume total (desc) e recência (desc)
-            clusters.sort(key=lambda c: (c["total_volume"], c["last_seen_ms"]), reverse=True)
-            self.clusters = clusters
-
-        except Exception as e:
-            logging.error(f"Erro ao atualizar clusters de liquidez: {e}")
-            self.clusters = []
+        # Finaliza último cluster
+        if current and len(current["prices"]) >= self.min_trades_per_cluster:
+            clusters.append(self._finalize_cluster(current))
+        return clusters
 
     def _finalize_cluster(self, raw: Dict[str, Any]) -> Dict[str, Any]:
         """

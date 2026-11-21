@@ -2,6 +2,8 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyFloat, PyList, PyTuple};
 
+mod liquidity_heatmap;
+
 type MicrostructureMetrics = (Option<f64>, Option<f64>, Option<f64>, Option<f64>);
 
 fn side_metrics(
@@ -63,5 +65,9 @@ fn orderbook_microstructure(
 
 #[pymodule]
 fn robo_sistema_binance_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_function(wrap_pyfunction!(orderbook_microstructure, module)?)
+    module.add_function(wrap_pyfunction!(orderbook_microstructure, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        liquidity_heatmap::liquidity_heatmap_groups,
+        module
+    )?)
 }
