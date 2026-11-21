@@ -1,5 +1,5 @@
-# Usar imagem oficial Python leve
-FROM python:3.12-slim
+FROM rust:1-slim-bookworm AS rust-toolchain
+FROM python:3.12-slim AS base
 
 # Definir variáveis de ambiente para Python
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -16,6 +16,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     && rm -rf /var/lib/apt/lists/*
 
+FROM base AS rust-wheel
+RUN apt-get update && apt-get install -y --no-install-recommends libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+ENV CARGO_HOME=/usr/local/cargo \
+    RUSTUP_HOME=/usr/local/rustup \
+    PATH=/usr/local/cargo/bin:$PATH
+COPY --from=rust-toolchain /usr/local/cargo/bin/ /usr/local/cargo/bin/
+COPY --from=rust-toolchain /usr/local/rustup/ /usr/local/rustup/
+COPY rust/ /build/rust/
+RUN python -m pip wheel --no-cache-dir --no-deps --wheel-dir /wheels /build/rust
+
+FROM base
+
 # Configurar diretório de trabalho
 WORKDIR /app
 
@@ -30,6 +43,10 @@ COPY requirements.txt .
 # Instalar dependências Python
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
+
+COPY --from=rust-wheel /wheels/ /tmp/rust-wheels/
+RUN python -m pip install --no-cache-dir /tmp/rust-wheels/*.whl && \
+    rm -rf /tmp/rust-wheels
 
 # Instalar playwright browsers se necessário (comentado se não for crítico para produção)
 # RUN playwright install chromium --with-deps

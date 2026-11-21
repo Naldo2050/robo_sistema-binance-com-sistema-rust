@@ -1,4 +1,4 @@
-# Robo Sistema Binance API
+# Robô Sistema Binance com Sistema Rust
 
 Um bot para análise de dados de mercado da Binance com suporte a análise de IA.
 
@@ -41,6 +41,26 @@ pip install openai        # Para OpenAI (opcional)
 # Dependências de desenvolvimento (tests/linters)
 pip install -r requirements-dev.txt
 ```
+
+## Processamento em Rust
+
+O `main.py` inicia o `EnhancedMarketBot`. O orquestrador recebe negociações via WebSocket, processa as janelas com o pipeline de dados e o analisador de fluxo e consulta o livro de ofertas da Binance Futures. Os resultados alimentam os eventos e a camada de IA.
+
+Nesta primeira etapa, o `OrderBookAnalyzer` usa a extensão em `rust/` para calcular o VWAP e a distância média ponderada em relação ao melhor preço de cada lado do livro. O evento continua expondo os resultados em `advanced_metrics.microstructure`. Ao iniciar o robô em um ambiente sem a extensão, o analisador usa a implementação Python.
+
+Após instalar as dependências Python, compile a extensão no mesmo ambiente virtual usado pelo robô. O build requer Python 3.11 ou superior e uma toolchain Rust estável disponível no `PATH`. [Instalação do Rust](https://rust-lang.org/tools/install/)
+
+No Windows, a toolchain Rust MSVC usa as ferramentas C++ do Visual Studio. Para Rust GNU, inclua no `PATH` a pasta de binários do MinGW-w64 que contém `dlltool.exe` e `as.exe`.
+
+Com o ambiente virtual em `.venv`, compile e verifique o import pelo PowerShell.
+
+```powershell
+$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
+.\.venv\Scripts\python.exe -m pip install .\rust
+.\.venv\Scripts\python.exe -c "import robo_sistema_binance_native; print(robo_sistema_binance_native.__file__)"
+```
+
+Em Linux ou macOS, ative o ambiente virtual e use `python -m pip install ./rust`. Após editar o código Rust, reinstale a extensão no mesmo ambiente. A imagem usada pelo Docker Compose já inclui a extensão ao executar `docker compose build`.
 
 ## MarketOrchestrator
 

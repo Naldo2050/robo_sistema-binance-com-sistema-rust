@@ -1,0 +1,12 @@
+[package]
+name = "robo-sistema-binance-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "robo_sistema_binance_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = "0.29"

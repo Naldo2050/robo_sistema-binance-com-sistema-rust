@@ -70,6 +70,11 @@ except Exception:
 from monitoring.time_manager import TimeManager
 from orderbook_core.protocols import TimeManagerProtocol
 
+try:
+    from robo_sistema_binance_native import orderbook_microstructure as _rust_microstructure
+except ImportError:
+    _rust_microstructure = None
+
 
 def iceberg_detection_confirmed() -> bool:
     """Gate canônico P0-C: iceberg pode ser afirmado como confirmado?
@@ -1658,40 +1663,53 @@ class OrderBookAnalyzer:
         mid = (best_bid + best_ask) / 2.0 if best_bid > 0 and best_ask > 0 else None
         spread_bps = ((best_ask - best_bid) / mid) * 10000.0 if mid and mid > 0 else None
 
-        def vwap(levels: List[Tuple[float, float]]) -> Optional[float]:
-            qty = 0.0
-            numer = 0.0
-            for p, q in levels:
-                if p > 0 and q > 0:
-                    qty += q
-                    numer += p * q
-            return (numer / qty) if qty > 0 else None
+        metrics = None
+        if _rust_microstructure is not None:
+            try:
+                metrics = _rust_microstructure(b, a, best_bid, best_ask)
+            except (TypeError, ValueError):
+                # Chamadores legados podem fornecer níveis sem a normalização do snapshot.
+                pass
 
-        def avg_distance_bps(levels: List[Tuple[float, float]], ref: float, side: str) -> Optional[float]:
-            if ref <= 0:
-                return None
-            total = 0.0
-            numer = 0.0
-            for p, q in levels:
-                if p <= 0 or q <= 0:
-                    continue
-                notional = p * q
-                dist_bps = ((ref - p) / ref) * 10000.0 if side == "bid" else ((p - ref) / ref) * 10000.0
-                numer += dist_bps * notional
-                total += notional
-            return (numer / total) if total > 0 else None
-
-        vwap_bid = vwap(b)
-        vwap_ask = vwap(a)
+        if metrics is None:
+            vwap_bid, bid_distance = self._python_microstructure_side(b, best_bid, is_bid=True)
+            vwap_ask, ask_distance = self._python_microstructure_side(a, best_ask, is_bid=False)
+        else:
+            vwap_bid, vwap_ask, bid_distance, ask_distance = metrics
 
         return {
             "mid": mid,
             "spread_bps": round(spread_bps, 4) if spread_bps is not None else None,
             "vwap_bid_topn": round(vwap_bid, 8) if vwap_bid is not None else None,
             "vwap_ask_topn": round(vwap_ask, 8) if vwap_ask is not None else None,
-            "bid_avg_distance_bps_topn": round(avg_distance_bps(b, best_bid, "bid"), 4),
-            "ask_avg_distance_bps_topn": round(avg_distance_bps(a, best_ask, "ask"), 4),
+            "bid_avg_distance_bps_topn": round(bid_distance, 4),
+            "ask_avg_distance_bps_topn": round(ask_distance, 4),
         }
+
+    @staticmethod
+    def _python_microstructure_side(
+        levels: List[Tuple[float, float]], ref: float, *, is_bid: bool
+    ) -> Tuple[Optional[float], Optional[float]]:
+        qty = 0.0
+        value = 0.0
+        for p, q in levels:
+            if p > 0 and q > 0:
+                qty += q
+                value += p * q
+        vwap = value / qty if qty > 0 else None
+
+        if ref <= 0:
+            return vwap, None
+        total = 0.0
+        weighted_distance = 0.0
+        for p, q in levels:
+            if p <= 0 or q <= 0:
+                continue
+            notional = p * q
+            distance = ref - p if is_bid else p - ref
+            weighted_distance += ((distance / ref) * 10000.0) * notional
+            total += notional
+        return vwap, weighted_distance / total if total > 0 else None
 
     # ===== PATCH 11: Anomaly detection =====
     def _detect_anomalies(

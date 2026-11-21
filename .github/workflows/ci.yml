@@ -48,6 +48,36 @@ jobs:
       - name: Run benchmark
         run: pytest tests/benchmark/ --no-cov --timeout=60
 
+  test-rust:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: windows-latest
+            python-version: "3.12"
+    runs-on: ${{ matrix.os }}
+    env:
+      LOAD_DOTENV: "0"
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - run: cargo fmt --manifest-path rust/Cargo.toml -- --check
+      - run: cargo clippy --manifest-path rust/Cargo.toml --locked -- -D warnings
+      - run: python -m pip install -r requirements.txt -r requirements-dev.txt ./rust
+      - run: python -c "import robo_sistema_binance_native"
+      - run: python -m pytest tests/unit/test_orderbook_rust_microstructure.py --no-cov
+      - name: Verify extension in Docker image
+        if: runner.os == 'Linux'
+        run: |
+          docker build -t robo-sistema-binance-rust-ci .
+          docker run --rm robo-sistema-binance-rust-ci python -c "import robo_sistema_binance_native"
+
   test-integration:
     # Integration tests may call external APIs — run only on push (never on PR).
     if: github.event_name == 'push'
