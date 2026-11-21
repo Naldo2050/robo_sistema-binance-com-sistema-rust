@@ -69,5 +69,9 @@ fn robo_sistema_binance_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(
         liquidity_heatmap::liquidity_heatmap_groups,
         module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        liquidity_heatmap::liquidity_heatmap_group_buffers,
+        module
     )?)
 }

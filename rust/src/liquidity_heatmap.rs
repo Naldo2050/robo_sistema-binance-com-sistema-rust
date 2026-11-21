@@ -1,6 +1,6 @@
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyFloat, PyInt, PyList, PyString};
+use pyo3::types::{PyBytes, PyFloat, PyInt, PyList, PyString};
 
 struct Trade {
     price: f64,
@@ -10,6 +10,7 @@ struct Trade {
 }
 
 type RawGroup = (Vec<f64>, Vec<f64>, Vec<i64>, f64, f64);
+type GroupBuffer<'py> = (Bound<'py, PyBytes>, usize, f64, f64);
 
 fn collect_group(trades: &[Trade]) -> RawGroup {
     let mut prices = Vec::with_capacity(trades.len());
@@ -31,15 +32,12 @@ fn collect_group(trades: &[Trade]) -> RawGroup {
     (prices, volumes, timestamps, buy_volume, sell_volume)
 }
 
-#[pyfunction]
-pub(crate) fn liquidity_heatmap_groups(
+fn collect_trades(
     prices: &Bound<'_, PyList>,
     volumes: &Bound<'_, PyList>,
     sides: &Bound<'_, PyList>,
     timestamps: &Bound<'_, PyList>,
-    threshold_pct: f64,
-    min_trades: usize,
-) -> PyResult<Vec<RawGroup>> {
+) -> PyResult<Vec<Trade>> {
     let count = prices.len();
     if volumes.len() != count || sides.len() != count || timestamps.len() != count {
         return Err(PyValueError::new_err(
@@ -74,7 +72,15 @@ pub(crate) fn liquidity_heatmap_groups(
             timestamp,
         });
     }
+    Ok(trades)
+}
 
+fn group_trades<T>(
+    trades: &mut [Trade],
+    threshold_pct: f64,
+    min_trades: usize,
+    mut make_group: impl FnMut(&[Trade]) -> PyResult<T>,
+) -> PyResult<Vec<T>> {
     // Stable sorting preserves the accumulation order at equal prices.
     trades.sort_by(|a, b| a.price.total_cmp(&b.price));
     let mut groups = Vec::new();
@@ -91,14 +97,72 @@ pub(crate) fn liquidity_heatmap_groups(
             price_sum += trade.price;
         } else {
             if index - start >= min_trades {
-                groups.push(collect_group(&trades[start..index]));
+                groups.push(make_group(&trades[start..index])?);
             }
             start = index;
             price_sum = trade.price;
         }
     }
-    if count - start >= min_trades {
-        groups.push(collect_group(&trades[start..]));
+    if trades.len() - start >= min_trades {
+        groups.push(make_group(&trades[start..])?);
     }
     Ok(groups)
+}
+
+#[pyfunction]
+pub(crate) fn liquidity_heatmap_groups(
+    prices: &Bound<'_, PyList>,
+    volumes: &Bound<'_, PyList>,
+    sides: &Bound<'_, PyList>,
+    timestamps: &Bound<'_, PyList>,
+    threshold_pct: f64,
+    min_trades: usize,
+) -> PyResult<Vec<RawGroup>> {
+    let mut trades = collect_trades(prices, volumes, sides, timestamps)?;
+    group_trades(&mut trades, threshold_pct, min_trades, |group| {
+        Ok(collect_group(group))
+    })
+}
+
+fn pack_group<'py>(py: Python<'py>, trades: &[Trade]) -> PyResult<GroupBuffer<'py>> {
+    const VALUE_BYTES: usize = std::mem::size_of::<f64>();
+    let column_bytes = trades.len() * VALUE_BYTES;
+    let mut buy_volume = 0.0;
+    let mut sell_volume = 0.0;
+
+    // Three contiguous columns in native byte order: f64 prices, f64 volumes, i64 timestamps.
+    let data = PyBytes::new_with(py, 3 * column_bytes, |output| {
+        let (prices, tail) = output.split_at_mut(column_bytes);
+        let (volumes, timestamps) = tail.split_at_mut(column_bytes);
+        for (index, trade) in trades.iter().enumerate() {
+            let start = index * VALUE_BYTES;
+            let end = start + VALUE_BYTES;
+            prices[start..end].copy_from_slice(&trade.price.to_ne_bytes());
+            volumes[start..end].copy_from_slice(&trade.volume.to_ne_bytes());
+            timestamps[start..end].copy_from_slice(&trade.timestamp.to_ne_bytes());
+            if trade.is_sell {
+                sell_volume += trade.volume;
+            } else {
+                buy_volume += trade.volume;
+            }
+        }
+        Ok(())
+    })?;
+    Ok((data, trades.len(), buy_volume, sell_volume))
+}
+
+#[pyfunction]
+pub(crate) fn liquidity_heatmap_group_buffers<'py>(
+    py: Python<'py>,
+    prices: &Bound<'_, PyList>,
+    volumes: &Bound<'_, PyList>,
+    sides: &Bound<'_, PyList>,
+    timestamps: &Bound<'_, PyList>,
+    threshold_pct: f64,
+    min_trades: usize,
+) -> PyResult<Vec<GroupBuffer<'py>>> {
+    let mut trades = collect_trades(prices, volumes, sides, timestamps)?;
+    group_trades(&mut trades, threshold_pct, min_trades, |group| {
+        pack_group(py, group)
+    })
 }

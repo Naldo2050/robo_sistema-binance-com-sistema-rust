@@ -70,7 +70,9 @@ jobs:
       - run: cargo fmt --manifest-path rust/Cargo.toml -- --check
       - run: cargo clippy --manifest-path rust/Cargo.toml --locked -- -D warnings
       - run: python -m pip install -r requirements.txt -r requirements-dev.txt ./rust
-      - run: python -c "from robo_sistema_binance_native import liquidity_heatmap_groups, orderbook_microstructure"
+      - run: >-
+          python -c "from robo_sistema_binance_native import
+          liquidity_heatmap_group_buffers, liquidity_heatmap_groups, orderbook_microstructure"
       - run: >-
           python -m pytest --no-cov
           tests/unit/test_orderbook_rust_microstructure.py
@@ -80,7 +82,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           docker build -t robo-sistema-binance-rust-ci .
-          docker run --rm robo-sistema-binance-rust-ci python -c "from robo_sistema_binance_native import liquidity_heatmap_groups, orderbook_microstructure"
+          docker run --rm robo-sistema-binance-rust-ci python -c "from robo_sistema_binance_native import liquidity_heatmap_group_buffers, liquidity_heatmap_groups, orderbook_microstructure"
 
   test-integration:
     # Integration tests may call external APIs — run only on push (never on PR).

@@ -10,9 +10,23 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 try:
-    from robo_sistema_binance_native import liquidity_heatmap_groups as _rust_heatmap_groups
+    from robo_sistema_binance_native import (
+        liquidity_heatmap_group_buffers as _rust_heatmap_group_buffers,
+    )
 except ImportError:
-    _rust_heatmap_groups = None
+    try:
+        from robo_sistema_binance_native import liquidity_heatmap_groups as _rust_heatmap_groups
+    except ImportError:
+        _rust_heatmap_groups = None
+else:
+
+    def _rust_heatmap_groups(*args):
+        groups = []
+        for data, size, buy, sell in _rust_heatmap_group_buffers(*args):
+            # O buffer contém três colunas contíguas e imutáveis em ordem nativa.
+            columns = np.frombuffer(data, dtype=np.float64).reshape(3, size)
+            groups.append((columns[0], columns[1], columns[2].view(np.int64), buy, sell))
+        return groups
 
 
 def _now_ms() -> int:

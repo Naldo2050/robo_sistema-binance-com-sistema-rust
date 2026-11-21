@@ -189,8 +189,7 @@ def test_10_eviction_beyond_window_size():
 
 @pytest.fixture
 def rust_groups():
-    native = pytest.importorskip("robo_sistema_binance_native")
-    groups = getattr(native, "liquidity_heatmap_groups", None)
+    groups = hm_mod._rust_heatmap_groups
     if groups is None:
         pytest.skip("Rust heatmap extension requires a rebuild")
     return groups
@@ -240,3 +239,25 @@ def test_rust_heatmap_falls_back_for_legacy_trade_sides(monkeypatch, rust_groups
 
     monkeypatch.setattr(hm_mod, "_rust_heatmap_groups", rust_groups)
     assert _feed_direct(_mk(), prices, sides=sides).get_clusters() == expected
+
+
+def test_rust_buffers_preserve_full_timestamp_precision(rust_groups):
+    native = pytest.importorskip("robo_sistema_binance_native")
+    if not hasattr(native, "liquidity_heatmap_group_buffers"):
+        pytest.skip("Rust heatmap buffers require a rebuild")
+    timestamp = 2**53 + 3
+    args = (
+        [101.0, 100.0, 100.0],
+        [0.2, 0.3, 0.4],
+        ["sell", "buy", "sell"],
+        [timestamp, timestamp + 1, timestamp + 2],
+        0.01,
+        2,
+    )
+    [(prices, volumes, times, buy, sell)] = rust_groups(*args)
+    expected = native.liquidity_heatmap_groups(*args)
+
+    assert [(prices.tolist(), volumes.tolist(), times.tolist(), buy, sell)] == expected
+    assert not prices.flags.writeable
+    assert not volumes.flags.writeable
+    assert not times.flags.writeable

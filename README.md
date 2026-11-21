@@ -64,7 +64,15 @@ Em Linux ou macOS, ative o ambiente virtual e use `python -m pip install ./rust`
 
 ### Benchmark do mapa de liquidez
 
-Com a extensão e as dependências de desenvolvimento instaladas, execute `python -m scripts.benchmarks.benchmark_market_window` a partir da raiz. O benchmark reproduz 1.500 trades sintéticos em três janelas e alterna o agrupamento Python e Rust sobre os mesmos dados. Ele mede os tempos de ingestão, do agrupamento, do livro de ofertas e do processamento das janelas. Os snapshots do livro usam dados locais e o benchmark compara o conteúdo de `liquidity_heatmap` em cada janela.
+Com a extensão e as dependências de desenvolvimento instaladas, execute `python -m scripts.benchmarks.benchmark_market_window` a partir da raiz. O modo padrão usa 1.500 trades sintéticos e compara o agrupamento Python e Rust sobre os mesmos dados.
+
+Para comparar o transporte em listas com os buffers numéricos em cargas reais, passe um ZIP diário de `aggTrades` de BTCUSDT Futures. [Arquivo público da Binance](https://github.com/binance/binance-public-data#futures)
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.benchmarks.benchmark_market_window --archive BTCUSDT-aggTrades-2026-11-19.zip --windows 8 --runs 5
+```
+
+O replay seleciona os blocos mais próximos dos percentis 50 e 95 de volume de trades do dia. Ele apresenta mediana e p95 por trade, recalculação do mapa e fechamento. Os trades vêm do arquivo, o livro de ofertas é simulado em torno do preço de fechamento e a inferência usa um valor fixo. A comparação cobre sinais, dados do livro e métricas de fluxo e da janela. A telemetria gerada pelo relógio da execução varia entre as repetições.
 
 ## MarketOrchestrator
 
