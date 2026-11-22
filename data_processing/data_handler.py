@@ -41,6 +41,7 @@ from datetime import datetime, timezone, tzinfo
 from zoneinfo import ZoneInfo
 import logging
 import hashlib
+from copy import deepcopy
 from flow_analyzer.core import FlowAnalyzer
 from flow_analyzer.validation import guard_absorcao as _guard_absorcao  # usado para recalcular rótulo e validação
 from typing import Dict, Any, List, Optional, Tuple
@@ -1015,6 +1016,97 @@ def _attach_time_index(event: Dict[str, Any], tm: TimeManager, epoch_ms: int) ->
 # 📌 CAMADA 3: EVENTOS (Usam CORE diretamente)
 # ===============================
 
+SignalArrays = Tuple[np.ndarray, np.ndarray, np.ndarray, list]
+
+
+def _prepare_signal_arrays(clean_data: list) -> Optional[SignalArrays]:
+    records = [t for t in clean_data if t.get("p") and t.get("q") and t.get("T")]
+    if not records:
+        return None
+
+    records.sort(key=lambda trade: trade["T"])
+    prices = np.asarray([float(t["p"]) for t in records], dtype=float)
+    qtys = np.asarray([float(t["q"]) for t in records], dtype=float)
+    times = np.asarray([int(t["T"]) for t in records], dtype=np.int64)
+    raw_ms = [t.get("m") for t in records]
+    mask = (
+        np.isfinite(prices) & np.isfinite(qtys) & np.isfinite(times) &
+        (prices > 0) & (qtys > 0) & (times > 0)
+    )
+    if not np.all(mask):
+        prices, qtys, times = prices[mask], qtys[mask], times[mask]
+        raw_ms = [raw_ms[i] for i, ok in enumerate(mask) if ok]
+    return prices, qtys, times, raw_ms
+
+
+class SharedSignalWindow:
+    """Cache preguiçoso para o par de detectores da mesma janela do pipeline."""
+
+    def __init__(self, frame: pd.DataFrame) -> None:
+        self._frame = frame
+        self._records: Optional[list] = None
+        self._clean_data: Optional[list] = None
+        self._arrays: Optional[SignalArrays] = None
+        self._profile_key: Optional[tuple] = None
+        self._profile: Optional[dict] = None
+
+    def records(self, frame: pd.DataFrame) -> list:
+        if frame is not self._frame:
+            return frame.to_dict("records")
+        if self._records is None:
+            self._records = frame.to_dict("records")
+        return self._records
+
+    def validate(self, records: list) -> tuple[bool, list]:
+        if records is not self._records:
+            return validate_window_data(records)
+        if self._clean_data is not None:
+            return True, self._clean_data
+        valid, cleaned = validate_window_data(records)
+        if valid:
+            self._clean_data = cleaned
+        return valid, cleaned
+
+    def arrays(self, cleaned: list) -> Optional[SignalArrays]:
+        if cleaned is not self._clean_data:
+            return _prepare_signal_arrays(cleaned)
+        if self._arrays is None:
+            self._arrays = _prepare_signal_arrays(cleaned)
+        return self._arrays
+
+    def calculate_profile(self, prices, qtys, times, symbol, atr, whale_buy, whale_sell, cvd):
+        if (
+            self._arrays is None
+            or prices is not self._arrays[0]
+            or qtys is not self._arrays[1]
+            or times is not self._arrays[2]
+            or not all(math.isfinite(value) for value in (atr, whale_buy, whale_sell, cvd))
+        ):
+            return _calculate_signal_profile(prices, qtys, times, symbol, atr, whale_buy, whale_sell, cvd)
+
+        key = (symbol, atr.hex(), whale_buy.hex(), whale_sell.hex(), cvd.hex())
+        if self._profile is not None and key == self._profile_key:
+            return deepcopy(self._profile)
+
+        result = _calculate_signal_profile(prices, qtys, times, symbol, atr, whale_buy, whale_sell, cvd)
+        # Erros e avisos seguem a tentativa e o fallback de cada detector.
+        if result.get("status") == "success":
+            self._profile_key = key
+            self._profile = deepcopy(result)
+        return result
+
+
+def _calculate_signal_profile(prices, qtys, times, symbol, atr, whale_buy, whale_sell, cvd):
+    profile = DynamicVolumeProfile(symbol=symbol)
+    return profile.calculate(
+        pd.DataFrame({"p": prices, "q": qtys, "T": times}),
+        atr=atr,
+        whale_buy_volume=whale_buy,
+        whale_sell_volume=whale_sell,
+        cvd=cvd,
+    )
+
+
 def create_absorption_event(
     window_data: list,
     symbol: str,
@@ -1027,6 +1119,8 @@ def create_absorption_event(
     data_context: str = "real_time",
     tick_context: Optional[dict] = None,
     orderbook_data: Optional[dict] = None,
+    *,
+    shared_signal_window: Optional[SharedSignalWindow] = None,
 ) -> dict:
     """
     ✅ Cria evento de Absorção usando funções CORE diretamente.
@@ -1042,7 +1136,8 @@ def create_absorption_event(
         False -> agressor COMPRADOR (taker BUY)
     """
     try:
-        is_valid, clean_data = validate_window_data(window_data)
+        validate = shared_signal_window.validate if shared_signal_window is not None else validate_window_data
+        is_valid, clean_data = validate(window_data)
         if not is_valid:
             return {
                 "schema_version": SCHEMA_VERSION,
@@ -1056,8 +1151,9 @@ def create_absorption_event(
         tm = time_manager or TimeManager()
 
         # Ordena e garante chaves básicas sem usar DataFrame
-        clean_data = [t for t in clean_data if t.get("p") and t.get("q") and t.get("T")]
-        if not clean_data:
+        prepare = shared_signal_window.arrays if shared_signal_window is not None else _prepare_signal_arrays
+        arrays = prepare(clean_data)
+        if arrays is None:
             return {
                 "schema_version": SCHEMA_VERSION,
                 "is_signal": False,
@@ -1067,24 +1163,7 @@ def create_absorption_event(
                 "ativo": symbol,
             }
 
-        clean_data.sort(key=lambda x: x["T"])
-
-        prices = np.asarray([float(t["p"]) for t in clean_data], dtype=float)
-        qtys = np.asarray([float(t["q"]) for t in clean_data], dtype=float)
-        times = np.asarray([int(t["T"]) for t in clean_data], dtype=np.int64)
-        raw_ms = [t.get("m") for t in clean_data]
-
-        # Filtro de sanidade adicional
-        mask = (
-            np.isfinite(prices) & np.isfinite(qtys) & np.isfinite(times) &
-            (prices > 0) & (qtys > 0) & (times > 0)
-        )
-        if not np.all(mask):
-            prices = prices[mask]
-            qtys = qtys[mask]
-            times = times[mask]
-            raw_ms = [raw_ms[i] for i, ok in enumerate(mask) if ok]
-
+        prices, qtys, times, raw_ms = arrays
         if prices.size == 0 or qtys.size == 0 or times.size == 0:
             return {
                 "schema_version": SCHEMA_VERSION,
@@ -1210,25 +1289,16 @@ def create_absorption_event(
         # VP Dinâmico (com fallback estático leve)
         vp_fields: Dict[str, Any] = {}
         try:
-            vpd = DynamicVolumeProfile(symbol=symbol)
             cvd = float((flow_metrics or {}).get("cvd", 0.0))
             whale_buy = float((flow_metrics or {}).get("whale_buy_volume", 0.0))
             whale_sell = float((flow_metrics or {}).get("whale_sell_volume", 0.0))
             atr = float(ohlc["High"] - ohlc["Low"]) if prices.size > 0 else 0.0
-
-            # Criamos DataFrame apenas aqui (uso restrito ao VPD)
-            df_vp = pd.DataFrame({
-                "p": prices,
-                "q": qtys,
-                "T": times,
-            })
-            vp_data = vpd.calculate(
-                df_vp,
-                atr=atr,
-                whale_buy_volume=whale_buy,
-                whale_sell_volume=whale_sell,
-                cvd=cvd,
+            calculate = (
+                shared_signal_window.calculate_profile
+                if shared_signal_window is not None
+                else _calculate_signal_profile
             )
+            vp_data = calculate(prices, qtys, times, symbol, atr, whale_buy, whale_sell, cvd)
             if vp_data.get("status") == "success":
                 hvns = sorted(set(float(x) for x in vp_data.get("hvns", [])))
                 lvns = sorted(set(float(x) for x in vp_data.get("lvns", [])))
@@ -1416,6 +1486,8 @@ def create_exhaustion_event(
     data_context: str = "real_time",
     tick_context: Optional[dict] = None,
     orderbook_data: Optional[dict] = None,
+    *,
+    shared_signal_window: Optional[SharedSignalWindow] = None,
 ) -> dict:
     """
     ✅ Cria evento de Exaustão usando funções CORE diretamente.
@@ -1433,7 +1505,8 @@ def create_exhaustion_event(
       - False -> agressor COMPRADOR (taker BUY)
     """
     try:
-        is_valid, clean_data = validate_window_data(window_data)
+        validate = shared_signal_window.validate if shared_signal_window is not None else validate_window_data
+        is_valid, clean_data = validate(window_data)
         if not is_valid:
             return {
                 "schema_version": SCHEMA_VERSION,
@@ -1448,8 +1521,9 @@ def create_exhaustion_event(
 
         history_volumes = [v for v in (history_volumes or []) if v > 0 and np.isfinite(v)]
 
-        clean_data = [t for t in clean_data if t.get("p") and t.get("q") and t.get("T")]
-        if not clean_data:
+        prepare = shared_signal_window.arrays if shared_signal_window is not None else _prepare_signal_arrays
+        arrays = prepare(clean_data)
+        if arrays is None:
             return {
                 "schema_version": SCHEMA_VERSION,
                 "is_signal": False,
@@ -1459,23 +1533,7 @@ def create_exhaustion_event(
                 "ativo": symbol,
             }
 
-        clean_data.sort(key=lambda x: x["T"])
-
-        prices = np.asarray([float(t["p"]) for t in clean_data], dtype=float)
-        qtys = np.asarray([float(t["q"]) for t in clean_data], dtype=float)
-        times = np.asarray([int(t["T"]) for t in clean_data], dtype=np.int64)
-        raw_ms = [t.get("m") for t in clean_data]
-
-        mask = (
-            np.isfinite(prices) & np.isfinite(qtys) & np.isfinite(times) &
-            (prices > 0) & (qtys > 0) & (times > 0)
-        )
-        if not np.all(mask):
-            prices = prices[mask]
-            qtys = qtys[mask]
-            times = times[mask]
-            raw_ms = [raw_ms[i] for i, ok in enumerate(mask) if ok]
-
+        prices, qtys, times, raw_ms = arrays
         if prices.size == 0 or qtys.size == 0 or times.size == 0:
             return {
                 "schema_version": SCHEMA_VERSION,
@@ -1561,24 +1619,16 @@ def create_exhaustion_event(
         # VPD Dinâmico (com fallback)
         vp_fields: Dict[str, Any] = {}
         try:
-            vpd = DynamicVolumeProfile(symbol=symbol)
             cvd = float((flow_metrics or {}).get("cvd", 0.0))
             whale_buy = float((flow_metrics or {}).get("whale_buy_volume", 0.0))
             whale_sell = float((flow_metrics or {}).get("whale_sell_volume", 0.0))
             atr = float(ohlc["High"] - ohlc["Low"]) if prices.size > 0 else 0.0
-
-            df_vp = pd.DataFrame({
-                "p": prices,
-                "q": qtys,
-                "T": times,
-            })
-            vp_data = vpd.calculate(
-                df_vp,
-                atr=atr,
-                whale_buy_volume=whale_buy,
-                whale_sell_volume=whale_sell,
-                cvd=cvd,
+            calculate = (
+                shared_signal_window.calculate_profile
+                if shared_signal_window is not None
+                else _calculate_signal_profile
             )
+            vp_data = calculate(prices, qtys, times, symbol, atr, whale_buy, whale_sell, cvd)
             if vp_data.get("status") == "success":
                 hvns = sorted(set(float(x) for x in vp_data.get("hvns", [])))
                 lvns = sorted(set(float(x) for x in vp_data.get("lvns", [])))

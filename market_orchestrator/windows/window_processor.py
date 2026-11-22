@@ -49,7 +49,11 @@ import config
 
 from ..orderbook.orderbook_wrapper import fetch_orderbook_with_retry
 from data_pipeline import DataPipeline
-from data_processing.data_handler import create_absorption_event, create_exhaustion_event
+from data_processing.data_handler import (
+    SharedSignalWindow,
+    create_absorption_event,
+    create_exhaustion_event,
+)
 from orderbook_core.structured_logging import StructuredLogger
 from orderbook_core.tracing_utils import TracerWrapper
 from core.state_manager import StateManager
@@ -910,6 +914,9 @@ def process_window_snapshot(
             # resolver a contenção de lock do FlowAnalyzer (ver
             # docs/audit/TEST_DEBT.md e config/settings.py::SUPPORTED_SYMBOLS).
             # ----------------------------
+            signal_options = {}
+            if os.getenv("WINDOW_SHARE_SIGNAL_DATA") == "1":
+                signal_options["shared_signal_window"] = SharedSignalWindow(pipeline.df)
             signals = pipeline.detect_signals(
                 absorption_detector=lambda data, sym: create_absorption_event(
                     data,
@@ -921,6 +928,7 @@ def process_window_snapshot(
                     time_manager=bot.time_manager,
                     event_epoch_ms=close_ms,
                     orderbook_data=ob_event,
+                    **signal_options,
                 ),
                 exhaustion_detector=lambda data, sym: create_exhaustion_event(
                     data,
@@ -933,9 +941,12 @@ def process_window_snapshot(
                     time_manager=bot.time_manager,
                     event_epoch_ms=close_ms,
                     orderbook_data=ob_event,
+                    **signal_options,
                 ),
                 orderbook_data=ob_event,
+                **signal_options,
             )
+            signal_options.clear()
 
             # ----------------------------
             # IA Quantitativa: features finais + probabilidade de alta
