@@ -66,6 +66,12 @@ Em Linux ou macOS, ative o ambiente virtual e use `python -m pip install ./rust`
 
 Com a extensão e as dependências de desenvolvimento instaladas, execute `python -m scripts.benchmarks.benchmark_market_window` a partir da raiz. O benchmark reproduz 1.500 trades sintéticos em três janelas e alterna o agrupamento Python e Rust sobre os mesmos dados. Ele mede os tempos de ingestão, do agrupamento, do livro de ofertas e do processamento das janelas. Os snapshots do livro usam dados locais e o benchmark compara o conteúdo de `liquidity_heatmap` em cada janela.
 
+### Experimento local de preparação dos sinais
+
+No checkout de teste, defina `WINDOW_SHARE_SIGNAL_DATA=1` para reaproveitar a preparação da janela entre os detectores de absorção e exaustão. O perfil dinâmico é reaproveitado após um cálculo bem-sucedido com os mesmos arrays, símbolo, ATR, CVD e volumes de whales. Cada detector mantém seus guards e seu tratamento de falhas.
+
+Use a opção em replay offline. Para voltar ao caminho de referência no mesmo checkout, defina `WINDOW_SHARE_SIGNAL_DATA=0` ou remova a variável do processo. O padrão é o caminho de referência.
+
 ## MarketOrchestrator
 
 O `MarketOrchestrator` é o componente principal que coordena todos os analisadores e processadores do sistema. Ele gerencia as conexões, processa os dados de mercado e coordena a análise entre diferentes componentes.

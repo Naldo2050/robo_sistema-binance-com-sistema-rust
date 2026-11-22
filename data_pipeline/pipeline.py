@@ -19,6 +19,7 @@ import config as global_config
 from data_processing.data_enricher import DataEnricher
 
 if TYPE_CHECKING:
+    from data_processing.data_handler import SharedSignalWindow
     from monitoring.time_manager import TimeManager
 
 try:
@@ -463,7 +464,9 @@ class DataPipeline:
         self,
         absorption_detector: Optional[Callable] = None,
         exhaustion_detector: Optional[Callable] = None,
-        orderbook_data: Optional[Dict[str, Any]] = None
+        orderbook_data: Optional[Dict[str, Any]] = None,
+        *,
+        shared_signal_window: Optional[SharedSignalWindow] = None,
     ) -> List[Dict[str, Any]]:
         """
         Detecta sinais de trading usando detectores fornecidos.
@@ -493,7 +496,11 @@ class DataPipeline:
         if absorption_detector and callable(absorption_detector):
             try:
                 absorption_event = absorption_detector(
-                    self.df.to_dict('records'),
+                    (
+                        shared_signal_window.records(self.df)
+                        if shared_signal_window is not None
+                        else self.df.to_dict('records')
+                    ),
                     self.symbol
                 )
                 if absorption_event and absorption_event.get("is_signal"):
@@ -512,7 +519,11 @@ class DataPipeline:
         if exhaustion_detector and callable(exhaustion_detector):
             try:
                 exhaustion_event = exhaustion_detector(
-                    self.df.to_dict('records'),
+                    (
+                        shared_signal_window.records(self.df)
+                        if shared_signal_window is not None
+                        else self.df.to_dict('records')
+                    ),
                     self.symbol
                 )
                 if exhaustion_event and exhaustion_event.get("is_signal"):
