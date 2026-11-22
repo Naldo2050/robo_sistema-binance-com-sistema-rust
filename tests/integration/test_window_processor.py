@@ -6,6 +6,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+import pandas as pd
 import pytest
 
 from market_orchestrator.windows import window_processor as wp
@@ -93,6 +94,7 @@ class FakePipeline:
         cross_asset_snapshot=None,
     ):
         self.data = data
+        self.df = pd.DataFrame(data)
         self.symbol = symbol
         self.time_manager = time_manager
         self.onchain_updater = onchain_updater
@@ -113,7 +115,9 @@ class FakePipeline:
     def add_context(self, **kwargs) -> None:
         self.context_added.update(kwargs)
 
-    def detect_signals(self, absorption_detector, exhaustion_detector, orderbook_data):
+    def detect_signals(
+        self, absorption_detector, exhaustion_detector, orderbook_data, *, shared_signal_window=None
+    ):
         # Não chamamos de fato os detectores nos testes
         self.last_orderbook_data = orderbook_data
         self.signals = [

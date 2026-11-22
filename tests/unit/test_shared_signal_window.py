@@ -242,3 +242,38 @@ def test_generic_pipeline_callbacks_receive_independent_records():
 
     pipeline.detect_signals(mutating_detector, observing_detector)
     assert seen == [1.0]
+
+
+def test_foreign_records_do_not_convert_bound_frame():
+    frame = pd.DataFrame([_trade(100.0, 1.0), _trade(101.0, 2.0, 100)])
+    shared = data_handler.SharedSignalWindow(frame)
+    foreign = frame.to_dict("records")
+    with patch.object(frame, "to_dict", side_effect=AssertionError("unexpected conversion")):
+        valid, cleaned = shared.validate(foreign)
+        arrays = shared.arrays(cleaned)
+    assert valid
+    assert arrays[0].tolist() == [100.0, 101.0]
+
+
+def test_production_cache_is_released_after_each_window(monkeypatch):
+    import weakref
+
+    from market_orchestrator.windows import window_processor as wp
+    from tests.golden.conftest import load_fixture
+    from tests.golden.test_gw_system import _run_window
+
+    original = wp.SharedSignalWindow
+    instances = []
+
+    def capture(frame):
+        context = original(frame)
+        instances.append(weakref.ref(context))
+        return context
+
+    monkeypatch.setenv("WINDOW_SHARE_SIGNAL_DATA", "1")
+    monkeypatch.setattr(wp, "SharedSignalWindow", capture)
+    for _ in range(2):
+        bot, _, _ = _run_window(load_fixture("gw1_balanced.json"), monkeypatch)
+        assert bot.recorded is not None
+    assert len(instances) == 2
+    assert all(reference() is None for reference in instances)
