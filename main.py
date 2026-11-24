@@ -354,6 +354,13 @@ async def main(data_dir: Optional[Path] = None, lock_path: Optional[Path] = None
 
     logger = logging.getLogger(__name__)
 
+    # Gate de observabilidade: registrar status das extensões nativas em Rust
+    try:
+        from common.backend_status import log_native_backend_status
+        log_native_backend_status()
+    except Exception as _e_backend_log:
+        logger.warning("Falha defensiva ao emitir log_native_backend_status: %s", _e_backend_log)
+
     # HeartbeatManager "main": o auto-beat representa APENAS "processo vivo".
     # NAO e usado nas decisoes de health/degraded do container
     # (monitoring/pipeline_health ignora "main"); o progresso real e medido
