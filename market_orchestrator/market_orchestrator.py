@@ -25,7 +25,7 @@ from collections import deque
 import signal
 import atexit
 import asyncio
-from typing import TYPE_CHECKING, Any, Dict, Optional, List, Union
+from typing import TYPE_CHECKING, Any, Dict, Optional, List, Sequence, Union
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 
 import config
@@ -2499,8 +2499,12 @@ class EnhancedMarketBot:
         logging.info("─" * 80)
 
     def _process_institutional_alerts(
-        self, enriched: Dict[str, Any], pipeline: DataPipeline
+        self,
+        enriched: Dict[str, Any],
+        pipeline: DataPipeline,
+        prior_volumes: Optional[Sequence[float]] = None,
     ) -> None:
+        """Processa alertas institucionais usando apenas volumes de janelas anteriores."""
         if generate_alerts is None:
             return
 
@@ -2542,9 +2546,20 @@ class EnhancedMarketBot:
             window_close = enriched.get("ohlc", {}).get("close", 0.0)
             current_price_alert = window_close
 
+            if prior_volumes is None:
+                # Chamadas sem snapshot explícito (ex.: testes legados) não leem
+                # self.volume_history pós-append para evitar contaminação pela janela atual.
+                logging.warning(
+                    "⚠️ _process_institutional_alerts chamado sem prior_volumes; "
+                    "usando fallback do volume da janela atual."
+                )
+                prior_vols: Sequence[float] = ()
+            else:
+                prior_vols = prior_volumes
+
             avg_vol = (
-                sum(self.volume_history) / len(self.volume_history)
-                if len(self.volume_history) > 0
+                sum(prior_vols) / len(prior_vols)
+                if len(prior_vols) > 0
                 else enriched.get("volume_total", 0.0)
             )
 

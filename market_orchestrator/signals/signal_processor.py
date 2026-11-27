@@ -306,9 +306,13 @@ def process_signals(
         return
 
     bot._check_zone_touches(enriched, signals)
+    # Captura volumes anteriores antes de _update_histories inserir a janela atual.
+    prior_volume_history = list(bot.volume_history)
     bot._update_histories(enriched, ml_payload)
     bot._log_ml_features(ml_payload)
-    bot._process_institutional_alerts(enriched, pipeline)
+    bot._process_institutional_alerts(
+        enriched, pipeline, prior_volumes=prior_volume_history
+    )
     bot._log_health_check()
     bot._log_window_summary(enriched, historical_profile, macro_context)
     # FORENSIC-AUDIT: captura triggers + constrói payload futuro SEM transmitir à IA
