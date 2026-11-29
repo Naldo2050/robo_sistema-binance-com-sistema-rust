@@ -390,6 +390,29 @@ def _get_negative_offset_tolerance_ms() -> int:
     return int(raw)
 
 
+def _should_store_background_snapshot(
+    evt: Any, started_ms: int, tolerance_ms: int
+) -> Tuple[bool, str]:
+    """Decide se o snapshot do refresh em segundo plano pode virar cache.
+
+    Rejeita snapshot sem exchange_ms valido ou anterior ao inicio do refresh
+    menos a tolerancia. Sem limite positivo. Nao altera evt.
+    """
+    if not isinstance(evt, dict):
+        return False, "exchange_ms_ausente"
+    timestamps = evt.get("timestamps")
+    if not isinstance(timestamps, dict):
+        return False, "exchange_ms_ausente"
+    exchange_ms = timestamps.get("exchange_ms")
+    if isinstance(exchange_ms, bool) or not isinstance(exchange_ms, (int, float)):
+        return False, "exchange_ms_ausente"
+    if not math.isfinite(exchange_ms) or exchange_ms <= 0:
+        return False, "exchange_ms_ausente"
+    if exchange_ms < started_ms - tolerance_ms:
+        return False, "snapshot_anterior_ao_inicio"
+    return True, "ok"
+
+
 def fetch_orderbook_with_retry(
     bot: BotProtocol,
     close_ms: int,
@@ -558,8 +581,17 @@ def refresh_orderbook_async(bot: BotProtocol, close_ms: int) -> None:
 
         def _worker() -> None:
             try:
+                started_ms = int(time.time() * 1000)
                 evt = run_orderbook_analyze(bot, close_ms)
                 if evt and evt.get("is_valid", False):
+                    store_ok, store_reason = _should_store_background_snapshot(
+                        evt, started_ms, _get_negative_offset_tolerance_ms()
+                    )
+                    if not store_ok:
+                        logging.warning(
+                            f"Orderbook background descartado (motivo={store_reason}); cache anterior mantido"
+                        )
+                        return
                     # Protege escrita do estado compartilhado
                     with bot._orderbook_refresh_lock:
                         # PATCH W-03: deepcopy para isolamento total
