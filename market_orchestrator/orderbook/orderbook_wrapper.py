@@ -15,13 +15,14 @@ funções que recebem `bot` como primeiro argumento.
 """
 
 import time
+import math
 import threading
 import asyncio
 import logging
 import copy  # PATCH W-03: deepcopy para evitar mutação acidental
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 from collections import deque
-from concurrent.futures import TimeoutError as FutureTimeoutError
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 
 import config
 
@@ -29,6 +30,10 @@ import config
 # Registra timestamps de cada fallback para contagem por hora/dia.
 _fallback_timestamps: deque = deque(maxlen=1000)
 _fallback_lock = threading.Lock()
+_PENDING_MAX_AGE_MS = 300_000
+_PENDING_MAX_WINDOWS = 5
+_PENDING_FALLBACK_INIT_LOCK = threading.Lock()
+_PENDING_FALLBACK_LOCKS: Dict[int, threading.Lock] = {}
 from orderbook_core.structured_logging import StructuredLogger
 from orderbook_core.tracing_utils import TracerWrapper
 from orderbook_core.protocols import BotProtocol  # Adicionado import do protocolo
@@ -37,23 +42,123 @@ from orderbook_core.protocols import BotProtocol  # Adicionado import do protoco
 from orderbook_core.event_factory import build_emergency_orderbook_event, build_invalid_orderbook_event
 
 
-# ============================================================
-# 1. EXECUTA OrderBookAnalyzer.analyze() NO LOOP ASSÍNCRONO
-# ============================================================
+def _get_pending_registry(
+    bot: Any, *, create: bool
+) -> Optional[Tuple[Dict[int, Tuple[Any, float]], Any]]:
+    """Retorna (dict_pendentes, lock) com fallback seguro para bots falsos de teste."""
+    with _PENDING_FALLBACK_INIT_LOCK:
+        pending = getattr(bot, "_pending_ob_requests", None)
+        if not isinstance(pending, dict):
+            if not create:
+                return None
+            pending = {}
+            setattr(bot, "_pending_ob_requests", pending)
+        lock = getattr(bot, "_pending_ob_lock", None)
+        if lock is None:
+            bot_id = id(bot)
+            lock = _PENDING_FALLBACK_LOCKS.get(bot_id)
+            if lock is None:
+                lock = threading.Lock()
+                _PENDING_FALLBACK_LOCKS[bot_id] = lock
+            try:
+                setattr(bot, "_pending_ob_lock", lock)
+            except Exception:
+                pass
+        return pending, lock
 
-def run_orderbook_analyze(
+
+def register_pending_orderbook(
     bot: BotProtocol,
     close_ms: int,
-    timeout_sec: Optional[float] = None,
-) -> Optional[Dict[str, Any]]:
-    """
-    Equivalente a EnhancedMarketBot._run_orderbook_analyze.
+    future: Any,
+    *,
+    started_monotonic: Optional[float] = None,
+) -> None:
+    """Registra pedido pendente por close_ms e cancela entradas mais antigas que 5 janelas."""
+    reg = _get_pending_registry(bot, create=True)
+    if reg is None or future is None:
+        return
+    pending, lock = reg
+    key = int(close_ms)
+    t_started = float(started_monotonic) if started_monotonic is not None else time.monotonic()
+    to_cancel: list[Any] = []
+    with lock:
+        prev = pending.get(key)
+        if prev is not None and prev[0] is not future:
+            to_cancel.append(prev[0])
+        pending[key] = (future, t_started)
+        cutoff = key - _PENDING_MAX_AGE_MS
+        stale_keys = [k for k in pending.keys() if k <= cutoff]
+        for k in stale_keys:
+            entry = pending.pop(k, None)
+            if entry is not None:
+                to_cancel.append(entry[0])
+        while len(pending) > _PENDING_MAX_WINDOWS:
+            oldest_key = min(pending.keys())
+            entry = pending.pop(oldest_key, None)
+            if entry is not None:
+                to_cancel.append(entry[0])
+    for old_fut in to_cancel:
+        try:
+            old_fut.cancel()
+        except Exception:
+            pass
 
-    Executa OrderBookAnalyzer.analyze() no loop asyncio dedicado,
-    com timeout síncrono padrão de 1.5s.
-    """
 
-    # Se o bot está em processo de shutdown, não agendar novas corotinas
+def cancel_pending_orderbook(bot: BotProtocol, close_ms: int) -> bool:
+    """Remove e cancela o pedido pendente associado a close_ms, se existir."""
+    reg = _get_pending_registry(bot, create=False)
+    if reg is None:
+        return False
+    pending, lock = reg
+    with lock:
+        entry = pending.pop(int(close_ms), None)
+    if entry is None:
+        return False
+    try:
+        entry[0].cancel()
+    except Exception:
+        pass
+    return True
+
+
+def cancel_all_pending_orderbooks(bot: BotProtocol) -> int:
+    """Cancela e limpa todos os pedidos pendentes de orderbook no bot."""
+    reg = _get_pending_registry(bot, create=False)
+    if reg is None:
+        return 0
+    pending, lock = reg
+    with lock:
+        entries = list(pending.values())
+        pending.clear()
+    count = 0
+    for fut, _t_started in entries:
+        try:
+            fut.cancel()
+        except Exception:
+            pass
+        count += 1
+    return count
+
+
+def _pop_pending_orderbook(bot: BotProtocol, close_ms: int) -> Optional[Tuple[Any, float]]:
+    """Retira e retorna (future, t_inicio_monotonic) para close_ms, se existir."""
+    reg = _get_pending_registry(bot, create=False)
+    if reg is None:
+        return None
+    pending, lock = reg
+    with lock:
+        return pending.pop(int(close_ms), None)
+
+
+def _schedule_orderbook_analyze(
+    bot: BotProtocol,
+    close_ms: int,
+    timeout_sec: Optional[float],
+    *,
+    window_id: str,
+) -> Optional[Tuple[Future, float]]:
+    """Valida pre-condicoes e agenda OrderBookAnalyzer.analyze() sem bloquear."""
     if bot.should_stop or getattr(bot, "is_cleaning_up", False):
         return None
 
@@ -67,12 +172,104 @@ def run_orderbook_analyze(
         logging.error("❌ Loop assíncrono não inicializado")
         return None
 
-    # Verifica se loop está rodando
     if loop.is_closed():
         logging.error("❌ Loop assíncrono já foi fechado")
         return None
 
-    # Verifica se thread do loop está viva
+    if (
+        not getattr(bot, "_async_loop_thread", None)
+        or not bot._async_loop_thread.is_alive()
+    ):
+        logging.error("❌ Thread do loop assíncrono não está rodando")
+        return None
+
+    sync_timeout = timeout_sec or float(
+        getattr(config, "ORDERBOOK_SYNC_TIMEOUT_SEC", 1.5)
+    )
+
+    async def _wrapped_analyze() -> Optional[Dict[str, Any]]:
+        try:
+            inner_coro = bot.orderbook_analyzer.analyze(
+                current_snapshot=None,
+                event_epoch_ms=close_ms,
+                window_id=window_id,
+            )
+
+            return await asyncio.wait_for(
+                inner_coro,
+                timeout=sync_timeout,
+            )
+        except asyncio.TimeoutError:
+            logging.warning(
+                "⏱️ Timeout interno na coroutine de orderbook (%.1fs); usando fallback",
+                sync_timeout,
+            )
+            return None
+
+    future = asyncio.run_coroutine_threadsafe(
+        _wrapped_analyze(),
+        loop,
+    )
+    return future, sync_timeout
+
+
+# ============================================================
+# 1. EXECUTA OrderBookAnalyzer.analyze() NO LOOP ASSÍNCRONO
+# ============================================================
+
+def start_orderbook_request(
+    bot: BotProtocol,
+    close_ms: int,
+    timeout_sec: Optional[float] = None,
+) -> Optional[Future]:
+    """Inicia OrderBookAnalyzer.analyze() em modo nao bloqueante e retorna Future ou None."""
+    try:
+        scheduled = _schedule_orderbook_analyze(
+            bot,
+            close_ms,
+            timeout_sec,
+            window_id=f"C{close_ms}",
+        )
+        if scheduled is None:
+            return None
+        return scheduled[0]
+    except Exception as e:
+        logging.error(
+            f"❌ Erro ao iniciar pedido antecipado de orderbook: {e}",
+            exc_info=True,
+        )
+        return None
+
+
+def run_orderbook_analyze(
+    bot: BotProtocol,
+    close_ms: int,
+    timeout_sec: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Equivalente a EnhancedMarketBot._run_orderbook_analyze.
+
+    Executa OrderBookAnalyzer.analyze() no loop asyncio dedicado,
+    com timeout síncrono padrão de 1.5s.
+    """
+    # Valida pre-condicoes antes de abrir tracer, preservando comportamento original
+    if bot.should_stop or getattr(bot, "is_cleaning_up", False):
+        return None
+
+    now_ms = int(time.time() * 1000)
+    if close_ms <= 0 or close_ms > now_ms + 60_000:
+        logging.error(f"❌ close_ms inválido: {close_ms}")
+        return None
+
+    loop = getattr(bot, "_async_loop", None)
+    if loop is None:
+        logging.error("❌ Loop assíncrono não inicializado")
+        return None
+
+    if loop.is_closed():
+        logging.error("❌ Loop assíncrono já foi fechado")
+        return None
+
     if (
         not getattr(bot, "_async_loop_thread", None)
         or not bot._async_loop_thread.is_alive()
@@ -94,35 +291,15 @@ def run_orderbook_analyze(
                 "window_count": getattr(bot, "window_count", None),
             },
         ):
-            # Wrapper assíncrono com timeout interno via asyncio.wait_for
-            sync_timeout = timeout_sec or float(
-                getattr(config, "ORDERBOOK_SYNC_TIMEOUT_SEC", 1.5)
+            scheduled = _schedule_orderbook_analyze(
+                bot,
+                close_ms,
+                timeout_sec,
+                window_id=f"W{bot.window_count:04d}",
             )
-
-            async def _wrapped_analyze() -> Optional[Dict[str, Any]]:
-                try:
-                    inner_coro = bot.orderbook_analyzer.analyze(
-                        current_snapshot=None,
-                        event_epoch_ms=close_ms,
-                        window_id=f"W{bot.window_count:04d}",
-                    )
-
-                    return await asyncio.wait_for(
-                        inner_coro,
-                        timeout=sync_timeout,
-                    )
-                except asyncio.TimeoutError:
-                    logging.warning(
-                        "⏱️ Timeout interno na coroutine de orderbook (%.1fs); usando fallback",
-                        sync_timeout,
-                    )
-                    return None
-
-            # Envia a coroutine wrapper para o loop assíncrono dedicado (em outra thread)
-            future = asyncio.run_coroutine_threadsafe(
-                _wrapped_analyze(),
-                loop,
-            )
+            if scheduled is None:
+                return None
+            future, sync_timeout = scheduled
 
             try:
                 # Timeout externo ligeiramente superior para margem de escalonamento
@@ -144,9 +321,74 @@ def run_orderbook_analyze(
         return None
 
 
+def _await_pending_orderbook(
+    future: Any,
+    t_started: float,
+    sync_timeout: float,
+) -> Tuple[Optional[Dict[str, Any]], int]:
+    """Aguarda Future pendente ate a margem restante sem ampliar o outer_timeout."""
+    t_wait_start = time.monotonic()
+    remaining = max(0.0, (t_started + sync_timeout + 0.5) - t_wait_start)
+    ob_event: Optional[Dict[str, Any]] = None
+    try:
+        ob_event = future.result(timeout=remaining)
+    except FutureTimeoutError:
+        logging.warning(
+            "⏱️ Timeout externo ao aguardar resultado pendente do orderbook (%.1fs) - cancelando Future",
+            sync_timeout + 0.5,
+        )
+        try:
+            future.cancel()
+        except Exception:
+            pass
+    except Exception as e:
+        logging.error(
+            f"❌ Erro ao aguardar orderbook pendente (async loop): {e}",
+            exc_info=True,
+        )
+        try:
+            future.cancel()
+        except Exception:
+            pass
+    espera_ms = int(round((time.monotonic() - t_wait_start) * 1000))
+    return ob_event, espera_ms
+
+
+def _log_ob_close_consumed(
+    pending_consumed: bool,
+    close_ms: int,
+    espera_ms: int,
+    offset_ms: Optional[int],
+) -> None:
+    if pending_consumed:
+        logging.info(
+            "[OB-CLOSE] consumido close_ms=%s espera_ms=%s offset_ms=%s",
+            close_ms,
+            espera_ms,
+            offset_ms,
+        )
+
+
 # ============================================================
 # 2. FETCH COM RETRY + FALLBACK (PATCH W-02A: salvar sucesso sob lock)
 # ============================================================
+
+_DEFAULT_NEGATIVE_OFFSET_TOLERANCE_MS = 500
+
+
+def _get_negative_offset_tolerance_ms() -> int:
+    """Lê ORDERBOOK_NEGATIVE_OFFSET_TOLERANCE_MS de config; valores inválidos caem em 500ms."""
+    raw = getattr(
+        config,
+        "ORDERBOOK_NEGATIVE_OFFSET_TOLERANCE_MS",
+        _DEFAULT_NEGATIVE_OFFSET_TOLERANCE_MS,
+    )
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return _DEFAULT_NEGATIVE_OFFSET_TOLERANCE_MS
+    if not math.isfinite(raw) or raw < 0:
+        return _DEFAULT_NEGATIVE_OFFSET_TOLERANCE_MS
+    return int(raw)
+
 
 def fetch_orderbook_with_retry(
     bot: BotProtocol,
@@ -155,14 +397,26 @@ def fetch_orderbook_with_retry(
 ) -> Dict[str, Any]:
     """
     Equivalente a EnhancedMarketBot._fetch_orderbook_with_retry.
-    Executa fetch síncrono com timeout de 1.5s; se timeout, recorre a cache_bg.
+    Consome pedido antecipado pendente quando existir; senão executa fetch síncrono
+    com timeout de 1.5s e, em atraso/erro/timeout, recorre a cache_bg/fallback.
     """
     sync_timeout = timeout_sec or float(getattr(config, "ORDERBOOK_SYNC_TIMEOUT_SEC", 1.5))
+    pending_entry = _pop_pending_orderbook(bot, close_ms)
+    pending_consumed = pending_entry is not None
+    espera_ms = 0
+    consumed_offset_ms: Optional[int] = None
+
     try:
-        try:
-            ob_event = run_orderbook_analyze(bot, close_ms, timeout_sec=sync_timeout)
-        except TypeError:
-            ob_event = run_orderbook_analyze(bot, close_ms)
+        if pending_entry is not None:
+            pending_future, t_started = pending_entry
+            ob_event, espera_ms = _await_pending_orderbook(
+                pending_future, t_started, sync_timeout
+            )
+        else:
+            try:
+                ob_event = run_orderbook_analyze(bot, close_ms, timeout_sec=sync_timeout)
+            except TypeError:
+                ob_event = run_orderbook_analyze(bot, close_ms)
         if ob_event and ob_event.get("is_valid", False):
             ob_data = ob_event.get("orderbook_data", {}) or {}
             bid_depth = float(ob_data.get("bid_depth_usd", 0.0))
@@ -177,15 +431,29 @@ def fetch_orderbook_with_retry(
                     or int(time.time() * 1000)
                 )
                 snapshot_offset_ms = int(exchange_ms - close_ms)
+                consumed_offset_ms = snapshot_offset_ms
 
                 max_offset_ms = int(sync_timeout * 1000)
+                neg_tolerance_ms = _get_negative_offset_tolerance_ms()
+                offset_warning: Optional[str] = None
                 if snapshot_offset_ms > max_offset_ms:
-                    logging.warning(
+                    offset_warning = (
                         f"⏱️ Snapshot obtido com offset excessivo ({snapshot_offset_ms}ms > {max_offset_ms}ms). "
                         "Recorrendo ao cache background para conformidade com SLA de timeout."
                     )
+                elif snapshot_offset_ms < -neg_tolerance_ms:
+                    offset_warning = (
+                        f"⏱️ Snapshot obtido com offset negativo excessivo ({snapshot_offset_ms}ms < -{neg_tolerance_ms}ms). "
+                        "Recorrendo ao cache background."
+                    )
+
+                if offset_warning is not None:
+                    logging.warning(offset_warning)
                     fallback = orderbook_fallback(bot, close_ms)
                     refresh_orderbook_async(bot, close_ms)
+                    _log_ob_close_consumed(
+                        pending_consumed, close_ms, espera_ms, consumed_offset_ms
+                    )
                     return fallback
 
                 ob_event["source_type"] = "live_sync"
@@ -242,6 +510,9 @@ def fetch_orderbook_with_retry(
                 except Exception:
                     pass
 
+                _log_ob_close_consumed(
+                    pending_consumed, close_ms, espera_ms, consumed_offset_ms
+                )
                 return ob_event
             else:
                 logging.warning(
@@ -255,6 +526,12 @@ def fetch_orderbook_with_retry(
     # fallback + async background refresh
     fallback = orderbook_fallback(bot, close_ms)
     refresh_orderbook_async(bot, close_ms)
+    _log_ob_close_consumed(
+        pending_consumed,
+        close_ms,
+        espera_ms,
+        consumed_offset_ms if consumed_offset_ms is not None else fallback.get("snapshot_offset_ms"),
+    )
     return fallback
 
 

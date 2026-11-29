@@ -26,6 +26,7 @@ ORDERBOOK_REST_MAX_RETRIES = 5  # Máximo de retries para REST
 ORDERBOOK_REST_RETRY_BACKOFF = 2.0  # Fator de backoff exponencial
 ORDERBOOK_REST_JITTER_RANGE = 0.25  # Percentual de jitter (0.25 = 25%)
 ORDERBOOK_SYNC_TIMEOUT_SEC = 1.5   # Timeout para fetch síncrono no fechamento da janela (opção i)
+ORDERBOOK_NEGATIVE_OFFSET_TOLERANCE_MS = 500  # Tolerância negativa inicial (suposição, não medida)
 
 # CONFIGURAÇÕES DE WEBSOCKET ORDERBOOK (HABILITADO)
 ORDERBOOK_WS_ENABLED = True  # ✅ Habilitado para WebSocket

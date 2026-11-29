@@ -150,6 +150,7 @@ from .connection.robust_connection import RobustConnectionManager, RateLimiter
 from .flow.trade_flow_analyzer import TradeFlowAnalyzer
 from .windows import WindowProcessor, process_window
 from .signals.signal_processor import process_signals
+from .orderbook import orderbook_wrapper
 
 if TYPE_CHECKING:
     from common.ai_protocols import (
@@ -414,6 +415,8 @@ class EnhancedMarketBot:
             getattr(config, "ORDERBOOK_BG_MIN_INTERVAL", 5.0)
         )
         self._last_async_ob_refresh = 0.0
+        self._pending_ob_requests: Dict[int, tuple] = {}
+        self._pending_ob_lock = threading.Lock()
 
         # Executor para tarefas assíncronas auxiliares
         self._async_executor = ThreadPoolExecutor(
@@ -741,6 +744,11 @@ class EnhancedMarketBot:
 
         # Encerrar loop asyncio dedicado do OrderBookAnalyzer
         try:
+            try:
+                orderbook_wrapper.cancel_all_pending_orderbooks(self)
+            except Exception as e:
+                logging.debug(f"Falha ao cancelar pedidos pendentes de orderbook no cleanup: {e}")
+
             if hasattr(self, "_async_loop"):
                 try:
                     if (
@@ -1134,9 +1142,36 @@ class EnhancedMarketBot:
         close_ms = self.window_end_ms
         self.window_data = []
 
+        if close_ms is not None and not getattr(self, "warming_up", False):
+            try:
+                ob_fut = orderbook_wrapper.start_orderbook_request(self, int(close_ms))
+                if ob_fut is not None:
+                    orderbook_wrapper.register_pending_orderbook(self, int(close_ms), ob_fut)
+                    apos_close_ms = int(time.time() * 1000) - int(close_ms)
+                    logging.info(
+                        "[OB-CLOSE] pedido iniciado close_ms=%s apos_close_ms=%s",
+                        int(close_ms),
+                        apos_close_ms,
+                    )
+            except Exception as ob_start_err:
+                logging.warning(
+                    "⚠️ Falha ao iniciar pedido antecipado de orderbook (close_ms=%s): %s",
+                    close_ms,
+                    ob_start_err,
+                )
+
         if self.window_processor is not None:
             if self.window_processor.submit_window(self, window_snapshot, close_ms):
                 return
+            if close_ms is not None:
+                try:
+                    orderbook_wrapper.cancel_pending_orderbook(self, int(close_ms))
+                except Exception as ob_cancel_err:
+                    logging.debug(
+                        "Falha ao cancelar pedido pendente de orderbook (close_ms=%s): %s",
+                        close_ms,
+                        ob_cancel_err,
+                    )
             # Fila cheia — descartar janela protegendo o event loop
             logging.warning(
                 "⚠️ Janela descartada (fila cheia, %d pendentes). "
@@ -3049,6 +3084,11 @@ class EnhancedMarketBot:
                     logging.warning(f"Falha ao parar EventSaver: {e}")
 
             # 4) Encerrar loop asyncio dedicado do OrderBookAnalyzer + executor
+            try:
+                orderbook_wrapper.cancel_all_pending_orderbooks(self)
+            except Exception as e:
+                logging.debug(f"Falha ao cancelar pedidos pendentes de orderbook no shutdown: {e}")
+
             try:
                 if (
                     hasattr(self, "orderbook_analyzer")
