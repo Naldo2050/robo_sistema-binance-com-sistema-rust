@@ -188,6 +188,13 @@ class FlowAnalyzer(IFlowAnalyzer):
             * 3600 * 1000
         )
         
+        # === CVD NO FECHAMENTO DA JANELA (defeito 2) ===
+        self._cvd_tail: deque = deque()
+        self._cvd_tail_maxlen = 50_000
+        self._cvd_tail_dropped_max_t: Optional[int] = None
+        self._cvd_min_t: Optional[int] = None
+        self._cvd_max_t: Optional[int] = None
+
         # === THREAD SAFETY ===
         self._lock = RLock()
         self._heatmap_lock = Lock()
@@ -630,16 +637,17 @@ class FlowAnalyzer(IFlowAnalyzer):
                 
                 # CVD
                 self.cvd += delta_btc_dec
-                
-                # Whale
-                if qty_dec >= self.whale_threshold:
+
+                # Whale (classificado no instante do processamento)
+                is_whale = qty_dec >= self.whale_threshold
+                if is_whale:
                     if side == "buy":
                         self.whale_buy_volume += qty_dec
                     else:
                         self.whale_sell_volume += qty_dec
                     self.whale_delta = self.whale_buy_volume - self.whale_sell_volume
                 
-                # Sector
+                # Sector (classificado no instante do processamento)
                 sector_name = None
                 for name, (minv, maxv) in self._order_buckets.items():
                     if qty < minv:
@@ -654,6 +662,21 @@ class FlowAnalyzer(IFlowAnalyzer):
                     else:
                         self.sector_flow[sector_name]["sell"] += qty_dec
                     self.sector_flow[sector_name]["delta"] += delta_btc_dec
+
+                # Registro de cauda para corte no fechamento (ts_raw = T bruto)
+                if self._cvd_min_t is None or ts_raw < self._cvd_min_t:
+                    self._cvd_min_t = ts_raw
+                if self._cvd_max_t is None or ts_raw > self._cvd_max_t:
+                    self._cvd_max_t = ts_raw
+                _tail_max = max(1, int(self._cvd_tail_maxlen))
+                while len(self._cvd_tail) >= _tail_max:
+                    _old_t = self._cvd_tail.popleft()[0]
+                    if (self._cvd_tail_dropped_max_t is None
+                            or _old_t > self._cvd_tail_dropped_max_t):
+                        self._cvd_tail_dropped_max_t = _old_t
+                self._cvd_tail.append(
+                    (ts_raw, delta_btc_dec, qty_dec, side, is_whale, sector_name)
+                )
                 
                 # Bursts
                 self._update_bursts(ts, qty)
@@ -893,6 +916,10 @@ class FlowAnalyzer(IFlowAnalyzer):
             for name in self._order_buckets
         }
 
+        self._cvd_tail.clear()
+        self._cvd_tail_dropped_max_t = None
+        self._cvd_min_t = None
+        self._cvd_max_t = None
         self.flow_trades.clear()
         self._flow_trades_capacity_evictions_total = 0
         self._flow_trades_last_capacity_eviction_ts = 0
@@ -936,7 +963,90 @@ class FlowAnalyzer(IFlowAnalyzer):
     # SNAPSHOT
     # ==========================================================================
     
-    def _create_snapshot(self, now_ms: Optional[int] = None) -> Dict[str, Any]:
+    def _accumulated_for_snapshot(self, cut_at_close_ms: Optional[int]) -> tuple:
+        """CVD, baleias e setores no fechamento. Chamar com self._lock preso.
+
+        Sem referencia: totais corridos (REALTIME_TOTAL). Com referencia:
+        totais menos os trades com T >= fechamento. Se nao der para provar
+        o corte, devolve (None, "UNAVAILABLE_...", None, None, None, {}).
+        """
+        if cut_at_close_ms is None:
+            return (
+                self.cvd,
+                "REALTIME_TOTAL",
+                self.whale_buy_volume,
+                self.whale_sell_volume,
+                self.whale_delta,
+                {
+                    k: {'buy': v['buy'], 'sell': v['sell'], 'delta': v['delta']}
+                    for k, v in self.sector_flow.items()
+                },
+            )
+        close = int(cut_at_close_ms)
+        if self._cvd_min_t is None:
+            return None, "UNAVAILABLE_NO_TRADES", None, None, None, {}
+        if self._cvd_min_t >= close:
+            return None, "UNAVAILABLE_RESET_AFTER_CLOSE", None, None, None, {}
+        if (self._cvd_tail_dropped_max_t is not None
+                and self._cvd_tail_dropped_max_t >= close):
+            return None, "UNAVAILABLE_TAIL_OVERFLOW", None, None, None, {}
+        if self._cvd_max_t is None or self._cvd_max_t < close:
+            return None, "UNAVAILABLE_CONSUMER_BEHIND", None, None, None, {}
+
+        after_cvd = DECIMAL_ZERO
+        after_whale_buy = DECIMAL_ZERO
+        after_whale_sell = DECIMAL_ZERO
+        after_sector = {
+            k: {'buy': DECIMAL_ZERO, 'sell': DECIMAL_ZERO, 'delta': DECIMAL_ZERO}
+            for k in self.sector_flow
+        }
+        for t_trade, delta, qty_dec, side, is_whale, sector_name in self._cvd_tail:
+            if t_trade >= close:
+                after_cvd += delta
+                if is_whale:
+                    if side == "buy":
+                        after_whale_buy += qty_dec
+                    else:
+                        after_whale_sell += qty_dec
+                if sector_name and sector_name in after_sector:
+                    if side == "buy":
+                        after_sector[sector_name]["buy"] += qty_dec
+                    else:
+                        after_sector[sector_name]["sell"] += qty_dec
+                    after_sector[sector_name]["delta"] += delta
+
+        cut_whale_buy = self.whale_buy_volume - after_whale_buy
+        cut_whale_sell = self.whale_sell_volume - after_whale_sell
+        cut_whale_delta = cut_whale_buy - cut_whale_sell
+        cut_sector = {}
+        for k, v in self.sector_flow.items():
+            sub = after_sector[k]
+            cut_sector[k] = {
+                'buy': v['buy'] - sub['buy'],
+                'sell': v['sell'] - sub['sell'],
+                'delta': v['delta'] - sub['delta'],
+            }
+        return (
+            self.cvd - after_cvd,
+            "CUT_AT_CLOSE",
+            cut_whale_buy,
+            cut_whale_sell,
+            cut_whale_delta,
+            cut_sector,
+        )
+
+    def _cvd_for_snapshot(self, cut_at_close_ms: Optional[int]) -> tuple:
+        """CVD no fechamento da janela. Chamar com self._lock preso."""
+        cvd_value, cvd_status, _, _, _, _ = self._accumulated_for_snapshot(
+            cut_at_close_ms
+        )
+        return cvd_value, cvd_status
+
+    def _create_snapshot(
+        self,
+        now_ms: Optional[int] = None,
+        cut_at_close_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
         """Cria snapshot para processamento fora do lock."""
         with self._lock:
             if now_ms is None:
@@ -951,17 +1061,23 @@ class FlowAnalyzer(IFlowAnalyzer):
             window_min = max(self.net_flow_windows_min) if self.net_flow_windows_min else 60
             cutoff = now_ms - window_min * 60 * 1000
             flow_trades_copy = [t for t in self.flow_trades if t['ts'] >= cutoff]
+            (
+                cvd_value,
+                cvd_status,
+                whale_buy_value,
+                whale_sell_value,
+                whale_delta_value,
+                sector_flow_value,
+            ) = self._accumulated_for_snapshot(cut_at_close_ms)
             
             snapshot = {
                 'flow_trades': flow_trades_copy,
-                'cvd': self.cvd,
-                'whale_buy_volume': self.whale_buy_volume,
-                'whale_sell_volume': self.whale_sell_volume,
-                'whale_delta': self.whale_delta,
-                'sector_flow': {
-                    k: {'buy': v['buy'], 'sell': v['sell'], 'delta': v['delta']}
-                    for k, v in self.sector_flow.items()
-                },
+                'cvd': cvd_value,
+                'cvd_status': cvd_status,
+                'whale_buy_volume': whale_buy_value,
+                'whale_sell_volume': whale_sell_value,
+                'whale_delta': whale_delta_value,
+                'sector_flow': sector_flow_value,
                 'bursts': self.bursts.copy(),
                 '_in_burst': self._in_burst,
                 '_last_price': self._last_price,
@@ -1018,7 +1134,9 @@ class FlowAnalyzer(IFlowAnalyzer):
         
         try:
             now_ms = reference_epoch_ms or self._get_synced_timestamp_ms()
-            snapshot = self._create_snapshot(now_ms)
+            snapshot = self._create_snapshot(
+                now_ms, cut_at_close_ms=(reference_epoch_ms or None)
+            )
             
             # Time index
             if self.time_manager:
@@ -1153,15 +1271,14 @@ class FlowAnalyzer(IFlowAnalyzer):
         time_index: Dict[str, Any]
     ) -> Dict[str, Any]:
         """Computa métricas acumuladas."""
-        cvd = decimal_round(float(snapshot['cvd']))
-        whale_buy = decimal_round(float(snapshot['whale_buy_volume']))
-        whale_sell = decimal_round(float(snapshot['whale_sell_volume']))
-        whale_delta = decimal_round(float(snapshot['whale_delta']))
-        
-        # Validação
-        expected = whale_buy - whale_sell
-        if abs(whale_delta - expected) > 0.001:
-            whale_delta = expected
+        _cvd_raw = snapshot['cvd']
+        cvd = None if _cvd_raw is None else decimal_round(float(_cvd_raw))
+        _wb_raw = snapshot.get('whale_buy_volume')
+        _ws_raw = snapshot.get('whale_sell_volume')
+        _wd_raw = snapshot.get('whale_delta')
+        whale_available = (
+            _wb_raw is not None and _ws_raw is not None and _wd_raw is not None
+        )
         
         # num_trades segue a semântica da janela MENOR (1m) — usada por
         # ml_features.trade_intensity_v2 (num_trades / window_sec).
@@ -1174,9 +1291,7 @@ class FlowAnalyzer(IFlowAnalyzer):
         
         metrics = {
             "cvd": cvd,
-            "whale_buy_volume": whale_buy,
-            "whale_sell_volume": whale_sell,
-            "whale_delta": whale_delta,
+            "cvd_status": snapshot.get("cvd_status", "REALTIME_TOTAL"),
             "bursts": snapshot['bursts'],
             "sector_flow": {},
             "timestamp": time_index.get("timestamp_utc", ""),
@@ -1193,6 +1308,20 @@ class FlowAnalyzer(IFlowAnalyzer):
             },
         }
         
+        if whale_available:
+            whale_buy = decimal_round(float(_wb_raw))
+            whale_sell = decimal_round(float(_ws_raw))
+            whale_delta = decimal_round(float(_wd_raw))
+
+            # Validação
+            expected = whale_buy - whale_sell
+            if abs(whale_delta - expected) > 0.001:
+                whale_delta = expected
+
+            metrics["whale_buy_volume"] = whale_buy
+            metrics["whale_sell_volume"] = whale_sell
+            metrics["whale_delta"] = whale_delta
+
         # Sector flow
         for name, data in snapshot['sector_flow'].items():
             buy = decimal_round(float(data['buy']))
@@ -1642,12 +1771,19 @@ class FlowAnalyzer(IFlowAnalyzer):
     def _validate_invariants(self, metrics: Dict[str, Any]) -> None:
         """Valida invariantes matemáticos."""
         try:
+            if any(
+                metrics.get(k) is None
+                for k in ("whale_buy_volume", "whale_sell_volume", "whale_delta")
+            ):
+                metrics["invariants_ok"] = False
+                return
+
             ok = True
             tol = 1e-6
             
-            w_buy = float(metrics.get("whale_buy_volume", 0))
-            w_sell = float(metrics.get("whale_sell_volume", 0))
-            w_delta = float(metrics.get("whale_delta", 0))
+            w_buy = float(metrics["whale_buy_volume"])
+            w_sell = float(metrics["whale_sell_volume"])
+            w_delta = float(metrics["whale_delta"])
             
             if abs((w_buy - w_sell) - w_delta) > tol:
                 ok = False

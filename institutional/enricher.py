@@ -2632,12 +2632,33 @@ def enrich_signal(
             existing_whale = event.get("whale_activity", {}) or {}
             merged_whale = {**whale_act, **existing_whale}
             # FIX 4.2: Consistência — sem volume de whale, sem detecção
-            fc = event.get("fluxo_continuo", {})
-            whale_buy = fc.get("whale_buy_volume", 0) or 0
-            whale_sell = fc.get("whale_sell_volume", 0) or 0
-            if whale_buy + whale_sell == 0:
-                merged_whale["iceberg_activity"] = 0
-                merged_whale["hidden_orders_detected"] = 0
+            # Só força zero quando ambos os volumes estão realmente presentes;
+            # ausência/None não equivale a zero observado.
+            fc = event.get("fluxo_continuo")
+            if isinstance(fc, dict):
+                wb_raw = fc.get("whale_buy_volume")
+                ws_raw = fc.get("whale_sell_volume")
+                if (
+                    wb_raw is not None
+                    and ws_raw is not None
+                    and not isinstance(wb_raw, bool)
+                    and not isinstance(ws_raw, bool)
+                ):
+                    try:
+                        whale_buy = float(wb_raw)
+                        whale_sell = float(ws_raw)
+                    except (TypeError, ValueError):
+                        whale_buy = None
+                        whale_sell = None
+                    if (
+                        whale_buy is not None
+                        and whale_sell is not None
+                        and math.isfinite(whale_buy)
+                        and math.isfinite(whale_sell)
+                        and whale_buy + whale_sell == 0
+                    ):
+                        merged_whale["iceberg_activity"] = 0
+                        merged_whale["hidden_orders_detected"] = 0
             event["whale_activity"] = merged_whale
 
         # ------------------------------------------------------------------

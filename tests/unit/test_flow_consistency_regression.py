@@ -92,7 +92,9 @@ class TestBucketBoundaries:
     def test_qty_classified_exactly_once(self, qty, sector):
         a = _mk_analyzer()
         _feed(a, [_trade(BASE, qty, buy=True)], BASE)
-        m = a.get_flow_metrics(reference_epoch_ms=BASE)
+        # Sem reference_epoch_ms (REALTIME_TOTAL): testa classificacao de bucket
+        # isolada sem exigir trade posterior de fechamento.
+        m = a.get_flow_metrics()
         for s in ("retail", "mid", "whale"):
             val = _sf(m, s)
             if s == sector:
@@ -110,8 +112,9 @@ class TestBucketBoundaries:
         _feed(a, [
             _trade(BASE, 9999.0, buy=True),
             _trade(BASE + 100, 2.5, buy=False),
-        ], BASE + 100)
-        m = a.get_flow_metrics(reference_epoch_ms=BASE + 100)
+            _trade(BASE + 101, 0.1, buy=True),  # trade que fecha a janela
+        ], BASE + 101)
+        m = a.get_flow_metrics(reference_epoch_ms=BASE + 101)
         whale = _sf(m, "whale")
         assert float(whale["buy"]) == pytest.approx(9999.0, abs=1e-6)
         assert float(whale["sell"]) == pytest.approx(2.5, abs=1e-6)
@@ -131,7 +134,8 @@ class TestSectorFlowLifecycle:
         # Janela 1
         w1 = [_trade(BASE + i * 100, 0.2, buy=(i % 2 == 0)) for i in range(10)]
         _feed(a, w1, BASE + 60_000)
-        m1 = a.get_flow_metrics(reference_epoch_ms=BASE + 60_000)
+        # Sem reference_epoch_ms (REALTIME_TOTAL): testa acumulador corrido.
+        m1 = a.get_flow_metrics()
         buy1 = sum(_sf(m1, "retail")[k] for k in ("buy",)) + _sf(m1, "mid")["buy"] + _sf(m1, "whale")["buy"]
         sell1 = _sf(m1, "retail")["sell"] + _sf(m1, "mid")["sell"] + _sf(m1, "whale")["sell"]
         assert float(buy1) == pytest.approx(1.0, abs=1e-6)
@@ -140,7 +144,7 @@ class TestSectorFlowLifecycle:
         # Janela 2 (sem reset entre janelas)
         w2 = [_trade(BASE + 60_000 + i * 100, 0.3, buy=(i % 2 == 0)) for i in range(10)]
         _feed(a, w2, BASE + 120_000)
-        m2 = a.get_flow_metrics(reference_epoch_ms=BASE + 120_000)
+        m2 = a.get_flow_metrics()
         # acumulou: janela1 + janela2
         buy2 = _sf(m2, "retail")["buy"] + _sf(m2, "mid")["buy"] + _sf(m2, "whale")["buy"]
         sell2 = _sf(m2, "retail")["sell"] + _sf(m2, "mid")["sell"] + _sf(m2, "whale")["sell"]
@@ -152,11 +156,11 @@ class TestSectorFlowLifecycle:
     def test_reset_clears_sector_flow(self):
         a = _mk_analyzer()
         _feed(a, [_trade(BASE, 2.0, buy=True)], BASE)
-        m1 = a.get_flow_metrics(reference_epoch_ms=BASE)
+        m1 = a.get_flow_metrics()
         assert float(_sf(m1, "whale")["buy"]) == 2.0
 
         a._reset_metrics()
-        m2 = a.get_flow_metrics(reference_epoch_ms=BASE + 100)
+        m2 = a.get_flow_metrics()
         for s in ("retail", "mid", "whale"):
             assert float(_sf(m2, s)["buy"]) == 0.0
             assert float(_sf(m2, s)["sell"]) == 0.0
@@ -172,8 +176,9 @@ class TestNoDedupContract:
 
     def test_duplicate_trade_doubles_metrics(self):
         a = _mk_analyzer()
-        t = _trade(BASE, 2.0, buy=True)
-        _feed(a, [t, t], BASE)  # mesmo trade duas vezes (mesmo T, p, q, m)
+        t = _trade(BASE - 1, 2.0, buy=True)
+        fecha = _trade(BASE, 0.1, buy=True)  # trade que fecha a janela
+        _feed(a, [t, t, fecha], BASE)  # mesmo trade duas vezes (mesmo T, p, q, m)
         m = a.get_flow_metrics(reference_epoch_ms=BASE)
         # CVD e sector dobram (nao ha deduplicacao)
         assert float(m["cvd"]) == pytest.approx(4.0, abs=1e-6)

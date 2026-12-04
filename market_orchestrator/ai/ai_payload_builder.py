@@ -632,9 +632,9 @@ def build_ai_input(
     # 2. Contexto de Fluxo (Flow Context)
     order_flow = flow_metrics.get("order_flow", {})
     whale_flow = {
-        "whale_delta": flow_metrics.get("whale_delta", 0),
-        "whale_buy_vol": flow_metrics.get("whale_buy_volume", 0),
-        "whale_sell_vol": flow_metrics.get("whale_sell_volume", 0)
+        "whale_delta": flow_metrics.get("whale_delta"),
+        "whale_buy_vol": flow_metrics.get("whale_buy_volume"),
+        "whale_sell_vol": flow_metrics.get("whale_sell_volume"),
     }
     
     flow_context = {

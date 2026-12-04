@@ -1289,7 +1289,10 @@ def create_absorption_event(
         # VP Dinâmico (com fallback estático leve)
         vp_fields: Dict[str, Any] = {}
         try:
-            cvd = float((flow_metrics or {}).get("cvd", 0.0))
+            _cvd_perfil_raw = (flow_metrics or {}).get("cvd", 0.0)
+            # CVD ausente (None): 0.0 so como entrada neutra do perfil (numero de faixas).
+            # O valor publicado em fluxo_continuo nao muda.
+            cvd = 0.0 if _cvd_perfil_raw is None else float(_cvd_perfil_raw)
             whale_buy = float((flow_metrics or {}).get("whale_buy_volume", 0.0))
             whale_sell = float((flow_metrics or {}).get("whale_sell_volume", 0.0))
             atr = float(ohlc["High"] - ohlc["Low"]) if prices.size > 0 else 0.0
@@ -1619,7 +1622,10 @@ def create_exhaustion_event(
         # VPD Dinâmico (com fallback)
         vp_fields: Dict[str, Any] = {}
         try:
-            cvd = float((flow_metrics or {}).get("cvd", 0.0))
+            _cvd_perfil_raw = (flow_metrics or {}).get("cvd", 0.0)
+            # CVD ausente (None): 0.0 so como entrada neutra do perfil (numero de faixas).
+            # O valor publicado em fluxo_continuo nao muda.
+            cvd = 0.0 if _cvd_perfil_raw is None else float(_cvd_perfil_raw)
             whale_buy = float((flow_metrics or {}).get("whale_buy_volume", 0.0))
             whale_sell = float((flow_metrics or {}).get("whale_sell_volume", 0.0))
             atr = float(ohlc["High"] - ohlc["Low"]) if prices.size > 0 else 0.0

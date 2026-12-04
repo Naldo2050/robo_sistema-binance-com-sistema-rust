@@ -179,5 +179,6 @@ def test_cvd_and_sectors_untouched_by_retention():
     wall[0] = CLOSE + 1273
     _feed(fa, wall, [(CLOSE + 424, 77167.0, 0.016, False)])
     m = fa.get_flow_metrics(reference_epoch_ms=CLOSE)
-    exp_cvd = sum((q if not mm else -q) for _, _, q, mm in trades) + 0.016
+    # so trades com T < CLOSE entram no CVD da janela (os pos-close ficam fora)
+    exp_cvd = sum((q if not mm else -q) for T, _, q, mm in trades if T < CLOSE)
     assert float(m["cvd"]) == pytest.approx(exp_cvd, abs=1e-9)
