@@ -1192,6 +1192,10 @@ class FlowAnalyzer(IFlowAnalyzer):
             logging.error(f"❌ Erro em get_flow_metrics: {e}", exc_info=True)
             return self._get_fallback_metrics(reference_epoch_ms, str(e))
 
+    # Folga de borda comprovada por stream vivo (ms). PROVISORIO, NAO CALIBRADO:
+    # justificado so por folgas observadas de 1,1 a 1,6 s no 1m.
+    _FLOW_EDGE_SILENCE_MAX_MS = 2000
+
     def _get_flow_window_integrity(
         self,
         snapshot: Dict[str, Any],
@@ -1216,6 +1220,29 @@ class FlowAnalyzer(IFlowAnalyzer):
                 oldest_ts = min(t["ts"] for t in relevant)
                 newest_ts = max(t["ts"] for t in relevant)
                 effective_duration_ms = newest_ts - oldest_ts
+                # Folga de borda: so conta como coberta com prova (fail-closed).
+                _tol = self._FLOW_EDGE_SILENCE_MAX_MS
+                _start_gap = max(0, oldest_ts - start_ms)
+                _end_gap = max(0, now_ms - newest_ts)
+                _pruned_edge = snapshot.get("_time_pruned_max_ts")
+                _start_proven = bool(
+                    first_trade_ts
+                    and first_trade_ts <= start_ms
+                    and (_pruned_edge is None or _pruned_edge < start_ms)
+                    and not (
+                        capacity_evictions > 0
+                        and last_capacity_eviction_ts >= start_ms - _tol
+                    )
+                    and _start_gap <= _tol
+                )
+                _end_proven = _end_gap <= _tol and any(
+                    t["ts"] > now_ms for t in trades
+                )
+                if _start_proven:
+                    effective_duration_ms += _start_gap
+                if _end_proven:
+                    effective_duration_ms += _end_gap
+                effective_duration_ms = min(effective_duration_ms, window_ms)
                 coverage_ratio = effective_duration_ms / window_ms
                 observed_age_ms = max(0, now_ms - first_trade_ts) if first_trade_ts else 0
 
