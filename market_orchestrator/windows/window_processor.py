@@ -446,6 +446,50 @@ def _populate_window_state(
     ws.mark_written("derivatives")
 
 
+def _feature_quality_columns(warmup_meta) -> Dict[str, Any]:
+    """Marca de qualidade das features gravada junto da linha do Parquet.
+
+    So marca, nao troca valores. Marca ausente, parcial ou de tipo inesperado
+    gera marked=False e os demais campos None (nunca True/9 por padrao).
+    Dados gravados com esta marca NAO sao para treinar ML/IA.
+    """
+    out: Dict[str, Any] = {
+        "marked": False,
+        "warmup_ready": None,
+        "ml_usable": None,
+        "features_real_count": None,
+        "default_features": None,
+        "history_count": None,
+        "min_history_needed": None,
+    }
+    meta = warmup_meta if isinstance(warmup_meta, dict) else {}
+    ready = meta.get("_warmup_ready")
+    usable = meta.get("_ml_usable")
+    real_count = meta.get("_features_real_count")
+    default_list = meta.get("_features_default_list")
+    history = meta.get("_history_count")
+    min_needed = meta.get("_min_history_needed")
+    valid = (
+        isinstance(ready, bool)
+        and isinstance(usable, bool)
+        and isinstance(real_count, int) and not isinstance(real_count, bool)
+        and isinstance(default_list, (list, tuple))
+        and isinstance(history, int) and not isinstance(history, bool)
+        and isinstance(min_needed, int) and not isinstance(min_needed, bool)
+    )
+    if not valid:
+        return out
+    return {
+        "marked": True,
+        "warmup_ready": ready,
+        "ml_usable": usable,
+        "features_real_count": real_count,
+        "default_features": [str(x) for x in default_list],
+        "history_count": history,
+        "min_history_needed": min_needed,
+    }
+
+
 def _populate_window_state_indicators(
     ws, computed_features: Dict[str, Any],
     mtf_trends: Optional[Dict[str, Any]],
@@ -1134,6 +1178,12 @@ def process_window_snapshot(
                 
                 if not _window_cancelled(cancel_event) and feature_store is not None and features_to_save is not None:
                     window_id = f"{bot.symbol}_{close_ms}"
+                    # Defeito 5: grava a marca de qualidade (copia; o dict que vai ao modelo nao muda).
+                    if isinstance(features_to_save, dict):
+                        features_to_save = {
+                            **features_to_save,
+                            "feature_quality": _feature_quality_columns(locals().get("_warmup_meta")),
+                        }
                     feature_store.save_features(window_id, features_to_save)
             except Exception as e:
                 logging.error(
