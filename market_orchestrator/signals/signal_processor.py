@@ -121,11 +121,9 @@ def process_signals(
     # --------------------------------------------------------
     features = pipeline.get_final_features()
     _is_canc = cancel_event is not None and cancel_event.is_set()
-    if not _is_canc:
-        bot.feature_store.save_features(
-            window_id=str(close_ms),
-            features=features,
-        )
+    # Persistencia de features: feita uma unica vez em window_processor.py
+    # (feature_store.save_features, ID simbolo_close_ms). Nao gravar aqui,
+    # para evitar duas linhas por janela no Parquet (defeito 4).
 
     ml_payload = features.get("ml_features", {}) or {}
     enriched_snapshot = features.get("enriched", {}) or {}
