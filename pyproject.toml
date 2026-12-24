@@ -1,15 +1,10 @@
-[tool.black]
-line-length = 100
-target-version = ['py312']
-
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-select = ["E", "F", "B", "I"]
-ignore = ["E501"] # Deixar que o black cuide de line length
 
 [tool.ruff.lint]
-# Desativar regras conflitantes se necessário
+select = ["E", "F", "B", "I"]
+ignore = ["E501"]  # Comprimento de linha delegado ao Ruff Formatter (line-length = 100)
 
 [tool.pyright]
 # Configurações do Pylance

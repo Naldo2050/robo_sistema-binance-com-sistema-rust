@@ -18,10 +18,16 @@ jobs:
           python-version: "3.11"
           cache: pip
       - run: pip install ruff mypy
-      - name: Ruff lint
-        run: python scripts/ci/check_diff_ruff.py --base origin/main --select E,F,W --ignore E501
-      - name: Ruff format check
-        run: ruff format --check . || true
+      - name: Ruff lint (gate incremental)
+        run: python scripts/ci/check_diff_ruff.py --base origin/main
+      - name: Ruff Formatter check (informativo - dívida histórica)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: ruff format --check .
+      - name: Mypy configured scope (informativo - dívida histórica)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: mypy
 
   test-unit:
     runs-on: ubuntu-latest
@@ -146,7 +152,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: coverage-report-${{ matrix.python-version }}
-          path: htmlcov/
+          path: coverage_html/
           retention-days: 30
 
       - name: Upload to Codecov

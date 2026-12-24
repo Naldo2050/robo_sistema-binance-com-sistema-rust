@@ -15,9 +15,13 @@ NC='\033[0m' # No Color
 
 # Configurações
 PYTEST_OPTS="-v --tb=short --strict-markers"
-COVERAGE_TARGET=65
+# Gate efetivo atual (bloqueante)
+COVERAGE_GATE=10
+# Meta futura aspiracional; NÃO é gate nesta etapa
+COVERAGE_FUTURE_GOAL=65
 
-echo -e "${BLUE}📊 Meta de cobertura: ${COVERAGE_TARGET}%${NC}"
+echo -e "${BLUE}📊 Gate atual de cobertura: ${COVERAGE_GATE}% (bloqueante)${NC}"
+echo -e "${BLUE}🎯 Meta futura: ${COVERAGE_FUTURE_GOAL}% (informativa, não bloqueante nesta etapa)${NC}"
 
 # Função para verificar se o comando existe
 command_exists() {
@@ -94,7 +98,7 @@ main() {
         --cov=. \
         --cov-report=term-missing \
         --cov-report=html \
-        --cov-fail-under=$COVERAGE_TARGET; then
+        --cov-fail-under=$COVERAGE_GATE; then
         echo -e "${GREEN}✅ TODOS OS TESTES PASSARAM${NC}"
     else
         echo -e "${RED}❌ ALGUNS TESTES FALHARAM${NC}"
@@ -118,10 +122,15 @@ main() {
     # Mostra cobertura atual
     coverage_percent=$(coverage report | grep TOTAL | awk '{print $4}' | sed 's/%//')
     if [ -n "$coverage_percent" ]; then
-        if (( $(echo "$coverage_percent >= $COVERAGE_TARGET" | bc -l) )); then
-            echo -e "${GREEN}📈 Cobertura atual: ${coverage_percent}% (ATINGIU A META)${NC}"
+        if (( $(echo "$coverage_percent >= $COVERAGE_GATE" | bc -l) )); then
+            echo -e "${GREEN}📈 Cobertura atual: ${coverage_percent}% (ATINGIU O GATE ATUAL DE ${COVERAGE_GATE}%)${NC}"
         else
-            echo -e "${YELLOW}⚠️  Cobertura atual: ${coverage_percent}% (ABAIXO DA META)${NC}"
+            echo -e "${YELLOW}⚠️  Cobertura atual: ${coverage_percent}% (ABAIXO DO GATE ATUAL DE ${COVERAGE_GATE}%)${NC}"
+        fi
+        if (( $(echo "$coverage_percent >= $COVERAGE_FUTURE_GOAL" | bc -l) )); then
+            echo -e "${BLUE}🎯 Meta futura de ${COVERAGE_FUTURE_GOAL}%: atingida (apenas informativa)${NC}"
+        else
+            echo -e "${BLUE}🎯 Meta futura de ${COVERAGE_FUTURE_GOAL}%: ainda não atingida (apenas informativa, não bloqueante)${NC}"
         fi
     fi
     

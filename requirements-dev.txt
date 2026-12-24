@@ -6,3 +6,7 @@ mypy>=1.10.0
 playwright>=1.40.0
 ruff==0.17.4
 PyYAML==6.0.3
+
+# API HTTP opcional de monitoramento (scripts/app.py) e testes do guard
+# do auto-fixer. Não é dependência do bot de trading.
+fastapi==0.166.0
