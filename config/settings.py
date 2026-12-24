@@ -1,5 +1,5 @@
 import os
-from config.env_policy import maybe_load_dotenv
+from config.env_policy import maybe_load_dotenv, parse_env_bool
 
 # PF-D: carregamento .env centralizado e desabilitável. LOAD_DOTENV=0 ou
 # OBSERVATION_MODE=1 => NÃO carrega (observation nunca carrega). Default
@@ -91,6 +91,11 @@ ORDERBOOK_RETRY_DELAY = 2.0
 ORDERBOOK_MAX_RETRIES = 3
 ORDERBOOK_MAX_REQUESTS_PER_MIN = 10
 ORDERBOOK_CACHE_TTL = 15.0
+# Limite explícito de freshness para decisão operacional (s). Alinhado ao TTL de
+# domínio do book 1m (15s), separado do SLA de offset do fetch síncrono
+# (ORDERBOOK_SYNC_TIMEOUT_SEC = 1.5s) e da retenção operacional de diagnóstico
+# (ORDERBOOK_FALLBACK_MAX_AGE).
+ORDERBOOK_DECISION_MAX_AGE_SEC = 15.0
 ORDERBOOK_MAX_STALE = 60.0
 ORDERBOOK_MIN_DEPTH_USD = 1_000.0
 ORDERBOOK_ALLOW_PARTIAL = False
@@ -238,6 +243,11 @@ AI_ANALYSIS_INTERVAL = 300     # 5 minutos (Evita spammar a Groq)
 # Otimização de IA - pula análise quando volume baixo em regime lateral
 AI_SKIP_VOLUME_THRESHOLD = 100_000  # USD - threshold para pular IA em sideways
 
+# ===== IA (opt-in explícito) =====
+# Default False: ausência da flag mantém a IA desligada. Valor inválido
+# falha na importação (parse_env_bool -> ValueError), nunca é tratado como True.
+AI_ENABLED = parse_env_bool("AI_ENABLED", default=False)
+
 # ===== ML / HYBRID DECISION =====
 HYBRID_ENABLED = False          # Desativado até dataset ter 500+ amostras balanceadas
 # NOTA: O estado de ML obsoleto é controlado na fonte via ml/models/model_metadata_latest.json
@@ -250,6 +260,12 @@ AI_MIN_INTERVAL_SEC = 300      # Intervalo mínimo entre análises da IA (5 min,
 AI_TEST_MIN_CHARS = 10         # Mínimo de chars para teste da IA ser considerado ok
 MIN_TRADES_FOR_PIPELINE = 10   # Mínimo de trades por janela para processar pipeline
 WARMUP_WINDOWS = 3             # Janelas de aquecimento após reconexão
+# ===== Continuidade / qualidade =====
+WARMUP_INITIAL_WINDOWS = 3     # default; 0 desativa warmup inicial
+GAP_REORDER_GRACE_MS = 5_000
+CRITICAL_FLOW_WINDOWS = ("1m", "5m", "15m")
+CONTINUITY_QUALITY_STRICT = True
+PAPER_REQUIRE_ELIGIBLE_SIGNAL = True
 
 # ===== CVD DIVERGENCE (correção pós-reset) =====
 CVD_DIV_WARMUP_SECONDS = 300      # Supressão da divergência CVD após reset do FlowAnalyzer (Camada 1)

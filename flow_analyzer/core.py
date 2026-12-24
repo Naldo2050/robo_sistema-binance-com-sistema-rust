@@ -187,6 +187,14 @@ class FlowAnalyzer(IFlowAnalyzer):
             _get_config("CVD_RESET_INTERVAL_HOURS", DEFAULT_CVD_RESET_INTERVAL_HOURS) 
             * 3600 * 1000
         )
+        # Segmento de continuidade (aditivo): CVD no início do segmento e
+        # geração do reset orgânico. Não altera o comportamento legado.
+        self._cvd_reset_generation = 0
+        self._segment_id: Optional[str] = None
+        self._segment_connection_epoch: int = 0
+        self._segment_start_ms: Optional[int] = None
+        self._segment_start_cvd = Decimal("0")
+        self._segment_start_generation = 0
         
         # === THREAD SAFETY ===
         self._lock = RLock()
@@ -869,6 +877,101 @@ class FlowAnalyzer(IFlowAnalyzer):
         except Exception:
             self._in_burst = False
     
+    # ==========================================================================
+    # CONTINUIDADE / SEGMENTO / CHECKPOINT (ADITIVO)
+    # ==========================================================================
+    def begin_segment(
+        self,
+        segment_id: Optional[str],
+        connection_epoch: int,
+        at_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Registra o início lógico de um segmento sem resetar o CVD.
+
+        Idempotente para o mesmo ``segment_id``. Se o reset orgânico ocorrer
+        depois, ``cvd_since_segment_start`` fica nulo (fail-closed).
+        """
+        with self._lock:
+            if segment_id is not None and segment_id == self._segment_id:
+                return {
+                    "segment_id": self._segment_id,
+                    "connection_epoch": self._segment_connection_epoch,
+                    "segment_start_cvd": float(self._segment_start_cvd),
+                    "segment_start_ms": self._segment_start_ms,
+                    "cvd_reset_generation": self._cvd_reset_generation,
+                }
+            now_ms = int(at_ms) if at_ms is not None else self._get_synced_timestamp_ms()
+            self._segment_id = segment_id
+            self._segment_connection_epoch = int(connection_epoch)
+            self._segment_start_ms = now_ms
+            self._segment_start_cvd = self.cvd
+            self._segment_start_generation = self._cvd_reset_generation
+            return {
+                "segment_id": self._segment_id,
+                "connection_epoch": self._segment_connection_epoch,
+                "segment_start_cvd": float(self._segment_start_cvd),
+                "segment_start_ms": self._segment_start_ms,
+                "cvd_reset_generation": self._cvd_reset_generation,
+            }
+
+    def capture_checkpoint(
+        self,
+        close_ms: int,
+        *,
+        connection_epoch: Optional[int] = None,
+        segment_id: Optional[str] = None,
+        cvd_total_crosses_gap: bool = False,
+        cvd_segment_crosses_gap: bool = False,
+    ) -> Dict[str, Any]:
+        """Captura escalares de fluxo no fechamento, sob lock.
+
+        As métricas rolling continuam sendo recalculadas no worker com
+        ``reference_epoch_ms=close_ms``. Apenas os escalares são congelados
+        aqui, antes de qualquer trade posterior.
+        """
+        with self._lock:
+            now_ms = int(close_ms)
+            snapshot = self._create_snapshot(now_ms)
+            integrity = self._get_flow_window_integrity(snapshot, now_ms)
+            cvd_total = float(snapshot.get("cvd") or 0.0)
+            reset_in_segment = (
+                self._segment_start_generation != self._cvd_reset_generation
+            )
+            cvd_since = (
+                None if reset_in_segment else cvd_total - float(self._segment_start_cvd)
+            )
+            last_trade_ts = snapshot.get("_max_ts_seen")
+            if last_trade_ts is None:
+                flow_trades = snapshot.get("flow_trades") or []
+                last_trade_ts = max((t.get("ts", 0) for t in flow_trades), default=None)
+            return {
+                "checkpoint_version": 1,
+                "checkpoint_source": "close",
+                "checkpoint_ms": now_ms,
+                "connection_epoch": int(
+                    connection_epoch
+                    if connection_epoch is not None
+                    else self._segment_connection_epoch
+                ),
+                "segment_id": (
+                    segment_id if segment_id is not None else self._segment_id
+                ),
+                "cvd_total": cvd_total,
+                "cvd_since_segment_start": cvd_since,
+                "cvd_total_crosses_gap": bool(cvd_total_crosses_gap),
+                "cvd_segment_crosses_gap": bool(cvd_segment_crosses_gap),
+                "cvd_reset_in_segment": bool(reset_in_segment),
+                "last_cvd_reset_ms": (
+                    int(self.last_reset_ms) if reset_in_segment else None
+                ),
+                "whale_buy_volume": float(snapshot.get("whale_buy_volume") or 0.0),
+                "whale_sell_volume": float(snapshot.get("whale_sell_volume") or 0.0),
+                "whale_delta": float(snapshot.get("whale_delta") or 0.0),
+                "out_of_order_count": int(snapshot.get("_out_of_order_count") or 0),
+                "last_trade_ts": last_trade_ts,
+                "flow_window_integrity": integrity,
+            }
+
     def _check_reset(self) -> None:
         """Verifica se deve resetar métricas."""
         now_ms = self._get_synced_timestamp_ms()
@@ -879,6 +982,7 @@ class FlowAnalyzer(IFlowAnalyzer):
     def _reset_metrics(self) -> None:
         """Reseta todas as métricas acumuladas."""
         self.cvd = DECIMAL_ZERO
+        self._cvd_reset_generation += 1
         self.whale_buy_volume = DECIMAL_ZERO
         self.whale_sell_volume = DECIMAL_ZERO
         self.whale_delta = DECIMAL_ZERO
@@ -973,10 +1077,14 @@ class FlowAnalyzer(IFlowAnalyzer):
                 '_is_buyer_maker_conversions': self._is_buyer_maker_conversions,
                 '_volume_discrepancies': self._volume_discrepancies,
                 '_out_of_order_count': self._out_of_order_count,  # NOVO
+                '_max_ts_seen': self._max_ts_seen,
                 '_flow_first_trade_ts': self._flow_first_trade_ts,
                 '_flow_trades_capacity_evictions_total': self._flow_trades_capacity_evictions_total,
                 '_flow_trades_last_capacity_eviction_ts': self._flow_trades_last_capacity_eviction_ts,
                 '_time_pruned_max_ts': self._time_pruned_max_ts,
+                '_segment_start_cvd': self._segment_start_cvd,
+                '_segment_start_generation': self._segment_start_generation,
+                '_cvd_reset_generation': self._cvd_reset_generation,
             }
             
             # Contadores thread-safe
@@ -1090,6 +1198,7 @@ class FlowAnalyzer(IFlowAnalyzer):
             window_ms = window_min * 60 * 1000
             start_ms = now_ms - window_ms
             relevant = [t for t in trades if start_ms <= t["ts"] <= now_ms]
+            effective_window_ms = window_ms
 
             if not relevant:
                 status = "WARMING_UP"
@@ -1097,8 +1206,41 @@ class FlowAnalyzer(IFlowAnalyzer):
             else:
                 oldest_ts = min(t["ts"] for t in relevant)
                 newest_ts = max(t["ts"] for t in relevant)
-                effective_duration_ms = newest_ts - oldest_ts
-                coverage_ratio = effective_duration_ms / window_ms
+
+                # Cobertura ancorada na fronteira: o último trade ANTERIOR ao
+                # início da janela prova que o feed/histórico já estava vivo
+                # em start_ms. Sem essa âncora (cold start ou prefixo
+                # perdido), o intervalo observável começa no primeiro trade
+                # da própria janela. O silêncio no INÍCIO da janela é
+                # tolerado apenas quando provado por âncora; silêncio no FIM
+                # continua reduzindo a cobertura. O denominador é sempre a
+                # janela nominal — nunca o relógio do worker.
+                anchor_ts = None
+                for _trade in trades:
+                    _ts = _trade["ts"]
+                    if _ts < start_ms and (anchor_ts is None or _ts > anchor_ts):
+                        anchor_ts = _ts
+                if anchor_ts is not None:
+                    # A âncora prova que o feed estava vivo na fronteira;
+                    # mede-se contra a janela nominal e tolera-se o silêncio
+                    # de mercado entre start_ms e o primeiro trade.
+                    duration_start_ms = anchor_ts
+                    effective_window_ms = window_ms
+                else:
+                    # Cold start: se o stream começou dentro da janela, o
+                    # histórico disponível começa no primeiro trade observado
+                    # (não houve perda antes disso). Prefixo perdido com
+                    # first_trade_ts <= start continua usando o denominador
+                    # cheio e a regra P06 abaixo.
+                    duration_start_ms = oldest_ts
+                    available_start_ms = (
+                        max(start_ms, first_trade_ts)
+                        if first_trade_ts and first_trade_ts > start_ms
+                        else start_ms
+                    )
+                    effective_window_ms = max(1, now_ms - available_start_ms)
+                effective_duration_ms = newest_ts - duration_start_ms
+                coverage_ratio = effective_duration_ms / effective_window_ms
                 observed_age_ms = max(0, now_ms - first_trade_ts) if first_trade_ts else 0
 
                 if coverage_ratio >= 0.99:
@@ -1130,7 +1272,7 @@ class FlowAnalyzer(IFlowAnalyzer):
             result[f"{window_min}m"] = {
                 "status": status,
                 "effective_coverage_pct": round(
-                    min(100.0, effective_duration_ms / window_ms * 100.0), 1
+                    min(100.0, effective_duration_ms / effective_window_ms * 100.0), 1
                 ),
                 "is_temporal_coverage_valid": status == "FULL",
             }
@@ -1172,8 +1314,21 @@ class FlowAnalyzer(IFlowAnalyzer):
             1 for t in snapshot.get('flow_trades', []) if t['ts'] >= min_cutoff
         )
         
+        reset_in_segment = (
+            snapshot.get('_segment_start_generation', 0)
+            != snapshot.get('_cvd_reset_generation', 0)
+        )
+        cvd_since_segment = (
+            None
+            if reset_in_segment
+            else decimal_round(
+                float(snapshot['cvd']) - float(snapshot.get('_segment_start_cvd', 0))
+            )
+        )
         metrics = {
             "cvd": cvd,
+            "cvd_since_segment_start": cvd_since_segment,
+            "cvd_reset_in_segment": bool(reset_in_segment),
             "whale_buy_volume": whale_buy,
             "whale_sell_volume": whale_sell,
             "whale_delta": whale_delta,

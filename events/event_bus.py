@@ -322,6 +322,11 @@ class EventBus:
         # ✅ Se for None, retorna None
         if value is None:
             return None
+
+        # ✅ Preserva booleans (bool é subclasse de int em Python; converter
+        # para 1/0 quebraria contratos fail-closed como ContinuityQuality).
+        if isinstance(value, bool):
+            return value
         
         # ✅ NOVO: Preserva strings conhecidas que não são números
         if isinstance(value, str):
@@ -434,6 +439,12 @@ class EventBus:
         for key, value in event.items():
             if value is None:
                 normalized[key] = None
+                continue
+
+            # Contrato de continuidade viaja imutável (schema_version, bools,
+            # reasons, coverage_ratio None etc.); não normalizar numericamente.
+            if key == "continuity" and isinstance(value, dict):
+                normalized[key] = value
                 continue
             
             # Normaliza listas

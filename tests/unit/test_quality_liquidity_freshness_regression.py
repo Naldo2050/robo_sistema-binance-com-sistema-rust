@@ -214,6 +214,49 @@ def _ob_event_with_source(source: str, *, has_cached: bool = False, has_stale: b
     }
 
 
+def _eligible_continuity(close_ms: int) -> dict:
+    from common.continuity_quality import STATUS_FULL, stamp_window_quality
+
+    seg_id = f"BTCUSDT:fut_agg:e000001:{close_ms - 180_000}"
+    return stamp_window_quality(
+        connection_epoch=1,
+        segment_id=seg_id,
+        window_uid=f"{seg_id}:w{close_ms}",
+        window_start_ms=close_ms - 60_000,
+        window_end_ms=close_ms,
+        closed_at_ms=close_ms,
+        status=STATUS_FULL,
+        quality_known=True,
+        quality_reasons=[],
+        coverage={
+            "observed_trade_count": 10,
+            "observed_agg_id_count": 10,
+            "first_trade_id": 1,
+            "last_trade_id": 10,
+            "first_trade_ts": close_ms - 59_000,
+            "last_trade_ts": close_ms - 10,
+        },
+        flow_checkpoint={
+            "checkpoint_version": 1,
+            "checkpoint_source": "close",
+            "checkpoint_ms": close_ms,
+            "connection_epoch": 1,
+            "segment_id": seg_id,
+            "cvd_total": 10.0,
+            "cvd_since_segment_start": 10.0,
+            "cvd_total_crosses_gap": False,
+            "cvd_segment_crosses_gap": False,
+            "cvd_reset_in_segment": False,
+            "flow_window_integrity": {
+                "1m": {"status": "FULL"},
+                "5m": {"status": "FULL"},
+                "15m": {"status": "FULL"},
+            },
+        },
+        no_gap=True,
+    ).to_dict()
+
+
 def _enrich_signal_with_ob_source(source: str, *, has_cached: bool = False, has_stale: bool = False) -> dict:
     """Executa o caminho REAL de produção: mo._enrich_signal + event bus."""
     bot = _FakeBot()
@@ -244,6 +287,7 @@ def _enrich_signal_with_ob_source(source: str, *, has_cached: bool = False, has_
         "volume_compra": 70.0,
         "volume_venda": 30.0,
         "ativo": "BTCUSDT",
+        "continuity": _eligible_continuity(1_700_000_000_000),
     }
 
     try:
@@ -506,3 +550,304 @@ def test_caso_m_live_source_no_freshness_issue():
     assert s["reliable"] is True
     assert s["confidence_cap"] == 1.0
     assert not any("stale" in i.lower() or "fallback" in i.lower() for i in s["issues"])
+
+
+# ---------------------------------------------------------------------------
+# ORDERBOOK FRESHNESS PARA DECISAO (fresh_for_decision != is_valid)
+# Contrato: validade estrutural do snapshot e separada de freshness; limite
+# explicito ORDERBOOK_DECISION_MAX_AGE_SEC; idade desconhecida => fail-closed;
+# book stale/ausente/invalido nunca alimenta features nem gera sinal/ordem.
+# ---------------------------------------------------------------------------
+import time as _time
+from unittest.mock import MagicMock
+
+import market_orchestrator.orderbook.orderbook_wrapper as obw
+from market_orchestrator.signals.signal_processor import process_signals
+
+
+@dataclass
+class _ObBot:
+    symbol: str = "BTCUSDT"
+    market_symbol: str = "BTCUSDT"
+    window_count: int = 3
+    should_stop: bool = False
+    is_cleaning_up: bool = False
+    orderbook_analyzer: Any = None
+    last_valid_orderbook: Optional[Dict[str, Any]] = None
+    last_valid_orderbook_time: float = 0.0
+    orderbook_fetch_failures: int = 0
+    orderbook_emergency_mode: bool = True
+    _orderbook_refresh_lock: Any = field(default_factory=threading.Lock)
+    _orderbook_background_refresh: bool = False
+    _orderbook_bg_min_interval: float = 999.0
+    _last_async_ob_refresh: float = 0.0
+    _orderbook_refresh_thread: Any = None
+    orderbook_top_n: int = 20
+    orderbook_limit: int = 100
+
+
+def _live_event(exchange_ms: int, bid: float = 15000.0, ask: float = 16000.0) -> dict:
+    return {
+        "is_valid": True,
+        "timestamps": {"exchange_ms": exchange_ms, "received_ms": exchange_ms + 10},
+        "orderbook_data": {"bid_depth_usd": bid, "ask_depth_usd": ask},
+        "data_quality": {"is_valid": True, "data_source": "live", "age_seconds": 0.0},
+    }
+
+
+def _seed_cache(bot: _ObBot, exchange_ms: int, age_s: float) -> None:
+    bot.last_valid_orderbook = _live_event(exchange_ms, bid=18000.0, ask=19000.0)
+    bot.last_valid_orderbook_time = _time.time() - age_s
+
+
+def test_ob_fresh_live_fetch_is_fresh_for_decision(monkeypatch):
+    bot = _ObBot()
+    close_ms = int(_time.time() * 1000)
+    evt = _live_event(close_ms + 120)
+    monkeypatch.setattr(obw, "run_orderbook_analyze", lambda *_a, **_k: evt)
+    out = obw.fetch_orderbook_with_retry(bot, close_ms=close_ms, timeout_sec=1.5)
+    assert out["source"] == "live_sync"
+    assert out["fresh_for_decision"] is True
+    assert out["stale_reason"] is None
+    assert out["age_at_consume_ms"] is not None
+    assert out["orderbook_freshness"]["decision_max_age_ms"] == 15_000
+    assert out["data_quality"]["fresh_for_decision"] is True
+
+
+def test_ob_fresh_cache_within_decision_limit_is_allowed(monkeypatch):
+    bot = _ObBot()
+    close_ms = int(_time.time() * 1000)
+    _seed_cache(bot, close_ms - 2500, 2.5)
+    monkeypatch.setattr(obw, "run_orderbook_analyze", lambda *_a, **_k: None)
+    out = obw.fetch_orderbook_with_retry(bot, close_ms=close_ms, timeout_sec=1.5)
+    assert out["source"] == "cache_bg"
+    assert out["fresh_for_decision"] is True
+    assert out["stale_reason"] is None
+    assert 2000 <= out["age_at_consume_ms"] <= 15_000
+    assert out["is_valid"] is True
+
+
+def test_ob_stale_cache_is_valid_structurally_but_not_fresh(monkeypatch):
+    bot = _ObBot()
+    close_ms = int(_time.time() * 1000)
+    # 61s < ORDERBOOK_FALLBACK_MAX_AGE (retencao) mas >> limite de decisao
+    _seed_cache(bot, close_ms - 61_000, 61.0)
+    monkeypatch.setattr(obw, "run_orderbook_analyze", lambda *_a, **_k: None)
+    out = obw.fetch_orderbook_with_retry(bot, close_ms=close_ms, timeout_sec=1.5)
+    assert out["is_valid"] is True  # validade estrutural preservada
+    assert out["fresh_for_decision"] is False
+    assert out["stale_reason"] == "ORDERBOOK_CACHE_STALE"
+    assert out["age_at_consume_ms"] >= 61_000
+    assert out["orderbook_freshness"]["is_structurally_valid"] is True
+
+
+def test_ob_rejected_fetch_with_stale_cache_reproduces_w0020_w0021(monkeypatch):
+    bot = _ObBot()
+    close_ms = int(_time.time() * 1000)
+    _seed_cache(bot, close_ms - 59_000, 61.2)
+    rejected = _live_event(close_ms + 3387, bid=50000.0, ask=55000.0)
+    monkeypatch.setattr(obw, "run_orderbook_analyze", lambda *_a, **_k: rejected)
+    out = obw.fetch_orderbook_with_retry(bot, close_ms=close_ms, timeout_sec=1.5)
+    assert out["source"] == "cache_bg"
+    assert out["orderbook_data"]["bid_depth_usd"] == 18000.0  # nao o rejeitado
+    assert out["fresh_for_decision"] is False
+    assert out["stale_reason"] == "FETCH_OFFSET_EXCEEDED_CACHE_STALE"
+
+
+def test_ob_legacy_captured_cache_bg_event_is_stale_in_replay():
+    # Forma exata do ob_event capturado em W0021 (sem campos novos).
+    legacy = {
+        "is_valid": True,
+        "source": "cache_bg",
+        "cache_age_ms": 58473,
+        "snapshot_offset_ms": 58473,
+        "timestamps": {"exchange_ms": 1797507121527},
+        "orderbook_data": {"bid_depth_usd": 18000.0, "ask_depth_usd": 19000.0},
+        "data_quality": {"is_valid": True, "data_source": "cache", "age_seconds": 61.16},
+    }
+    res = obw.evaluate_orderbook_freshness(legacy, close_ms=1797507180000)
+    assert res["fresh_for_decision"] is False
+    assert res["stale_reason"] == "ORDERBOOK_CACHE_STALE"
+    assert res["age_at_consume_ms"] >= 61_000
+    live_legacy = {
+        "is_valid": True,
+        "source": "live_sync",
+        "timestamps": {"exchange_ms": 1797507060763},
+        "orderbook_data": {"bid_depth_usd": 15000.0, "ask_depth_usd": 16000.0},
+        "data_quality": {"is_valid": True, "data_source": "live", "age_seconds": 0.0},
+    }
+    res_ok = obw.evaluate_orderbook_freshness(live_legacy, close_ms=1797507060000)
+    assert res_ok["fresh_for_decision"] is True
+
+
+@pytest.mark.parametrize("emergency_mode", [True, False])
+def test_ob_absent_cache_never_fabricates_neutral_depth(monkeypatch, emergency_mode):
+    bot = _ObBot(orderbook_emergency_mode=emergency_mode)
+    close_ms = int(_time.time() * 1000)
+    monkeypatch.setattr(obw, "run_orderbook_analyze", lambda *_a, **_k: None)
+    out = obw.fetch_orderbook_with_retry(bot, close_ms=close_ms, timeout_sec=1.5)
+    assert out["fresh_for_decision"] is False
+    assert out["stale_reason"] in ("ORDERBOOK_UNAVAILABLE", "ORDERBOOK_INVALID")
+    assert out["orderbook_data"] == {}
+    assert out["spread_metrics"] == {}
+    assert "1000.0" not in repr(out.get("orderbook_data")) + repr(out.get("spread_metrics"))
+    assert out["age_at_consume_ms"] is None
+
+
+def test_ob_unknown_age_is_fail_closed():
+    no_ts = {
+        "is_valid": True,
+        "source": "live_sync",
+        "orderbook_data": {"bid_depth_usd": 15000.0, "ask_depth_usd": 16000.0},
+    }
+    res = obw.evaluate_orderbook_freshness(no_ts, close_ms=1_700_000_000_000)
+    assert res["fresh_for_decision"] is False
+    assert res["stale_reason"] == "ORDERBOOK_AGE_UNKNOWN"
+    assert res["age_at_consume_ms"] is None
+    bad_ts = dict(no_ts, timestamps={"exchange_ms": None})
+    assert obw.evaluate_orderbook_freshness(bad_ts, close_ms=1_700_000_000_000)[
+        "stale_reason"
+    ] == "ORDERBOOK_AGE_UNKNOWN"
+    assert obw.evaluate_orderbook_freshness(None)["fresh_for_decision"] is False
+    assert obw.evaluate_orderbook_freshness({})["stale_reason"] == "ORDERBOOK_UNAVAILABLE"
+
+
+def test_ob_decision_limit_is_explicit_and_independent_of_fetch_offset_sla():
+    import config as _cfg
+
+    assert obw.get_orderbook_decision_max_age_ms() == int(
+        _cfg.ORDERBOOK_DECISION_MAX_AGE_SEC * 1000
+    )
+    assert obw.get_orderbook_decision_max_age_ms() != int(
+        _cfg.ORDERBOOK_SYNC_TIMEOUT_SEC * 1000
+    )
+    assert obw.get_orderbook_decision_max_age_ms() < int(
+        _cfg.ORDERBOOK_FALLBACK_MAX_AGE * 1000
+    )
+    ev = _live_event(1_700_000_000_000)
+    ok = obw.evaluate_orderbook_freshness(
+        ev, close_ms=1_700_000_000_000, consumed_at_ms=1_700_000_014_000
+    )
+    bad = obw.evaluate_orderbook_freshness(
+        ev, close_ms=1_700_000_000_000, consumed_at_ms=1_700_000_016_000
+    )
+    assert ok["fresh_for_decision"] is True
+    assert bad["fresh_for_decision"] is False
+
+
+def _stale_freshness() -> dict:
+    return {
+        "consumed": True,
+        "source": "cache_bg",
+        "is_structurally_valid": True,
+        "age_at_consume_ms": 61_908,
+        "decision_max_age_ms": 15_000,
+        "fresh_for_decision": False,
+        "stale_reason": "FETCH_OFFSET_EXCEEDED_CACHE_STALE",
+    }
+
+
+def _run_process_signals(orderbook_freshness, ob_event):
+    close_ms = 1_700_000_000_000
+    bot = MagicMock()
+    bot.symbol = "BTCUSDT"
+    bot.window_count = 7
+    bot.time_manager.now_utc_iso.return_value = "2026-12-17T00:00:00+00:00"
+    bot.pattern_ohlc_history = []
+    pipeline = MagicMock()
+    pipeline.get_final_features.return_value = {
+        "ml_features": {},
+        "enriched": {"ohlc": {"close": 100.0}},
+        "contextual": {},
+    }
+    pipeline.df = None
+    signals = [
+        {
+            "tipo_evento": "Absorção",
+            "resultado_da_batalha": "Absorção de Venda",
+            "is_signal": True,
+            "delta": 3.0,
+            "volume_total": 10.0,
+        }
+    ]
+    process_signals(
+        bot,
+        signals,
+        pipeline,
+        {},
+        {},
+        {"mtf_trends": {}},
+        ob_event,
+        {"ohlc": {"close": 100.0}, "volume_total": 10.0},
+        close_ms,
+        6.5,
+        3.5,
+        [{"p": 100.0, "q": 1.0, "T": close_ms - 10}],
+        continuity_quality=_eligible_continuity(close_ms),
+        orderbook_freshness=orderbook_freshness,
+    )
+    return bot, signals
+
+
+def test_stale_book_blocks_signal_keeps_trade_continuity_full_and_hides_book():
+    stale_book = _live_event(1_699_999_940_000, bid=18000.0, ask=19000.0)
+    bot, signals = _run_process_signals(_stale_freshness(), stale_book)
+    for sig in signals:
+        assert sig["continuity"]["status"] == "FULL"  # trades continuam FULL
+        assert sig["continuity"]["decision_eligible"] is True
+        assert sig["decision_eligible"] is False
+        assert sig["publish_disposition"] == "AUDIT_ONLY"
+        assert sig["orderbook_freshness"]["fresh_for_decision"] is False
+        assert sig["orderbook_freshness"]["stale_reason"].endswith("CACHE_STALE")
+    # book stale nao vaza para o enriquecimento do sinal
+    assert bot._enrich_signal.called
+    for call in bot._enrich_signal.call_args_list:
+        assert call.args[10] == {}
+    bot._process_institutional_alerts.assert_not_called()
+
+
+def test_stale_book_gate_publishes_only_signal_audit_never_signal():
+    bot = _FakeBot()
+    close_ms = 1_700_000_000_000
+    stale = _stale_freshness()
+    base = {
+        "tipo_evento": "ABSORÇÃO",
+        "resultado_da_batalha": "Demanda Forte",
+        "descricao": "Evento de teste",
+        "delta": 10.0,
+        "volume_total": 100.0,
+        "volume_compra": 70.0,
+        "volume_venda": 30.0,
+        "ativo": "BTCUSDT",
+        "continuity": _eligible_continuity(close_ms),
+        "orderbook_freshness": stale,
+    }
+    mo.EnhancedMarketBot._enrich_signal(
+        bot, base, {}, {}, 70.0, 30.0, {}, close_ms, {}, {}, {}, {}, [], {}, {}
+    )
+    topics = [p["topic"] for p in bot.event_bus.published]
+    assert topics == ["signal_audit"]
+    audit = bot.event_bus.published[0]["event"]
+    assert audit["decision_eligible"] is False
+    assert audit["publish_disposition"] == "AUDIT_ONLY"
+    assert "ORDERBOOK_STALE" in audit["gate_reason"]
+    assert audit["continuity"]["status"] == "FULL"
+    assert audit["orderbook_freshness"]["fresh_for_decision"] is False
+
+
+def test_book_independent_path_is_preserved_when_book_not_consumed():
+    # Sem book consumido (orderbook_freshness=None, ob_event={}): comportamento
+    # original preservado; elegibilidade depende apenas da continuidade.
+    bot, signals = _run_process_signals(None, {})
+    for sig in signals:
+        assert sig["decision_eligible"] is True
+        assert sig.get("publish_disposition") != "AUDIT_ONLY"
+        assert "orderbook_freshness" not in sig
+    bot._process_institutional_alerts.assert_called_once()
+    # e com book fresco o caminho continua elegivel
+    fresh = dict(_stale_freshness(), fresh_for_decision=True, stale_reason=None, age_at_consume_ms=700)
+    bot2, signals2 = _run_process_signals(fresh, _live_event(1_700_000_000_500))
+    for sig in signals2:
+        assert sig["decision_eligible"] is True
+        assert sig["orderbook_freshness"]["fresh_for_decision"] is True
+    bot2._process_institutional_alerts.assert_called_once()

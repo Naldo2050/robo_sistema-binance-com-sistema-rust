@@ -38,6 +38,7 @@ OrderBook Analyzer para Binance Futures com validação robusta e fetch assíncr
 """
 
 import logging
+import math
 import time
 import asyncio
 import threading
@@ -74,6 +75,19 @@ try:
     from robo_sistema_binance_native import orderbook_microstructure as _rust_microstructure
 except ImportError:
     _rust_microstructure = None
+
+_rust_fallback_logged = False
+
+
+def _log_rust_fallback_once() -> None:
+    """Torna observável o fallback por indisponibilidade, sem log por trade."""
+    global _rust_fallback_logged
+    if not _rust_fallback_logged:
+        _rust_fallback_logged = True
+        logging.warning(
+            "OrderBook: extensão nativa indisponível; usando fallback Python "
+            "com o mesmo contrato de validação."
+        )
 
 
 def iceberg_detection_confirmed() -> bool:
@@ -188,7 +202,15 @@ def _to_float_list(levels: Any) -> List[Tuple[float, float]]:
             if isinstance(lv, (list, tuple)) and len(lv) >= 2:
                 p = float(lv[0])
                 q = float(lv[1])
-                if p > 0 and q > 0:
+                # Contrato único com o Rust: só entram níveis finitos e positivos.
+                # Produto não finito (overflow) também é rejeitado na ingestão.
+                if (
+                    math.isfinite(p)
+                    and math.isfinite(q)
+                    and p > 0
+                    and q > 0
+                    and math.isfinite(p * q)
+                ):
                     out.append((p, q))
             else:
                 logging.debug(f"⚠️ Nível inválido ignorado: {lv}")
@@ -198,22 +220,65 @@ def _to_float_list(levels: Any) -> List[Tuple[float, float]]:
     return out
 
 
+def _level_data_error(levels: Any) -> Optional[str]:
+    """Retorna o motivo do primeiro nível inválido, ou None se todos válidos.
+
+    Diferente de `_to_float_list`, não descarta silenciosamente: o chamador
+    pode rejeitar o snapshot inteiro. NaN/±inf e overflow de p*q são erros de
+    dados, nunca viram zero/preço fictício.
+    """
+    if levels is None:
+        return "ausente"
+    try:
+        iterator = iter(levels)
+    except TypeError:
+        return "estrutura"
+
+    for lv in iterator:
+        if not isinstance(lv, (list, tuple)) or len(lv) < 2:
+            return "estrutura"
+        try:
+            p = float(lv[0])
+            q = float(lv[1])
+        except (ValueError, TypeError, IndexError, OverflowError):
+            return "conversão"
+        if not (math.isfinite(p) and math.isfinite(q)):
+            return "não finito"
+        if p <= 0 or q <= 0:
+            return "não positivo"
+        if not math.isfinite(p * q):
+            return "overflow de p*q"
+    return None
+
+
 def _sum_depth_usd(levels: List[Tuple[float, float]], top_n: int) -> float:
     """
     Soma profundidade em USD dos top N níveis.
 
     ✅ v1.6.0: Assume entrada já convertida
+    ❌ Dados não finitos ou produto com overflow: ValueError explícito.
     """
     if not levels:
         return 0.0
 
     arr = levels[:max(1, top_n)]
-
-    try:
-        return float(sum(p * q for p, q in arr if isinstance(p, (int, float)) and isinstance(q, (int, float))))
-    except Exception as e:
-        logging.debug(f"⚠️ Erro ao calcular depth USD: {e}")
-        return 0.0
+    total = 0.0
+    for p, q in arr:
+        if not isinstance(p, (int, float)) or not isinstance(q, (int, float)):
+            raise TypeError(f"nível de profundidade inválido: {(p, q)!r}")
+        fp = float(p)
+        fq = float(q)
+        if not (math.isfinite(fp) and math.isfinite(fq)):
+            raise ValueError(f"nível de profundidade não finito: {(p, q)!r}")
+        if fp <= 0 or fq <= 0:
+            continue
+        notional = fp * fq
+        if not math.isfinite(notional):
+            raise ValueError(f"overflow ao calcular profundidade: {(p, q)!r}")
+        total += notional
+        if not math.isfinite(total):
+            raise ValueError("overflow ao acumular profundidade USD")
+    return float(total)
 
 
 def _simulate_market_impact(
@@ -223,6 +288,20 @@ def _simulate_market_impact(
     mid: Optional[float]
 ) -> Dict[str, Any]:
     """Simula impacto de ordem de mercado com distinção canônica entre VWAP slippage e terminal move."""
+    try:
+        usd_amount = float(usd_amount)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("usd_amount inválido para market impact") from exc
+    if not math.isfinite(usd_amount):
+        raise ValueError("usd_amount não finito para market impact")
+    if mid is not None:
+        try:
+            mid = float(mid)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("mid inválido para market impact") from exc
+        if not math.isfinite(mid):
+            raise ValueError("mid não finito para market impact")
+
     if not levels or usd_amount <= 0:
         insufficient = usd_amount > 0
         return {
@@ -260,24 +339,45 @@ def _simulate_market_impact(
     terminal_price = None
 
     for i, (price, qty) in enumerate(levels):
+        price = float(price)
+        qty = float(qty)
+        if not (math.isfinite(price) and math.isfinite(qty)):
+            raise ValueError(f"nível não finito no market impact: {(price, qty)!r}")
         if price <= 0 or qty <= 0:
             continue
         level_usd = price * qty
-        if spent + level_usd >= usd_amount:
+        if not math.isfinite(level_usd):
+            raise ValueError(f"overflow no notional do market impact: {(price, qty)!r}")
+        next_spent = spent + level_usd
+        if not math.isfinite(next_spent):
+            raise ValueError("overflow ao acumular notional do market impact")
+        if next_spent >= usd_amount:
             remaining = usd_amount - spent
+            if not math.isfinite(remaining):
+                raise ValueError("overflow no residual do market impact")
             dq = remaining / price if price > 0 else 0.0
-            vwap_numer += price * dq
+            notional_filled = price * dq
+            if not math.isfinite(dq) or not math.isfinite(notional_filled):
+                raise ValueError("overflow no preenchimento do market impact")
+            vwap_numer += notional_filled
             filled_qty += dq
             spent = usd_amount
             terminal_price = price
             levels_crossed = i + 1
             break
         else:
-            spent += level_usd
+            spent = next_spent
             filled_qty += qty
-            vwap_numer += price * qty
+            vwap_numer += level_usd
             terminal_price = price
             levels_crossed = i + 1
+
+    if not (
+        math.isfinite(spent)
+        and math.isfinite(filled_qty)
+        and math.isfinite(vwap_numer)
+    ):
+        raise ValueError("overflow nos acumuladores do market impact")
 
     if spent <= 0.0 or filled_qty <= 0.0 or terminal_price is None or not mid or mid <= 0:
         insufficient = usd_amount > 0
@@ -310,6 +410,8 @@ def _simulate_market_impact(
         }
 
     obs_vwap = vwap_numer / filled_qty
+    if not math.isfinite(obs_vwap):
+        raise ValueError("VWAP não finito no market impact")
     if side == "buy":
         obs_terminal_move_usd = max(0.0, terminal_price - mid)
         obs_execution_slippage_usd = max(0.0, obs_vwap - mid)
@@ -319,6 +421,11 @@ def _simulate_market_impact(
 
     obs_terminal_move_bps = (obs_terminal_move_usd / mid) * 10000.0
     obs_execution_slippage_bps = (obs_execution_slippage_usd / mid) * 10000.0
+    if not (
+        math.isfinite(obs_terminal_move_bps)
+        and math.isfinite(obs_execution_slippage_bps)
+    ):
+        raise ValueError("bps não finito no market impact")
 
     insufficient = spent < (usd_amount - 1e-6)
     fill_ratio = round(spent / usd_amount, 4) if insufficient else 1.0
@@ -754,6 +861,17 @@ class OrderBookAnalyzer:
         raw_bids = snap.get("bids", [])
         raw_asks = snap.get("asks", [])
 
+        # Rejeita o snapshot inteiro se qualquer nível cru for inválido.
+        # Não basta descartar o nível: o book resultante seria outro dado.
+        bid_error = _level_data_error(raw_bids)
+        if bid_error:
+            issues.append(f"bids contém nível inválido ({bid_error})")
+            return False, issues, converted_snap
+        ask_error = _level_data_error(raw_asks)
+        if ask_error:
+            issues.append(f"asks contém nível inválido ({ask_error})")
+            return False, issues, converted_snap
+
         bids = _to_float_list(raw_bids) if raw_bids else []
         asks = _to_float_list(raw_asks) if raw_asks else []
 
@@ -832,6 +950,14 @@ class OrderBookAnalyzer:
                 issues.append(f"quantidades zero (bid_qty={best_bid_qty}, ask_qty={best_ask_qty})")
                 return False, issues, converted_snap
 
+            if not (
+                math.isfinite(best_bid_price)
+                and math.isfinite(best_ask_price)
+                and math.isfinite(best_bid_price + best_ask_price)
+            ):
+                issues.append("preços não finitos ou overflow no mid")
+                return False, issues, converted_snap
+
             # 5. Spread não pode ser negativo
             if best_ask_price < best_bid_price:
                 issues.append(f"spread negativo! (bid={best_bid_price} > ask={best_ask_price})")
@@ -841,6 +967,9 @@ class OrderBookAnalyzer:
                 spread_pct = (best_ask_price - best_bid_price) / best_bid_price * 100
             else:
                 spread_pct = 999.0
+            if not math.isfinite(spread_pct):
+                issues.append("spread não finito (overflow)")
+                return False, issues, converted_snap
 
             # 6. Spread absurdo (> 10%)
             max_spread = THRESHOLDS.MAX_SPREAD_PERCENT
@@ -1388,13 +1517,23 @@ class OrderBookAnalyzer:
                 "ask_depth_usd": 0.0,
             }
 
-        best_bid = bids[0][0]
-        best_ask = asks[0][0]
-        mid = (best_bid + best_ask) / 2.0 if (best_bid > 0 and best_ask > 0) else None
-        spread = best_ask - best_bid if (best_ask and best_bid) else None
+        best_bid = float(bids[0][0])
+        best_ask = float(asks[0][0])
+        mid = (
+            (best_bid + best_ask) / 2.0
+            if (best_bid > 0 and best_ask > 0 and math.isfinite(best_bid + best_ask))
+            else None
+        )
+        spread = (
+            best_ask - best_bid
+            if (math.isfinite(best_ask - best_bid) and best_ask and best_bid)
+            else None
+        )
 
         if spread is not None and mid and mid > 0:
             spread_pct = (spread / mid) * 100.0
+            if not math.isfinite(spread_pct):
+                spread_pct = None
         else:
             spread_pct = None
 
@@ -1658,18 +1797,36 @@ class OrderBookAnalyzer:
         b = bids[:top_n]
         a = asks[:top_n]
 
-        best_bid = b[0][0]
-        best_ask = a[0][0]
-        mid = (best_bid + best_ask) / 2.0 if best_bid > 0 and best_ask > 0 else None
-        spread_bps = ((best_ask - best_bid) / mid) * 10000.0 if mid and mid > 0 else None
+        best_bid = float(b[0][0])
+        best_ask = float(a[0][0])
+        if not (math.isfinite(best_bid) and math.isfinite(best_ask)):
+            raise ValueError("melhor preço não finito em microstructure")
+        mid = (
+            (best_bid + best_ask) / 2.0
+            if (best_bid > 0 and best_ask > 0 and math.isfinite(best_bid + best_ask))
+            else None
+        )
+        spread_bps = (
+            ((best_ask - best_bid) / mid) * 10000.0
+            if mid and mid > 0 and math.isfinite(best_ask - best_bid)
+            else None
+        )
+        if spread_bps is not None and not math.isfinite(spread_bps):
+            spread_bps = None
 
         metrics = None
         if _rust_microstructure is not None:
             try:
                 metrics = _rust_microstructure(b, a, best_bid, best_ask)
-            except (TypeError, ValueError):
-                # Chamadores legados podem fornecer níveis sem a normalização do snapshot.
-                pass
+            except TypeError:
+                # Compatibilidade exclusiva para níveis legados (int/list),
+                # convertendo-os para o contrato único do Rust. Erro de
+                # assinatura ou programação continua falhando explicitamente.
+                b_norm = [(float(p), float(q)) for p, q in b]
+                a_norm = [(float(p), float(q)) for p, q in a]
+                metrics = _rust_microstructure(b_norm, a_norm, best_bid, best_ask)
+        else:
+            _log_rust_fallback_once()
 
         if metrics is None:
             vwap_bid, bid_distance = self._python_microstructure_side(b, best_bid, is_bid=True)
@@ -1682,33 +1839,58 @@ class OrderBookAnalyzer:
             "spread_bps": round(spread_bps, 4) if spread_bps is not None else None,
             "vwap_bid_topn": round(vwap_bid, 8) if vwap_bid is not None else None,
             "vwap_ask_topn": round(vwap_ask, 8) if vwap_ask is not None else None,
-            "bid_avg_distance_bps_topn": round(bid_distance, 4),
-            "ask_avg_distance_bps_topn": round(ask_distance, 4),
+            "bid_avg_distance_bps_topn": (
+                round(bid_distance, 4) if bid_distance is not None else None
+            ),
+            "ask_avg_distance_bps_topn": (
+                round(ask_distance, 4) if ask_distance is not None else None
+            ),
         }
 
     @staticmethod
     def _python_microstructure_side(
         levels: List[Tuple[float, float]], ref: float, *, is_bid: bool
     ) -> Tuple[Optional[float], Optional[float]]:
+        ref = float(ref)
+        if not math.isfinite(ref):
+            raise ValueError("referência não finita em microstructure")
+
+        valid: List[Tuple[float, float]] = []
+        for p, q in levels:
+            fp = float(p)
+            fq = float(q)
+            if not (math.isfinite(fp) and math.isfinite(fq)):
+                raise ValueError("nível não finito em microstructure")
+            if fp <= 0 or fq <= 0:
+                continue
+            notional = fp * fq
+            if not math.isfinite(notional):
+                raise ValueError("overflow no notional em microstructure")
+            valid.append((fp, fq))
+
         qty = 0.0
         value = 0.0
-        for p, q in levels:
-            if p > 0 and q > 0:
-                qty += q
-                value += p * q
+        for p, q in valid:
+            qty += q
+            value += p * q
+            if not (math.isfinite(qty) and math.isfinite(value)):
+                raise ValueError("overflow nos acumuladores de microstructure")
         vwap = value / qty if qty > 0 else None
 
         if ref <= 0:
             return vwap, None
         total = 0.0
         weighted_distance = 0.0
-        for p, q in levels:
-            if p <= 0 or q <= 0:
-                continue
+        for p, q in valid:
             notional = p * q
             distance = ref - p if is_bid else p - ref
-            weighted_distance += ((distance / ref) * 10000.0) * notional
+            contribution = ((distance / ref) * 10000.0) * notional
+            if not math.isfinite(contribution):
+                raise ValueError("overflow na distância de microstructure")
+            weighted_distance += contribution
             total += notional
+            if not (math.isfinite(weighted_distance) and math.isfinite(total)):
+                raise ValueError("overflow nos acumuladores de distância")
         return vwap, weighted_distance / total if total > 0 else None
 
     # ===== PATCH 11: Anomaly detection =====
@@ -1884,7 +2066,10 @@ class OrderBookAnalyzer:
         """
         Calcula métricas core. Se dados parciais/invalidáveis, retorna error string.
         """
-        sm = self._spread_and_depth(bids, asks)
+        try:
+            sm = self._spread_and_depth(bids, asks)
+        except ValueError as exc:
+            return None, f"numeric_validation_failed: {exc}"
         mid = sm.get("mid")
         bid_usd = float(sm.get("bid_depth_usd") or 0.0)
         ask_usd = float(sm.get("ask_depth_usd") or 0.0)
@@ -2600,197 +2785,207 @@ class OrderBookAnalyzer:
             if not bids or not asks:
                 return self._create_invalid_event("empty_orderbook", ts_ms)
 
-            # 3) Core metrics
-            core, core_err = self._compute_core_metrics(bids, asks)
-            if core_err:
-                return self._create_invalid_event(core_err, ts_ms)
+            try:
+                # 3) Core metrics
+                core, core_err = self._compute_core_metrics(bids, asks)
+                if core_err:
+                    return self._create_invalid_event(core_err, ts_ms)
 
-            assert core is not None
-            sm = core["spread_metrics"]
-            mid = core["mid"]
-            bid_usd = core["bid_usd"]
-            ask_usd = core["ask_usd"]
-            imbalance = core["imbalance"]
-            ratio = core["ratio"]
-            pressure = core["pressure"]
-            spread_bps = core["spread_bps"]
+                assert core is not None
+                sm = core["spread_metrics"]
+                mid = core["mid"]
+                bid_usd = core["bid_usd"]
+                ask_usd = core["ask_usd"]
+                imbalance = core["imbalance"]
+                ratio = core["ratio"]
+                pressure = core["pressure"]
+                spread_bps = core["spread_bps"]
 
-            # 4) Patterns
-            bid_walls = self._detect_walls(bids, side="bid")
-            ask_walls = self._detect_walls(asks, side="ask")
-            iceberg_raw, iceberg_score_raw = self._compute_iceberg(bids, asks)
+                # 4) Patterns
+                bid_walls = self._detect_walls(bids, side="bid")
+                ask_walls = self._detect_walls(asks, side="ask")
+                iceberg_raw, iceberg_score_raw = self._compute_iceberg(bids, asks)
 
-            # P0-C: capability fail-closed. A heurística compara apenas 2
-            # snapshots REST pontuais (fapi/v1/depth ~60s): sem CONTINUOUS_L2
-            # ela NUNCA vira claim confirmado. Algoritmo intacto; o valor bruto
-            # viaja só como telemetria UNCONFIRMED.
-            if iceberg_detection_confirmed():
-                iceberg, iceberg_score = iceberg_raw, iceberg_score_raw
-                iceberg_status = "CONFIRMED"
-                iceberg_heuristic = None
-            else:
-                iceberg, iceberg_score = False, 0.0
-                iceberg_status = "UNSUPPORTED"
-                iceberg_heuristic = {
-                    "value": round(float(iceberg_score_raw), 4),
-                    "validity": "UNCONFIRMED",
-                    "reason": "CONTINUOUS_L2_UNAVAILABLE",
-                }
+                # P0-C: capability fail-closed. A heurística compara apenas 2
+                # snapshots REST pontuais (fapi/v1/depth ~60s): sem CONTINUOUS_L2
+                # ela NUNCA vira claim confirmado. Algoritmo intacto; o valor bruto
+                # viaja só como telemetria UNCONFIRMED.
+                if iceberg_detection_confirmed():
+                    iceberg, iceberg_score = iceberg_raw, iceberg_score_raw
+                    iceberg_status = "CONFIRMED"
+                    iceberg_heuristic = None
+                else:
+                    iceberg, iceberg_score = False, 0.0
+                    iceberg_status = "UNSUPPORTED"
+                    iceberg_heuristic = {
+                        "value": round(float(iceberg_score_raw), 4),
+                        "validity": "UNCONFIRMED",
+                        "reason": "CONTINUOUS_L2_UNAVAILABLE",
+                    }
 
-            # 5) Market impact
-            mi = self._compute_market_impact(bids, asks, mid)
+                # 5) Market impact
+                mi = self._compute_market_impact(bids, asks, mid)
 
-            # 6) Depth + spread analysis
-            depth_summary = self._build_depth_summary(bids, asks)
-            spread_analysis = self._build_spread_analysis(ts_ms, spread_bps, sm)
+                # 6) Depth + spread analysis
+                depth_summary = self._build_depth_summary(bids, asks)
+                spread_analysis = self._build_spread_analysis(ts_ms, spread_bps, sm)
 
-            # 7) Labels/alerts + critical flags
-            resultado_da_batalha, alertas, is_critical, critical_flags = self._build_labels_and_alerts(
-                imbalance=imbalance,
-                iceberg=iceberg,
-                spread_bps=spread_bps,
-                ratio=ratio,
-                bid_usd=bid_usd,
-                ask_usd=ask_usd,
-            )
+                # 7) Labels/alerts + critical flags
+                resultado_da_batalha, alertas, is_critical, critical_flags = self._build_labels_and_alerts(
+                    imbalance=imbalance,
+                    iceberg=iceberg,
+                    spread_bps=spread_bps,
+                    ratio=ratio,
+                    bid_usd=bid_usd,
+                    ask_usd=ask_usd,
+                )
 
-            # --- BUG #11: Alertas dedicados para Poor Extremes (Leilões Incompletos) ---
-            pe = self._profile_analysis.get("poor_extremes", {}) if hasattr(self, "_profile_analysis") else {}
-            if not pe and "profile_analysis" in (getattr(self, "prev_snapshot", {}) or {}):
-                 # Tenta pegar do processamento de profile se disponível nesta instância
-                 pass 
-            
-            # Nota: O agente deve garantir que poor low/high gerem alertas se detectados
-            if isinstance(pe, dict):
-                if pe.get("poor_high", {}).get("detected"):
-                    alertas.append("POOR_HIGH_DETECTED")
-                if pe.get("poor_low", {}).get("detected"):
-                    alertas.append("POOR_LOW_DETECTED")
-            
-            # --- BUG #12: consolidated_bias_score (Score Unificado) ---
-            # Combina imbalance, ratio, flow e labels em um score de 0.0 a 1.0
-            # 0.5 = neutro, > 0.5 = bullish, < 0.5 = bearish
-            bias_score = 0.5 + (imbalance * 0.3) # Imbalance contribui com 30%
-            if ratio and ratio > 0:
-                # Ratio > 1 -> bullish, Ratio < 1 -> bearish
-                ratio_adj = min(1.0, max(-1.0, (ratio - 1.0) / 2.0))
-                bias_score += ratio_adj * 0.2
-            
-            # Clamping
-            bias_score = min(1.0, max(0.0, bias_score))
+                # --- BUG #11: Alertas dedicados para Poor Extremes (Leilões Incompletos) ---
+                pe = self._profile_analysis.get("poor_extremes", {}) if hasattr(self, "_profile_analysis") else {}
+                if not pe and "profile_analysis" in (getattr(self, "prev_snapshot", {}) or {}):
+                     # Tenta pegar do processamento de profile se disponível nesta instância
+                     pass
 
-            # 8) Description
-            descricao = self._build_description(
-                imbalance=imbalance,
-                ratio=ratio,
-                bid_usd=bid_usd,
-                ask_usd=ask_usd,
-            )
+                # Nota: O agente deve garantir que poor low/high gerem alertas se detectados
+                if isinstance(pe, dict):
+                    if pe.get("poor_high", {}).get("detected"):
+                        alertas.append("POOR_HIGH_DETECTED")
+                    if pe.get("poor_low", {}).get("detected"):
+                        alertas.append("POOR_LOW_DETECTED")
 
-            # 9) Data quality
-            data_source, age_seconds = self._get_data_quality()
+                # --- BUG #12: consolidated_bias_score (Score Unificado) ---
+                # Combina imbalance, ratio, flow e labels em um score de 0.0 a 1.0
+                # 0.5 = neutro, > 0.5 = bullish, < 0.5 = bearish
+                bias_score = 0.5 + (imbalance * 0.3) # Imbalance contribui com 30%
+                if ratio and ratio > 0:
+                    # Ratio > 1 -> bullish, Ratio < 1 -> bearish
+                    ratio_adj = min(1.0, max(-1.0, (ratio - 1.0) / 2.0))
+                    bias_score += ratio_adj * 0.2
 
-            # 10) Advanced metrics
-            weighted_imb = self._weighted_imbalance(bids, asks, use_notional=True)
-            liq_bids = self._liquidity_concentration(bids, top_n=10)
-            liq_asks = self._liquidity_concentration(asks, top_n=10)
-            micro = self._microstructure_metrics(bids, asks, top_n=self.top_n)
-            anoms = self._detect_anomalies(bids, asks, self.prev_snapshot)
+                # Clamping
+                bias_score = min(1.0, max(0.0, bias_score))
 
-            # 11) Build event
-            event: Dict[str, Any] = {
-                "schema_version": SCHEMA_VERSION,
-                "engine_version": ENGINE_VERSION,
-                "tipo_evento": "OrderBook",
-                "ativo": self.symbol,
+                # 8) Description
+                descricao = self._build_description(
+                    imbalance=imbalance,
+                    ratio=ratio,
+                    bid_usd=bid_usd,
+                    ask_usd=ask_usd,
+                )
 
-                "is_valid": True,
-                "should_skip": False,
-                "emergency_mode": critical_flags.get("is_emergency", False),  # 🆕 Usa a flag de emergency mode
+                # 9) Data quality
+                data_source, age_seconds = self._get_data_quality()
 
-                "descricao": descricao,
-                "resultado_da_batalha": resultado_da_batalha,
+                # 10) Advanced metrics
+                weighted_imb = self._weighted_imbalance(bids, asks, use_notional=True)
+                liq_bids = self._liquidity_concentration(bids, top_n=10)
+                liq_asks = self._liquidity_concentration(asks, top_n=10)
+                micro = self._microstructure_metrics(bids, asks, top_n=self.top_n)
+                anoms = self._detect_anomalies(bids, asks, self.prev_snapshot)
 
-                "flow_imbalance": round(imbalance, 4),
-                "volume_ratio": round(ratio, 4) if ratio not in (None, float("inf")) else None,
-                "pressure": round(pressure, 4),
+                # 11) Build event
+                event: Dict[str, Any] = {
+                    "schema_version": SCHEMA_VERSION,
+                    "engine_version": ENGINE_VERSION,
+                    "tipo_evento": "OrderBook",
+                    "ativo": self.symbol,
 
-                "spread_metrics": sm,
-                "alertas_liquidez": alertas,
-                "iceberg_reloaded": bool(iceberg),
-                "iceberg_score": iceberg_score,
-                # P0-C: confirmação sempre false/zero quando ICEBERG=False;
-                # heurística separada, explícita, nunca confirmatória.
-                "iceberg_status": iceberg_status,
-                "iceberg_heuristic": iceberg_heuristic,
-                "walls": {"bids": bid_walls[:3], "asks": ask_walls[:3]},
+                    "is_valid": True,
+                    "should_skip": False,
+                    "emergency_mode": critical_flags.get("is_emergency", False),  # 🆕 Usa a flag de emergency mode
 
-                "market_impact_buy": mi["buy"],
-                "market_impact_sell": mi["sell"],
-                "directional_liquidity": mi.get("directional_liquidity"),
+                    "descricao": descricao,
+                    "resultado_da_batalha": resultado_da_batalha,
 
-                "top_n": self.top_n,
-                "ob_limit": self.ob_limit_fetch,
-
-                "timestamps": {
-                    "exchange_ms": ts_ms,
-                    "timestamp_ny": tindex.get("timestamp_ny"),
-                    "timestamp_utc": tindex.get("timestamp_utc"),
-                },
-
-                "source": {
-                    "exchange": "binance_futures",
-                    "endpoint": "fapi/v1/depth",
-                    "symbol": self.symbol,
-                },
-
-                "labels": {
-                    "dominant_label": resultado_da_batalha,
-                    "note": "Rótulo baseado no livro (estoque de liquidez).",
-                },
-
-                "order_book_depth": depth_summary,
-                "spread_analysis": spread_analysis,
-
-                "severity": "CRITICAL" if is_critical else "INFO",
-
-                "critical_flags": critical_flags,
-
-                "orderbook_data": {
-                    "mid": sm["mid"],
-                    "spread": sm["spread"],
-                    "spread_percent": round(sm["spread_percent"], 8) if sm["spread_percent"] is not None else None,
-                    "bid_depth_usd": bid_usd,
-                    "ask_depth_usd": ask_usd,
-                    "imbalance": round(imbalance, 4),  # 🔄 BUG #5: Chave restaurada para invariante
                     "flow_imbalance": round(imbalance, 4),
                     "volume_ratio": round(ratio, 4) if ratio not in (None, float("inf")) else None,
                     "pressure": round(pressure, 4),
-                    "consolidated_bias_score": round(bias_score, 4), # 🆕 BUG #12
-                },
 
-                "depth_metrics": snap.get("depth_metrics", {}),
+                    "spread_metrics": sm,
+                    "alertas_liquidez": alertas,
+                    "iceberg_reloaded": bool(iceberg),
+                    "iceberg_score": iceberg_score,
+                    # P0-C: confirmação sempre false/zero quando ICEBERG=False;
+                    # heurística separada, explícita, nunca confirmatória.
+                    "iceberg_status": iceberg_status,
+                    "iceberg_heuristic": iceberg_heuristic,
+                    "walls": {"bids": bid_walls[:3], "asks": ask_walls[:3]},
 
-                "data_quality": {
-                    "is_valid": True,
-                    "data_source": data_source,
-                    "age_seconds": round(age_seconds, 2),
-                    "validation_passed": True,
-                    "validation_issues": [],
-                    "warnings": [],
-                    "emergency_mode": False,
-                },
+                    "market_impact_buy": mi["buy"],
+                    "market_impact_sell": mi["sell"],
+                    "directional_liquidity": mi.get("directional_liquidity"),
 
-                "advanced_metrics": {
-                    "weighted_imbalance": round(float(weighted_imb), 6),
-                    "liquidity_concentration": {"bids": liq_bids, "asks": liq_asks},
-                    "microstructure": micro,
-                    "anomalies": anoms,
-                    "dynamic_thresholds": self.dynamic_thresholds,
-                },
+                    "top_n": self.top_n,
+                    "ob_limit": self.ob_limit_fetch,
 
-                "health_stats": self.get_stats(),
-            }
+                    "timestamps": {
+                        "exchange_ms": ts_ms,
+                        "timestamp_ny": tindex.get("timestamp_ny"),
+                        "timestamp_utc": tindex.get("timestamp_utc"),
+                    },
+
+                    "source": {
+                        "exchange": "binance_futures",
+                        "endpoint": "fapi/v1/depth",
+                        "symbol": self.symbol,
+                    },
+
+                    "labels": {
+                        "dominant_label": resultado_da_batalha,
+                        "note": "Rótulo baseado no livro (estoque de liquidez).",
+                    },
+
+                    "order_book_depth": depth_summary,
+                    "spread_analysis": spread_analysis,
+
+                    "severity": "CRITICAL" if is_critical else "INFO",
+
+                    "critical_flags": critical_flags,
+
+                    "orderbook_data": {
+                        "mid": sm["mid"],
+                        "spread": sm["spread"],
+                        "spread_percent": round(sm["spread_percent"], 8) if sm["spread_percent"] is not None else None,
+                        "bid_depth_usd": bid_usd,
+                        "ask_depth_usd": ask_usd,
+                        "imbalance": round(imbalance, 4),  # 🔄 BUG #5: Chave restaurada para invariante
+                        "flow_imbalance": round(imbalance, 4),
+                        "volume_ratio": round(ratio, 4) if ratio not in (None, float("inf")) else None,
+                        "pressure": round(pressure, 4),
+                        "consolidated_bias_score": round(bias_score, 4), # 🆕 BUG #12
+                    },
+
+                    "depth_metrics": snap.get("depth_metrics", {}),
+
+                    "data_quality": {
+                        "is_valid": True,
+                        "data_source": data_source,
+                        "age_seconds": round(age_seconds, 2),
+                        "validation_passed": True,
+                        "validation_issues": [],
+                        "warnings": [],
+                        "emergency_mode": False,
+                    },
+
+                    "advanced_metrics": {
+                        "weighted_imbalance": round(float(weighted_imb), 6),
+                        "liquidity_concentration": {"bids": liq_bids, "asks": liq_asks},
+                        "microstructure": micro,
+                        "anomalies": anoms,
+                        "dynamic_thresholds": self.dynamic_thresholds,
+                    },
+
+                    "health_stats": self.get_stats(),
+                }
+            except ValueError as exc:
+                self._validation_failures += 1
+                logging.warning(
+                    "⚠️ Evento de OrderBook quarentenado por falha numérica (%s)",
+                    exc,
+                )
+                return self._create_invalid_event(
+                    f"numeric_validation_failed: {exc}", ts_ms
+                )
 
             # 12) Update state + invariants + metrics export
             self._update_internal_state(bids, asks, ts_ms)

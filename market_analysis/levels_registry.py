@@ -38,6 +38,9 @@ class LevelZone:
     last_touched: Optional[str] = None
     touch_count: int = 0
     notes: Optional[str] = ""
+    source_segment_id: Optional[str] = None
+    source_connection_epoch: Optional[int] = None
+    created_in_warmup: bool = False
 
     def to_dict(self):
         return asdict(self)
@@ -60,7 +63,12 @@ class LevelRegistry:
             try:
                 with open(self.path, "r", encoding="utf-8") as f:
                     raw = json.load(f)
-                    self.zones = [LevelZone(**z) for z in raw]
+                    allowed = set(LevelZone.__dataclass_fields__.keys())
+                    self.zones = [
+                        LevelZone(**{k: v for k, v in z.items() if k in allowed})
+                        for z in raw
+                        if isinstance(z, dict)
+                    ]
             except Exception:
                 self.zones = []
 
@@ -169,6 +177,16 @@ class LevelRegistry:
         price = sorted(price_candidates, key=lambda x: abs(x - float(ev.get("preco_fechamento", x))))[0]
         zone_kind = "ABS_CLUSTER" if kind == "Absorção" else "EXH_CLUSTER"
         z = self._mk_zone(zone_kind, "intraday", price, self.zone_widths[zone_kind], [kind, ev.get("resultado_da_batalha","")])
+        cont = ev.get("continuity")
+        if isinstance(cont, dict):
+            z.source_segment_id = cont.get("segment_id")
+            ep = cont.get("connection_epoch")
+            if isinstance(ep, int) and not isinstance(ep, bool):
+                z.source_connection_epoch = ep
+            z.created_in_warmup = bool(
+                cont.get("warmup") is not None
+                or cont.get("status") == "WARMUP"
+            )
         self.add_or_merge(z)
 
     # ---------- Monitoramento ----------

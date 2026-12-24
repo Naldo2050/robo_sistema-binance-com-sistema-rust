@@ -659,6 +659,17 @@ class EventSaver:
         self._wake_flush_event = threading.Event()
         self._stop_lock = threading.Lock()
         self._shutdown_incomplete = False
+        # Diagnósticos de shutdown são emitidos no máximo uma vez por
+        # instância; stops repetidos (atexit/teardown) não reescrevem em
+        # handlers que podem já ter sido fechados.
+        self._shutdown_timeout_warned = False
+        self._shutdown_incomplete_reported = False
+        self._shutdown_summary: Optional[Dict[str, Any]] = None
+        self._shutdown_quality_reasons: List[str] = []
+        self._final_partial_submitted: bool = False
+        self._coverage_end_ms: Optional[int] = None
+        self._shutdown_clean_override: Optional[bool] = None
+        self._shutdown_quality_degraded: bool = False
         # Gate G3-A: Rastreamento estrito de lifecycle do worker
         self._worker_exited_cleanly = False
         self._worker_exception: Optional[str] = None
@@ -743,7 +754,8 @@ class EventSaver:
             self.logger.info("ℹ️ Clock Sync não disponível (usando timestamps locais)")
 
         # Encerra limpo no exit
-        atexit.register(self.stop)
+        self._atexit_stop = self._stop_on_exit
+        atexit.register(self._atexit_stop)
 
         # Verificação inicial
         self._debug_timezone_check()
@@ -904,19 +916,156 @@ class EventSaver:
                 self._janelas_processadas.clear()
                 self.logger.info("🧹 Set de janelas processadas limpo")
 
-    def stop(self, timeout: float = 5.0):
+    def _stop_on_exit(self) -> None:
+        """Salvaguarda de atexit: drena sem depender de logging disponível.
+
+        Uma parada explícita anterior remove este callback (unregister), então
+        ele não reemite diagnósticos já reportados. Se o processo terminar sem
+        stop explícito, ainda tentamos o drain bounded uma única vez.
+        """
+        self._atexit_stop = None
+        try:
+            self.stop(timeout=5.0, emit_diagnostics=False)
+        except Exception:
+            pass
+
+    def _emit_shutdown_diagnostic(
+        self,
+        warn_msg: Optional[str],
+        error_msg: Optional[str],
+    ) -> None:
+        """Emite cada diagnóstico de shutdown no máximo uma vez.
+
+        O encerramento pode ocorrer depois que handlers de logging foram
+        fechados (ex.: teardown de testes). Reemitir warnings/errors em stops
+        repetidos produzia ``I/O operation on closed file`` dentro do logging;
+        aqui a primeira emissão é preservada e as repetições são suprimidas.
+        """
+        try:
+            if warn_msg:
+                with self._buffer_lock:
+                    already_warned = self._shutdown_timeout_warned
+                    if not already_warned:
+                        self._shutdown_timeout_warned = True
+                if not already_warned:
+                    self.logger.warning(warn_msg)
+
+            if error_msg:
+                with self._buffer_lock:
+                    already_reported = self._shutdown_incomplete_reported
+                    if not already_reported:
+                        self._shutdown_incomplete_reported = True
+                if not already_reported:
+                    self.logger.error(error_msg)
+        except Exception:
+            # Logging pode estar indisponível durante o encerramento do
+            # interpretador; o estado (shutdown_incomplete/get_stats) continua
+            # observável e o drain não é interrompido por causa do log.
+            pass
+
+    def stop(
+        self,
+        timeout: float = 5.0,
+        *,
+        emit_diagnostics: bool = True,
+        shutdown_context: Optional[Dict[str, Any]] = None,
+        clean_stop: Optional[bool] = None,
+    ):
         """
         Para threads e coordena o encerramento seguro (Gate G1).
-        1. Rejeita novas admissões;
-        2. Solicita encerramento;
-        3. Acorda o worker para permitir drain;
-        4. Aguarda término bounded (timeout);
-        5. Informa shutdown incompleto se worker permanecer ativo;
-        6. NUNCA executa flush concorrente;
-        7. NUNCA limpa buffer de worker vivo;
-        8. Idempotente: chamadas repetidas não causam deadlock.
+        1. Remove a salvaguarda de atexit (sem reentrada em stops repetidos);
+        2. Persiste shutdown_summary quando informado e não salvo previamente;
+        3. Rejeita novas admissões;
+        4. Solicita encerramento e acorda o worker para permitir drain;
+        5. Aguarda término bounded (timeout);
+        6. Informa shutdown incompleto ou degradado (nunca emite CLEAN_STOP sem base);
+        7. NUNCA executa flush concorrente nem limpa buffer de worker vivo;
+        8. Idempotente: chamadas repetidas não causam deadlock nem reemitem diagnósticos.
         """
+        callback = getattr(self, "_atexit_stop", None)
+        if callback is not None:
+            try:
+                atexit.unregister(callback)
+            except Exception:
+                pass
+            self._atexit_stop = None
+
         with self._stop_lock:
+            if shutdown_context is not None or clean_stop is not None:
+                ctx = dict(shutdown_context or {})
+                reasons: List[str] = [
+                    str(r)
+                    for r in (ctx.get("shutdown_quality_reasons") or ())
+                    if r
+                ]
+                final_partial = bool(ctx.get("final_partial_submitted", False))
+                warmup_active = bool(ctx.get("warmup_active", False))
+                open_incidents = list(ctx.get("open_incident_ids") or ())
+                window_drops = list(ctx.get("window_drops") or ())
+                pending_windows = int(ctx.get("pending_windows", 0) or 0)
+                stop_reason = str(ctx.get("stop_reason") or "")
+                cov_end = ctx.get("coverage_end_ms")
+
+                if final_partial and "SHUTDOWN_PARTIAL" not in reasons:
+                    reasons.append("SHUTDOWN_PARTIAL")
+                if warmup_active and "WARMUP" not in reasons:
+                    reasons.append("WARMUP")
+                if open_incidents and "STREAM_GAP" not in reasons:
+                    reasons.append("STREAM_GAP")
+                if window_drops and "QUEUE_DROP" not in reasons:
+                    reasons.append("QUEUE_DROP")
+                if pending_windows > 0 and "PENDING_WINDOWS" not in reasons:
+                    reasons.append("PENDING_WINDOWS")
+                if stop_reason and stop_reason != "CLEAN" and stop_reason not in reasons:
+                    reasons.append(stop_reason)
+
+                effective_clean = (
+                    bool(clean_stop)
+                    if clean_stop is not None
+                    else bool(ctx.get("clean_stop", True))
+                )
+                degraded = (
+                    not effective_clean
+                    or final_partial
+                    or warmup_active
+                    or bool(open_incidents)
+                    or bool(window_drops)
+                    or pending_windows > 0
+                    or bool(reasons)
+                )
+                if not effective_clean and not reasons:
+                    reasons.append("DEGRADED_STOP")
+
+                with self._buffer_lock:
+                    self._shutdown_summary = ctx
+                    self._shutdown_quality_reasons = list(dict.fromkeys(reasons))
+                    self._final_partial_submitted = (
+                        self._final_partial_submitted or final_partial
+                    )
+                    if cov_end is not None:
+                        self._coverage_end_ms = int(cov_end)
+                    self._shutdown_clean_override = not degraded
+                    self._shutdown_quality_degraded = (
+                        self._shutdown_quality_degraded or degraded
+                    )
+
+                if (
+                    shutdown_context is not None
+                    and not bool(ctx.get("already_persisted", False))
+                    and not self._stop_event.is_set()
+                    and hasattr(self, "save_event")
+                ):
+                    try:
+                        payload_summary = {
+                            "tipo_evento": "SHUTDOWN_SUMMARY",
+                            **{k: v for k, v in ctx.items() if k != "already_persisted"},
+                            "clean_stop": not degraded,
+                            "shutdown_quality_reasons": list(dict.fromkeys(reasons)),
+                        }
+                        self.save_event(payload_summary)
+                    except Exception:
+                        pass
+
             if not self._stop_event.is_set():
                 self._stop_event.set()
                 self._wake_flush_event.set()
@@ -944,13 +1093,17 @@ class EventSaver:
                     elif not worker_alive and (len(self._write_buffer) > 0 or self._events_in_flight > 0):
                         self._shutdown_incomplete = True
                         error_msg = "⚠️ Eventos pendentes no buffer após término do worker. Shutdown incompleto."
+                    elif self._shutdown_quality_degraded and warn_msg is None and error_msg is None:
+                        reasons_str = ",".join(self._shutdown_quality_reasons) or "DEGRADED"
+                        warn_msg = (
+                            f"⚠️ Encerramento não pode ser rotulado CLEAN_STOP "
+                            f"(final_partial={self._final_partial_submitted}, reasons={reasons_str})."
+                        )
             except Exception as e:
                 self.logger.error(f"Erro ao aguardar flush worker no stop: {e}")
 
-            if warn_msg:
-                self.logger.warning(warn_msg)
-            if error_msg:
-                self.logger.error(error_msg)
+            if emit_diagnostics:
+                self._emit_shutdown_diagnostic(warn_msg, error_msg)
 
             # Para thread de cleanup
             try:
@@ -2890,6 +3043,9 @@ class EventSaver:
             waiting = len(self._write_buffer)
             in_flight = self._events_in_flight
             incomplete = self._shutdown_incomplete
+            degraded = self._shutdown_quality_degraded
+            final_partial = self._final_partial_submitted
+            q_reasons = list(self._shutdown_quality_reasons)
 
         if not stop_req:
             return "RUNNING" if worker_alive else "WORKER_DIED_UNEXPECTEDLY"
@@ -2899,6 +3055,10 @@ class EventSaver:
             return "WORKER_DIED_UNEXPECTEDLY"
         if waiting > 0 or in_flight > 0 or incomplete:
             return "INCOMPLETE_STOP"
+        if degraded or final_partial or q_reasons:
+            if final_partial or "SHUTDOWN_PARTIAL" in q_reasons:
+                return "SHUTDOWN_PARTIAL"
+            return "DEGRADED_STOP"
         return "CLEAN_STOP"
 
     def get_stats(self) -> Dict[str, Any]:
@@ -2911,6 +3071,11 @@ class EventSaver:
             exited_clean = self._worker_exited_cleanly
             worker_exc = self._worker_exception
             incomplete = self._shutdown_incomplete
+            degraded = self._shutdown_quality_degraded
+            final_partial = self._final_partial_submitted
+            q_reasons = list(self._shutdown_quality_reasons)
+            cov_end = self._coverage_end_ms
+            shut_summary = dict(self._shutdown_summary) if self._shutdown_summary else None
 
             if not stop_req:
                 status = "RUNNING" if worker_alive else "WORKER_DIED_UNEXPECTEDLY"
@@ -2920,6 +3085,11 @@ class EventSaver:
                 status = "WORKER_DIED_UNEXPECTEDLY"
             elif waiting > 0 or in_flight > 0 or incomplete:
                 status = "INCOMPLETE_STOP"
+            elif degraded or final_partial or q_reasons:
+                if final_partial or "SHUTDOWN_PARTIAL" in q_reasons:
+                    status = "SHUTDOWN_PARTIAL"
+                else:
+                    status = "DEGRADED_STOP"
             else:
                 status = "CLEAN_STOP"
 
@@ -2946,6 +3116,10 @@ class EventSaver:
                 "worker_exited_cleanly": exited_clean,
                 "worker_exception": worker_exc,
                 "shutdown_status": status,
+                "shutdown_quality_reasons": q_reasons,
+                "final_partial_submitted": final_partial,
+                "coverage_end_ms": cov_end,
+                "shutdown_summary": shut_summary,
 
                 # Gate G2: Contabilidade por destino independente
                 "sqlite_events_attempted": self._sqlite_events_attempted,

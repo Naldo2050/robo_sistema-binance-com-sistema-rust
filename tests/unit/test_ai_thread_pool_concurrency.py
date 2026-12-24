@@ -27,6 +27,8 @@ from events.event_bus import EventBus
 @pytest.fixture(autouse=True)
 def always_allow_throttler(monkeypatch):
     """Garante que o singleton global de rate limiter de IA não bloqueie os testes de concorrência."""
+    # Estes testes exercitam o worker diretamente: opt-in explícito da IA.
+    monkeypatch.setattr("config.AI_ENABLED", True)
     monkeypatch.setattr(
         "market_orchestrator.ai.ai_runner._ai_throttler",
         type(
@@ -430,7 +432,7 @@ def test_ultrafast_worker_cleans_slot_without_deadlock(fake_bot, fake_event_data
 # ===================================================================
 # 11. PARTE D — Falha em Thread.start remove a reserva atomicamente
 # ===================================================================
-def test_thread_start_failure_removes_reservation(fake_bot, fake_event_data, monkeypatch):
+def test_thread_start_failure_removes_reservation(fake_bot, fake_event_data):
     """
     Testa que se Thread.start() levantar RuntimeError (ex: exaustão de threads no SO),
     a reserva é removida atomicamente sob o lock e não causa vazamento de slot.
@@ -440,16 +442,15 @@ def test_thread_start_failure_removes_reservation(fake_bot, fake_event_data, mon
     def mock_start_fail(self):
         raise RuntimeError("can't start new thread")
 
-    monkeypatch.setattr(threading.Thread, "start", mock_start_fail)
-
-    with pytest.raises(RuntimeError, match="can't start new thread"):
-        run_ai_analysis_threaded(fake_bot, fake_event_data)
+    # patch local: não usar monkeypatch.undo(), que desfaria o opt-in AI_ENABLED
+    # e os stubs autouse da suíte.
+    with patch.object(threading.Thread, "start", mock_start_fail):
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            run_ai_analysis_threaded(fake_bot, fake_event_data)
 
     # Verifica que a thread foi removida da lista mesmo após a exceção
     with fake_bot._ai_pool_lock:
         assert len(fake_bot.ai_thread_pool) == 0, "Slot vazou após falha no start()"
-
-    monkeypatch.undo()
 
     # Prova que após o erro, novas chamadas normais conseguem usar o slot
     fake_bot.ai_analyzer.analyze = lambda *a, **k: {"action": "wait", "confidence": 0.5}
