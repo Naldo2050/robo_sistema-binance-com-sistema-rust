@@ -13,11 +13,12 @@ import random
 from typing import Any, Dict
 import pytest
 
+from common.continuity_quality import STATUS_FULL, stamp_window_quality
 from paper_trading.config import ShadowPaperConfig
 from paper_trading.ledger import PaperLedger
 from paper_trading.prediction import PredictionOutcome
 from paper_trading.scorecard import prediction_scorecard
-from paper_trading.shadow_runtime import ShadowPaperRuntime
+from paper_trading.shadow_runtime import ShadowPaperRuntime, ShadowSignalResult
 
 
 def _make_tick(T: int, p: float, q: float = 1.0, s: str = "BTCUSDT") -> Dict[str, Any]:
@@ -29,6 +30,51 @@ def _make_tick(T: int, p: float, q: float = 1.0, s: str = "BTCUSDT") -> Dict[str
         "source": "aggTrade",
         "s": s,
     }
+
+
+def _eligible_continuity(close_ms: int, symbol: str = "BTCUSDT") -> Dict[str, Any]:
+    """Build a FULL/eligible continuity payload in production signal format."""
+    end_ms = int(close_ms)
+    start_ms = max(0, end_ms - 60_000)
+    seg = f"{symbol}:fut_agg:e000001:{start_ms}"
+    uid = f"{seg}:w{end_ms}"
+    return stamp_window_quality(
+        connection_epoch=1,
+        segment_id=seg,
+        window_uid=uid,
+        window_start_ms=start_ms,
+        window_end_ms=end_ms,
+        closed_at_ms=end_ms,
+        status=STATUS_FULL,
+        quality_known=True,
+        quality_reasons=[],
+        no_gap=True,
+        flow_checkpoint={
+            "checkpoint_version": 1,
+            "checkpoint_source": "close",
+            "checkpoint_ms": end_ms,
+            "connection_epoch": 1,
+            "segment_id": seg,
+            "cvd_total": 1.0,
+            "cvd_since_segment_start": 1.0,
+            "cvd_total_crosses_gap": False,
+            "cvd_segment_crosses_gap": False,
+            "cvd_reset_in_segment": False,
+            "flow_window_integrity": {
+                "1m": {"status": "FULL"},
+                "5m": {"status": "FULL"},
+                "15m": {"status": "FULL"},
+            },
+        },
+    ).to_dict()
+
+
+def _send_signal(runtime: ShadowPaperRuntime, event: Any) -> ShadowSignalResult:
+    """Send a signal carrying eligible continuity in the production wire format."""
+    if isinstance(event, dict) and "continuity" not in event:
+        timestamp = event.get("epoch_ms", 1000)
+        event = {**event, "continuity": _eligible_continuity(int(timestamp))}
+    return runtime.on_signal(event)
 
 
 def test_attrition_independence_10_decisions_2_fills_10_predictions() -> None:
@@ -76,7 +122,7 @@ def test_attrition_independence_10_decisions_2_fills_10_predictions() -> None:
             "fluxo_agressao": 1500.0,
             "volume_total": 3000.0,
         }
-        res = runtime.on_signal(sig)
+        res = _send_signal(runtime, sig)
         assert res.status in ("ORDER_SUBMITTED", "ORDER_REJECTED", "RISK_REJECTED")
 
     ledger.flush()
@@ -96,7 +142,7 @@ def test_attrition_independence_10_decisions_2_fills_10_predictions() -> None:
     # Now position is closed, inject 11th signal to trigger second order and fill it
     t_new = base_time + 12_000
     sim_time = t_new
-    res2 = runtime.on_signal({
+    _send_signal(runtime, {
         "epoch_ms": t_new,
         "event_type": "absorcao",
         "resultado_da_batalha": "COMPRADOR_VENCEU",
@@ -171,7 +217,7 @@ def test_random_placebo_50pct_accuracy() -> None:
         cur_price += step
 
         side_choice = "COMPRADOR_VENCEU" if rng.random() > 0.5 else "VENDEDOR_VENCEU"
-        runtime.on_signal({
+        _send_signal(runtime, {
             "epoch_ms": sim_time,
             "event_type": "absorcao",
             "resultado_da_batalha": side_choice,
@@ -237,7 +283,7 @@ def test_prediction_invariants_independence() -> None:
     t0 = 1_000_000
     sim_time = t0
     # Signal with reference_price 100.0
-    runtime.on_signal({
+    _send_signal(runtime, {
         "epoch_ms": t0,
         "event_type": "absorcao",
         "resultado_da_batalha": "COMPRADOR_VENCEU",  # LONG
@@ -291,7 +337,7 @@ def test_graceful_shutdown_persists_unresolved_to_db() -> None:
 
     t0 = 1_000_000
     sim_time = t0
-    runtime.on_signal({
+    _send_signal(runtime, {
         "epoch_ms": t0,
         "event_type": "absorcao",
         "resultado_da_batalha": "COMPRADOR_VENCEU",

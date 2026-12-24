@@ -157,3 +157,31 @@ def test_close_all_kill_switch():
     assert len(closed) == 1
     assert closed[0].exit_reason == "KILL_SWITCH"
     assert pm.has_open_position("c1", "flow_v1", "BTCUSDT") is False
+
+
+def test_stream_gap_closes_position_as_data_gap_contaminated():
+    """Posição aberta que atravessa incidente de continuidade fecha como DATA_GAP/CONTAMINATED."""
+    pm = PositionManager()
+    pos = create_sample_position(side="SHORT", entry_price=47883.2, sl=48500.0, tp=47000.0, horizon_s=120)
+    pos.entry_connection_epoch = 1
+    pos.entry_segment_id = "BTCUSDT:fut_agg:e000001:1797172409532"
+    pm.add_position(pos)
+
+    closed = pm.on_tick(
+        T=2500,
+        p=47905.0,
+        q=0.5,
+        m=False,
+        continuity_tick={
+            "connection_epoch": 2,
+            "segment_id": "BTCUSDT:fut_agg:e000002:2500",
+            "stream_gap": True,
+            "incident_ids": ["gap:BTCUSDT:fut_agg:3623903562:3623903572"],
+        },
+    )
+    assert len(closed) == 1
+    assert closed[0].exit_reason == "DATA_GAP"
+    assert closed[0].data_gap is True
+    assert closed[0].quality_cohort == "CONTAMINATED"
+    assert "STREAM_GAP" in closed[0].contamination_class
+    assert "gap:BTCUSDT:fut_agg:3623903562:3623903572" in closed[0].crossed_incident_ids

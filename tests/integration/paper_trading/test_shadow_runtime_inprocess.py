@@ -14,6 +14,7 @@ import threading
 from typing import Any, Dict, List, Optional
 import pytest
 
+from common.continuity_quality import STATUS_FULL, stamp_window_quality
 from paper_trading.config import ShadowPaperConfig, parse_shadow_config
 from paper_trading.shadow_runtime import (
     ShadowPaperRuntime,
@@ -100,6 +101,51 @@ def make_test_config(
     return res.config
 
 
+def _eligible_continuity(close_ms: int, symbol: str = "BTCUSDT") -> Dict[str, Any]:
+    """Build a FULL/eligible continuity payload in production signal format."""
+    end_ms = int(close_ms)
+    start_ms = max(0, end_ms - 60_000)
+    seg = f"{symbol}:fut_agg:e000001:{start_ms}"
+    uid = f"{seg}:w{end_ms}"
+    return stamp_window_quality(
+        connection_epoch=1,
+        segment_id=seg,
+        window_uid=uid,
+        window_start_ms=start_ms,
+        window_end_ms=end_ms,
+        closed_at_ms=end_ms,
+        status=STATUS_FULL,
+        quality_known=True,
+        quality_reasons=[],
+        no_gap=True,
+        flow_checkpoint={
+            "checkpoint_version": 1,
+            "checkpoint_source": "close",
+            "checkpoint_ms": end_ms,
+            "connection_epoch": 1,
+            "segment_id": seg,
+            "cvd_total": 1.0,
+            "cvd_since_segment_start": 1.0,
+            "cvd_total_crosses_gap": False,
+            "cvd_segment_crosses_gap": False,
+            "cvd_reset_in_segment": False,
+            "flow_window_integrity": {
+                "1m": {"status": "FULL"},
+                "5m": {"status": "FULL"},
+                "15m": {"status": "FULL"},
+            },
+        },
+    ).to_dict()
+
+
+def _send_signal(runtime: ShadowPaperRuntime, event: Any) -> ShadowSignalResult:
+    """Send a signal carrying eligible continuity in the production wire format."""
+    if isinstance(event, dict) and "continuity" not in event:
+        timestamp = event.get("epoch_ms", 1000)
+        event = {**event, "continuity": _eligible_continuity(int(timestamp))}
+    return runtime.on_signal(event)
+
+
 def test_1_deterministic_fake_clock():
     """1. Prova do FakeClock injetável (sem sleep, sem time.time, sem wall clock)."""
     clock = FakeClock(1000)
@@ -159,7 +205,7 @@ def test_3_main_causal_scenario():
         "price": 50000.0,  # reference price
         "symbol": "BTCUSDT",
     }
-    sig_res = runtime.on_signal(signal_event)
+    sig_res = _send_signal(runtime, signal_event)
     assert sig_res.status == "ORDER_SUBMITTED"
 
     # T3 chega DEPOIS da ordem ser submetida
@@ -202,7 +248,7 @@ def test_4_same_millisecond_causality():
 
     # Ordem submetida após tick A
     sig = {"epoch_ms": 1000, "price": 50000.0, "symbol": "BTCUSDT"}
-    sig_res = runtime.on_signal(sig)
+    sig_res = _send_signal(runtime, sig)
     assert sig_res.status == "ORDER_SUBMITTED"
     registered_seq = runtime.execution_sink._registered_ingest_seq.get(sig_res.order_id, -1)
     assert registered_seq == seq_a
@@ -235,7 +281,7 @@ def test_5_eventbus_latency_simulation():
     # Chega on_signal atrasado
     clock.set(1150)
     sig = {"epoch_ms": 1000, "price": 50000.0, "symbol": "BTCUSDT"}
-    sig_res = runtime.on_signal(sig)
+    sig_res = _send_signal(runtime, sig)
     assert sig_res.status == "ORDER_SUBMITTED"
 
     # Nenhum fill aconteceu ainda
@@ -263,10 +309,10 @@ def test_6_duplicate_signal_behavior():
 
     sig = {"epoch_ms": 1000, "price": 50000.0, "symbol": "BTCUSDT"}
 
-    res1 = runtime.on_signal(sig)
+    res1 = _send_signal(runtime, sig)
     assert res1.status == "ORDER_SUBMITTED"
 
-    res2 = runtime.on_signal(sig)
+    res2 = _send_signal(runtime, sig)
     assert res2.status == "ORDER_REJECTED"
     assert res2.rejection_reason in ("DUPLICATE_DECISION", "POSITION_OPEN")
 
@@ -303,10 +349,10 @@ def test_7_multi_event_same_window():
         "event_type": "EXAUSTAO",
     }
 
-    res1 = runtime.on_signal(event1)
+    res1 = _send_signal(runtime, event1)
     assert res1.status == "ORDER_SUBMITTED"
 
-    res2 = runtime.on_signal(event2)
+    res2 = _send_signal(runtime, event2)
     assert res2.status == "ORDER_REJECTED"
     assert res2.rejection_reason in ("POSITION_OPEN", "DUPLICATE_DECISION")
 
@@ -339,7 +385,7 @@ def test_8_neutral_follow_signal():
         "side": "NEUTRAL",
         "direction": "NEUTRAL",
     }
-    res = runtime.on_signal(neutral_signal)
+    res = _send_signal(runtime, neutral_signal)
     assert res.status == "SKIPPED"
     assert "non-directional" in (res.skip_reason or "").lower()
 
@@ -371,8 +417,8 @@ def test_9_baseline_seeded_random_deterministic():
         clock.set(1000 + i * 60000)
         sig = {"epoch_ms": 1000 + i * 60000, "price": 50000.0, "symbol": "BTCUSDT"}
 
-        r1 = rt1.on_signal(sig)
-        r2 = rt2.on_signal(sig)
+        r1 = _send_signal(rt1, sig)
+        r2 = _send_signal(rt2, sig)
 
         assert r1.status == "ORDER_SUBMITTED"
         assert r2.status == "ORDER_SUBMITTED"
@@ -407,7 +453,7 @@ def test_10_risk_rejection():
     runtime.start()
 
     sig = {"epoch_ms": 1000, "price": 50000.0, "symbol": "BTCUSDT"}
-    res = runtime.on_signal(sig)
+    res = _send_signal(runtime, sig)
     assert res.status == "RISK_REJECTED"
 
     # Injetar tick de mercado
@@ -430,7 +476,7 @@ def test_11_order_ttl_expiry():
     runtime.start()
 
     sig = {"epoch_ms": 1000, "price": 50000.0, "symbol": "BTCUSDT"}
-    res_sig = runtime.on_signal(sig)
+    res_sig = _send_signal(runtime, sig)
     assert res_sig.status == "ORDER_SUBMITTED"
     order_id = res_sig.order_id
 
@@ -466,7 +512,7 @@ def test_12_horizon_exit():
     runtime.start()
 
     # 1. Submeter e preencher ordem em T=1050
-    runtime.on_signal({"epoch_ms": 1000, "price": 50000.0, "symbol": "BTCUSDT"})
+    _send_signal(runtime, {"epoch_ms": 1000, "price": 50000.0, "symbol": "BTCUSDT"})
     clock.set(1050)
     t_fill = make_norm_trade(price=50000.0, qty=1.0, T=1050, trade_id=1)
     runtime.on_market_trade(t_fill)
@@ -512,7 +558,7 @@ def test_13_funding_incomplete_crossing():
 
     # Submeter ordem com funding_rate_at_decision=None
     sig = {"epoch_ms": t_open, "price": 50000.0, "symbol": "BTCUSDT"}
-    runtime.on_signal(sig)
+    _send_signal(runtime, sig)
 
     # Fill antes das 08:00 UTC
     runtime.on_market_trade(make_norm_trade(price=50000.0, qty=1.0, T=t_open, trade_id=1))
@@ -561,7 +607,7 @@ def test_14_thread_concurrency():
             barrier.wait(timeout=5.0)
             for i in range(1, 11):
                 sig = {"epoch_ms": 1000 + i * 50, "price": 50000.0, "symbol": "BTCUSDT"}
-                runtime.on_signal(sig)
+                _send_signal(runtime, sig)
         except Exception as exc:
             exceptions.append(exc)
 
@@ -599,7 +645,7 @@ def test_15_exception_isolation():
         raise ZeroDivisionError("Simulated math error in signal processor")
 
     runtime.signal_adapter.process_signal = broken_signal
-    res_sig = runtime.on_signal({"epoch_ms": 1000, "price": 50000.0})
+    res_sig = _send_signal(runtime, {"epoch_ms": 1000, "price": 50000.0})
     assert res_sig.status == "ERROR"
     assert "Simulated math error" in (res_sig.error or "")
 
@@ -628,7 +674,7 @@ def test_16_shutdown_behavior():
     runtime.start()
 
     # Criar e preencher posição
-    runtime.on_signal({"epoch_ms": 1000, "price": 50000.0, "symbol": "BTCUSDT"})
+    _send_signal(runtime, {"epoch_ms": 1000, "price": 50000.0, "symbol": "BTCUSDT"})
     runtime.on_market_trade(make_norm_trade(price=50000.0, qty=1.0, T=1000, trade_id=1))
     assert runtime.get_counters()["fills"] == 1
 
@@ -637,7 +683,7 @@ def test_16_shutdown_behavior():
     assert runtime.is_active is False
 
     # Novo sinal ignorado
-    sig_res = runtime.on_signal({"epoch_ms": 2000, "price": 50000.0})
+    sig_res = _send_signal(runtime, {"epoch_ms": 2000, "price": 50000.0})
     assert sig_res.status == "INACTIVE"
 
     # Novo tick ignorado
@@ -664,16 +710,16 @@ def test_17_coverage_accounting():
     runtime.start()
 
     # 1. Sinal inválido (não é dict)
-    runtime.on_signal("bad_signal")
+    _send_signal(runtime, "bad_signal")
 
     # 2. Sinal inválido (sem timestamp)
-    runtime.on_signal({"price": 50000.0, "symbol": "BTCUSDT"})
+    _send_signal(runtime, {"price": 50000.0, "symbol": "BTCUSDT"})
 
     # 3. Sinal não-direcional (NEUTRAL)
-    runtime.on_signal({"epoch_ms": 1000, "price": 50000.0, "symbol": "BTCUSDT", "side": "NEUTRAL"})
+    _send_signal(runtime, {"epoch_ms": 1000, "price": 50000.0, "symbol": "BTCUSDT", "side": "NEUTRAL"})
 
     # 4. Sinal direcional válido (LONG)
-    runtime.on_signal({"epoch_ms": 1000, "price": 50000.0, "symbol": "BTCUSDT", "side": "LONG"})
+    _send_signal(runtime, {"epoch_ms": 1000, "price": 50000.0, "symbol": "BTCUSDT", "side": "LONG"})
 
     counters = runtime.get_counters()
     assert counters["signals_seen"] == 4
@@ -712,7 +758,7 @@ def test_18_zero_side_effects(monkeypatch):
     runtime = ShadowPaperRuntime(config=config, clock_ms=clock)
     runtime.start()
 
-    res_sig = runtime.on_signal({"epoch_ms": 1000, "price": 50000.0, "symbol": "BTCUSDT"})
+    res_sig = _send_signal(runtime, {"epoch_ms": 1000, "price": 50000.0, "symbol": "BTCUSDT"})
     assert res_sig.status == "ORDER_SUBMITTED"
 
     res_trade = runtime.on_market_trade(make_norm_trade(price=50000.0, qty=1.0, T=1000, trade_id=1))

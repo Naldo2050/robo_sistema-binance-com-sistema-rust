@@ -55,6 +55,9 @@ class ExecutionTick:
     received_at_ms: int | None = None
     ooo_clamped: bool = False
     continuity_suspect: bool = False
+    connection_epoch: Optional[int] = None
+    segment_id: Optional[str] = None
+    continuity_tick: Optional[Dict[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -170,6 +173,24 @@ class ExecutionSink:
                     error_message="ExecutionSink is disabled by circuit breaker",
                 )
 
+            if order.decision_eligible is False:
+                self._rejected_orders += 1
+                rej = Rejection(
+                    decision_id=order.decision_id,
+                    cohort_id=order.cohort_id,
+                    decision_provider=order.decision_provider,
+                    symbol=order.symbol,
+                    decision_timestamp=order.decision_timestamp,
+                    reason="INELIGIBLE_QUALITY",
+                    details="PaperOrder carries decision_eligible=False",
+                    rejected_at=order.decision_timestamp,
+                )
+                return SubmitResult(
+                    status=SubmitStatus.REJECTED,
+                    order=None,
+                    rejection=rej,
+                )
+
             try:
                 reg_order, rejection = self.executor.submit_order(order)
                 self._consecutive_errors = 0
@@ -232,46 +253,69 @@ class ExecutionSink:
                 )
 
             p, q, event_ts, raw_ts, m, source, trade_id, received_at = tick_params
+            ct_raw = norm.get("continuity_tick")
+            ingress_governed = isinstance(ct_raw, dict)
+            continuity_tick: Optional[Dict[str, Any]] = dict(ct_raw) if ingress_governed else None
 
-            # 2. Check Deduplication by (symbol, trade_id) when trade_id is available
-            if trade_id is not None:
-                dedup_key = (self.symbol, trade_id)
-                if dedup_key in self._dedup_set:
-                    self._duplicate_ticks += 1
+            if not ingress_governed:
+                # Modo standalone legado (sem ContinuityTracker no ingresso):
+                # 2. Check Deduplication by (symbol, trade_id) when trade_id is available
+                if trade_id is not None:
+                    dedup_key = (self.symbol, trade_id)
+                    if dedup_key in self._dedup_set:
+                        self._duplicate_ticks += 1
+                        return TradeResult(
+                            status=TradeStatus.DUPLICATE,
+                            tick=None,
+                            events=None,
+                            error_message=f"Duplicate trade_id detected for {dedup_key}",
+                        )
+
+                # 3. Check Monotonicity of event_timestamp (OOO check)
+                if self._last_accepted_event_ts is not None and event_ts < self._last_accepted_event_ts:
+                    self._out_of_order_ticks += 1
                     return TradeResult(
-                        status=TradeStatus.DUPLICATE,
+                        status=TradeStatus.OUT_OF_ORDER,
                         tick=None,
                         events=None,
-                        error_message=f"Duplicate trade_id detected for {dedup_key}",
+                        error_message=f"Event timestamp {event_ts} regressed below last accepted {self._last_accepted_event_ts}",
                     )
-
-            # 3. Check Monotonicity of event_timestamp (OOO check)
-            if self._last_accepted_event_ts is not None and event_ts < self._last_accepted_event_ts:
-                self._out_of_order_ticks += 1
-                return TradeResult(
-                    status=TradeStatus.OUT_OF_ORDER,
-                    tick=None,
-                    events=None,
-                    error_message=f"Event timestamp {event_ts} regressed below last accepted {self._last_accepted_event_ts}",
-                )
+            else:
+                # Governado pela decisão única do ingresso (TradeDeduplicator + ContinuityTracker):
+                # não criar segunda deduplicação nem descartar out-of-order já admitido.
+                if self._last_accepted_event_ts is not None and event_ts < self._last_accepted_event_ts:
+                    event_ts = self._last_accepted_event_ts
 
             # 4. Check Continuity / ID Regression for integer trade_ids
-            continuity_suspect = False
-            if isinstance(trade_id, int) and not isinstance(trade_id, bool):
-                if self._previous_trade_id is not None:
-                    if trade_id > self._previous_trade_id + 1:
-                        continuity_suspect = True
-                        self._continuity_suspect_ticks += 1
-                    elif trade_id < self._previous_trade_id:
+            if continuity_tick is not None:
+                continuity_suspect = bool(continuity_tick.get("stream_gap"))
+                if continuity_suspect:
+                    self._continuity_suspect_ticks += 1
+                if isinstance(trade_id, int) and not isinstance(trade_id, bool):
+                    if self._previous_trade_id is not None and trade_id < self._previous_trade_id:
                         self._id_regressions += 1
-                self._previous_trade_id = trade_id
+                    self._previous_trade_id = (
+                        trade_id
+                        if self._previous_trade_id is None
+                        else max(self._previous_trade_id, trade_id)
+                    )
+            else:
+                continuity_suspect = False
+                if isinstance(trade_id, int) and not isinstance(trade_id, bool):
+                    if self._previous_trade_id is not None:
+                        if trade_id > self._previous_trade_id + 1:
+                            continuity_suspect = True
+                            self._continuity_suspect_ticks += 1
+                        elif trade_id < self._previous_trade_id:
+                            self._id_regressions += 1
+                    self._previous_trade_id = trade_id
 
             # 5. Passed all filters -> Increment monotonic ingest_seq
             self._ingest_seq += 1
             current_seq = self._ingest_seq
 
-            # 6. Record Deduplication key in bounded cache
-            if trade_id is not None:
+            # 6. Record Deduplication key in bounded cache (only in standalone mode)
+            if not ingress_governed and trade_id is not None:
                 dedup_key = (self.symbol, trade_id)
                 if len(self._dedup_deque) >= self.dedup_capacity:
                     evicted_key = self._dedup_deque.popleft()
@@ -284,6 +328,16 @@ class ExecutionSink:
 
             # 8. Construct ExecutionTick
             ooo_clamped = (raw_ts != event_ts)
+            tick_epoch = (
+                continuity_tick.get("connection_epoch")
+                if continuity_tick is not None
+                else norm.get("connection_epoch")
+            )
+            tick_seg = (
+                continuity_tick.get("segment_id")
+                if continuity_tick is not None
+                else norm.get("segment_id")
+            )
             tick = ExecutionTick(
                 symbol=self.symbol,
                 event_timestamp=event_ts,
@@ -297,6 +351,9 @@ class ExecutionSink:
                 received_at_ms=received_at,
                 ooo_clamped=ooo_clamped,
                 continuity_suspect=continuity_suspect,
+                connection_epoch=tick_epoch if isinstance(tick_epoch, int) else None,
+                segment_id=tick_seg if isinstance(tick_seg, str) else None,
+                continuity_tick=continuity_tick,
             )
 
             # 9. Deliver to PaperExecutor with exception isolation
@@ -307,6 +364,11 @@ class ExecutionSink:
                     q=tick.quantity,
                     m=tick.is_buyer_maker,
                     trade_id=tick.trade_id if tick.trade_id is not None else 0,
+                    continuity_tick=(
+                        norm.get("continuity_tick")
+                        if isinstance(norm.get("continuity_tick"), dict)
+                        else None
+                    ),
                 )
                 self._consecutive_errors = 0
             except Exception as exc:

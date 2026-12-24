@@ -47,6 +47,9 @@ class ScorecardMetrics:
     costs_complete_ratio: float
     directional_accuracy: Optional[float] = None
     directional_accuracy_ci95: Tuple[float, float] = (0.0, 0.0)
+    contaminated_trades_excluded: int = 0
+    contaminated_trades_included: int = 0
+    contaminated_by_class: Tuple[Tuple[str, int], ...] = ()
 
     @property
     def direction_correct_count(self) -> int:
@@ -217,16 +220,46 @@ def breakeven_win_rate_rr(rr: float, cost_r: float = 0.0) -> float:
     return (1.0 + cost_r) / (rr + 1.0)
 
 
+def _is_trade_clean(tr: ClosedTrade) -> bool:
+    return (
+        getattr(tr, "quality_cohort", "CONTAMINATED") == "CLEAN"
+        and not bool(getattr(tr, "data_gap", False))
+        and getattr(tr, "exit_reason", None) != "DATA_GAP"
+    )
+
+
 def scorecard(
     trades: Sequence[ClosedTrade],
+    *,
+    include_contaminated: bool = False,
 ) -> ScorecardMetrics:
     """
     Calculate full evaluation scorecard over closed trades.
 
-    Separates trade direction profitability from prediction accuracy (Item 5),
-    and computes break-even win rate on net PnL payoff (Item 6).
+    By default (`include_contaminated=False`), strictly evaluates ONLY `CLEAN`
+    trades (applying the same objective exclusion rule to contaminated profits
+    and losses) while reporting excluded contaminated counts separately.
     """
-    total = len(trades)
+    cont_trades = [t for t in trades if not _is_trade_clean(t)]
+    class_counts: Dict[str, int] = {}
+    for ct in cont_trades:
+        classes = tuple(getattr(ct, "contamination_class", ()) or ())
+        if not classes:
+            classes = (str(getattr(ct, "exit_reason", "QUALITY_UNKNOWN")),)
+        for cls in classes:
+            class_counts[str(cls)] = class_counts.get(str(cls), 0) + 1
+    cont_by_class = tuple(sorted(class_counts.items()))
+
+    if include_contaminated:
+        eval_trades = list(trades)
+        cont_excluded = 0
+        cont_included = len(cont_trades)
+    else:
+        eval_trades = [t for t in trades if _is_trade_clean(t)]
+        cont_excluded = len(cont_trades)
+        cont_included = 0
+
+    total = len(eval_trades)
     if total == 0:
         return ScorecardMetrics(
             total_trades=0,
@@ -255,6 +288,9 @@ def scorecard(
             costs_complete_ratio=0.0,
             directional_accuracy=None,
             directional_accuracy_ci95=(0.0, 0.0),
+            contaminated_trades_excluded=cont_excluded,
+            contaminated_trades_included=cont_included,
+            contaminated_by_class=cont_by_class,
         )
 
     wins = 0
@@ -281,7 +317,7 @@ def scorecard(
     total_costs = 0.0
     costs_complete_count = 0
 
-    for tr in trades:
+    for tr in eval_trades:
         mae_list.append(tr.mae_bps)
         mfe_list.append(tr.mfe_bps)
 
@@ -413,7 +449,22 @@ def scorecard(
         costs_complete_ratio=costs_complete_ratio,
         directional_accuracy=trade_dir_rate,
         directional_accuracy_ci95=dir_ci,
+        contaminated_trades_excluded=cont_excluded,
+        contaminated_trades_included=cont_included,
+        contaminated_by_class=cont_by_class,
     )
+
+
+def scorecard_by_quality_cohort(trades: Sequence[ClosedTrade]) -> Dict[str, Any]:
+    """Return separated scorecards for CLEAN and CONTAMINATED cohorts without mixing."""
+    clean_list = [t for t in trades if _is_trade_clean(t)]
+    cont_list = [t for t in trades if not _is_trade_clean(t)]
+    return {
+        "clean": scorecard(clean_list, include_contaminated=False),
+        "contaminated": scorecard(cont_list, include_contaminated=True),
+        "clean_count": len(clean_list),
+        "contaminated_count": len(cont_list),
+    }
 
 
 def group_by(trades: Sequence[ClosedTrade], key: str) -> Dict[str, List[ClosedTrade]]:
@@ -427,6 +478,11 @@ def group_by(trades: Sequence[ClosedTrade], key: str) -> Dict[str, List[ClosedTr
             val = tr.exit_reason
         elif key == "side":
             val = tr.side
+        elif key == "quality_cohort":
+            val = "CLEAN" if _is_trade_clean(tr) else "CONTAMINATED"
+        elif key == "contamination_class":
+            classes = tuple(getattr(tr, "contamination_class", ()) or ())
+            val = ",".join(classes) if classes else ("CLEAN" if _is_trade_clean(tr) else "QUALITY_UNKNOWN")
         elif key in tr.context:
             val = str(tr.context[key])
         else:

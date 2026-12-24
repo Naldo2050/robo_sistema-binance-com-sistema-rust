@@ -438,6 +438,7 @@ class PaperExecutor:
         q: float,
         m: bool,
         trade_id: int | str = 0,
+        continuity_tick: Optional[Dict[str, Any]] = None,
     ) -> TickEvents:
         """
         Process incoming tick across all pending orders and active positions.
@@ -448,8 +449,66 @@ class PaperExecutor:
           and available_to_fill_ms = T - available_at >= 0.
         - No tick received before expires_at -> EXPIRED_NO_MARKET_DATA rejection.
         - Fills execute at raw tick price + adverse slippage.
+        - Tick posterior a lacuna rejeita ordens pendentes com DATA_GAP; nunca
+          as preenche no primeiro tick pós-gap.
         """
         events = TickEvents()
+
+        # 0. Lacuna de continuidade ou mudança de época/segmento: rejeitar ordens
+        # pendentes antes de qualquer fill. Se já foram preenchidas antes do gap,
+        # a posição é tratada pelo PositionManager (DATA_GAP/CONTAMINATED).
+        if isinstance(continuity_tick, dict):
+            has_stream_gap = bool(continuity_tick.get("stream_gap"))
+            tick_epoch = continuity_tick.get("connection_epoch")
+            tick_seg = continuity_tick.get("segment_id")
+            gap = continuity_tick.get("gap") if isinstance(continuity_tick.get("gap"), dict) else {}
+            raw_inc = (
+                continuity_tick.get("incident_ids")
+                or continuity_tick.get("active_incident_ids")
+                or continuity_tick.get("crossed_incident_ids")
+                or continuity_tick.get("new_incident_ids")
+            )
+            incident_ids: List[str] = []
+            if isinstance(raw_inc, (list, tuple, set)):
+                incident_ids.extend(str(i) for i in raw_inc if i)
+            elif isinstance(raw_inc, str) and raw_inc:
+                incident_ids.append(raw_inc)
+            if gap.get("incident_id"):
+                gid = str(gap["incident_id"])
+                if gid not in incident_ids:
+                    incident_ids.append(gid)
+
+            for order_id, order in list(self.pending_orders.items()):
+                epoch_changed = (
+                    order.connection_epoch is not None
+                    and isinstance(tick_epoch, int)
+                    and tick_epoch != order.connection_epoch
+                )
+                seg_changed = (
+                    order.segment_id is not None
+                    and isinstance(tick_seg, str)
+                    and bool(tick_seg)
+                    and tick_seg != order.segment_id
+                )
+                if has_stream_gap or epoch_changed or seg_changed:
+                    rejection = Rejection(
+                        decision_id=order.decision_id,
+                        cohort_id=order.cohort_id,
+                        decision_provider=order.decision_provider,
+                        symbol=order.symbol,
+                        decision_timestamp=order.decision_timestamp,
+                        reason="DATA_GAP",
+                        details=(
+                            "Order pending across a stream gap or reconnect; "
+                            f"incident_ids={incident_ids}; "
+                            f"epoch_changed={epoch_changed}; seg_changed={seg_changed}"
+                        ),
+                        rejected_at=T,
+                    )
+                    events.rejections.append(rejection)
+                    del self.pending_orders[order_id]
+                    key = (order.cohort_id, order.decision_provider, order.symbol)
+                    self._pending_symbol_map.pop(key, None)
 
         # 1. Process existing active positions against incoming tick
         closed_trades = self.position_manager.on_tick(
@@ -458,6 +517,7 @@ class PaperExecutor:
             q=q,
             m=m,
             trade_id=trade_id,
+            continuity_tick=continuity_tick,
         )
         events.closed_trades.extend(closed_trades)
 
@@ -522,6 +582,8 @@ class PaperExecutor:
                 fee_usdt=entry_fee_usdt,
                 decision_to_fill_ms=decision_to_fill_ms,
                 available_to_fill_ms=available_to_fill_ms,
+                window_uid=order.window_uid,
+                quality_cohort="CLEAN",
             )
             events.fills.append(fill)
 
@@ -553,6 +615,11 @@ class PaperExecutor:
                 ticks_processed=0,
                 last_tick_ts_ms=T,
                 data_gap=False,
+                quality_cohort="CLEAN",
+                entry_window_uid=order.window_uid,
+                entry_connection_epoch=order.connection_epoch,
+                entry_segment_id=order.segment_id,
+                entry_quality=dict(order.quality) if isinstance(order.quality, dict) else None,
                 context=order.context,
             )
             self.position_manager.add_position(position)

@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, Literal, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from common.exceptions import BotBaseError
 from common.json_safe import sanitize_json_safe
@@ -82,6 +82,11 @@ class CanonicalDecision:
     take_profit: Optional[float] = None
     funding_rate_at_decision: Optional[float] = None
     funding_rate_source: Optional[str] = None
+    window_uid: Optional[str] = None
+    connection_epoch: Optional[int] = None
+    segment_id: Optional[str] = None
+    quality: Optional[Dict[str, Any]] = None
+    decision_eligible: Optional[bool] = None
     context: Dict[str, Any] = field(default_factory=dict)
     provider_meta: Dict[str, Any] = field(default_factory=dict)
     decision_id: str = field(init=False)
@@ -163,6 +168,8 @@ class Rejection:
         "EXPIRED_NO_MARKET_DATA",
         "INVALID_DECISION",
         "POSITION_LIMIT_EXCEEDED",
+        "DATA_GAP",
+        "INELIGIBLE_QUALITY",
     ]
     details: str
     rejected_at: int
@@ -193,6 +200,11 @@ class PaperOrder:
     take_profit: Optional[float] = None
     funding_rate_at_decision: Optional[float] = None
     funding_rate_source: Optional[str] = None
+    window_uid: Optional[str] = None
+    connection_epoch: Optional[int] = None
+    segment_id: Optional[str] = None
+    quality: Optional[Dict[str, Any]] = None
+    decision_eligible: Optional[bool] = None
     context: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -216,6 +228,8 @@ class PaperFill:
     fee_usdt: float
     decision_to_fill_ms: int
     available_to_fill_ms: int
+    window_uid: Optional[str] = None
+    quality_cohort: str = "CLEAN"
 
 
 @dataclass
@@ -248,6 +262,14 @@ class PaperPosition:
     ticks_processed: int = 0
     last_tick_ts_ms: int = 0
     data_gap: bool = False
+    quality_cohort: str = "CLEAN"
+    contamination_class: List[str] = field(default_factory=list)
+    crossed_incident_ids: List[str] = field(default_factory=list)
+    data_gap_reasons: List[str] = field(default_factory=list)
+    entry_window_uid: Optional[str] = None
+    entry_connection_epoch: Optional[int] = None
+    entry_segment_id: Optional[str] = None
+    entry_quality: Optional[Dict[str, Any]] = None
     context: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -272,6 +294,7 @@ class ClosedTrade:
         "STOP_LOSS",
         "HORIZON_EXPIRY",
         "UNKNOWN_DATA_GAP",
+        "DATA_GAP",
         "KILL_SWITCH",
     ]
     trade_direction_profitable: Optional[bool]
@@ -294,6 +317,14 @@ class ClosedTrade:
     mfe_bps: float
     ticks_count: int
     direction_correct: Optional[bool] = None  # alias for trade_direction_profitable
+    quality_cohort: str = "CLEAN"
+    contamination_class: Tuple[str, ...] = ()
+    crossed_incident_ids: Tuple[str, ...] = ()
+    data_gap_reasons: Tuple[str, ...] = ()
+    entry_connection_epoch: Optional[int] = None
+    exit_connection_epoch: Optional[int] = None
+    entry_window_uid: Optional[str] = None
+    exit_window_uid: Optional[str] = None
     context: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:

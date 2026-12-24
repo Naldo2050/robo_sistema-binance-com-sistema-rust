@@ -161,6 +161,10 @@ class ShadowPaperRuntime:
             "predictions_resolved": 0,
             "predictions_unresolved": 0,
             "prediction_outcomes_enqueued": 0,
+            "skipped_warmup": 0,
+            "skipped_partial": 0,
+            "skipped_gap": 0,
+            "skipped_unknown": 0,
         }
 
         # Build / wire components if enabled
@@ -555,6 +559,103 @@ class ShadowPaperRuntime:
 
                 self._counters["signals_seen"] += 1
 
+                # Gate de continuidade/qualidade: redundante com a publicação,
+                # mas necessário para assinantes legados. Fail-closed quando o
+                # objeto ``continuity`` está ausente. Se ``event`` não é um
+                # mapping, deixa o adapter contabilizar ``invalid_signals``.
+                _continuity = None
+                if isinstance(event, dict):
+                    from common.continuity_quality import ContinuityQuality
+
+                    _continuity = ContinuityQuality.from_dict(event.get("continuity"))
+                    _ob_fresh = (
+                        event.get("orderbook_freshness")
+                        if isinstance(event.get("orderbook_freshness"), dict)
+                        else None
+                    )
+                    _ob_stale = _ob_fresh is not None and not bool(
+                        _ob_fresh.get("fresh_for_decision", False)
+                    )
+                    _explicit_ineligible = (
+                        event.get("decision_eligible") is False
+                        or event.get("publish_disposition") == "AUDIT_ONLY"
+                        or _ob_stale
+                    )
+                    if not _continuity.decision_eligible or _explicit_ineligible:
+                        reasons = set(_continuity.quality_reasons)
+                        if not _continuity.decision_eligible:
+                            if reasons & {"WARMUP_INICIAL", "WARMUP_RECONNECT"}:
+                                obs_status = "SKIPPED_WARMUP"
+                                self._counters["skipped_warmup"] += 1
+                            elif "STREAM_GAP" in reasons:
+                                obs_status = "SKIPPED_CONTAMINATED"
+                                self._counters["skipped_gap"] += 1
+                            elif _continuity.quality_known:
+                                obs_status = "SKIPPED_CONTAMINATED"
+                                self._counters["skipped_partial"] += 1
+                            else:
+                                obs_status = "SKIPPED_QUALITY_UNKNOWN"
+                                self._counters["skipped_unknown"] += 1
+                            skip_reason = ",".join(_continuity.quality_reasons) or "QUALITY_UNKNOWN"
+                        else:
+                            obs_status = "SKIPPED_CONTAMINATED"
+                            self._counters["skipped_partial"] += 1
+                            if _ob_stale:
+                                skip_reason = f"ORDERBOOK_STALE:{_ob_fresh.get('stale_reason') or 'ORDERBOOK_NOT_FRESH'}"
+                            else:
+                                skip_reason = str(event.get("gate_reason") or "DECISION_INELIGIBLE")
+                        self._counters["nondirectional_skips"] += 1
+                        if self.ledger is not None:
+                            try:
+                                from common.signal_direction import infer_signal_side
+
+                                _inferred_side = infer_signal_side(
+                                    event_type=str(event.get("tipo_evento") or event.get("event_type") or ""),
+                                    battle_result=str(event.get("resultado_da_batalha") or ""),
+                                    explicit_side=event.get("side") or event.get("direction"),
+                                )
+                                if _inferred_side not in {"LONG", "SHORT", "NEUTRAL", "UNKNOWN"}:
+                                    _inferred_side = "UNKNOWN"
+                                ok_skip = self.ledger.record_signal_observation(
+                                    cohort_id=self.config.cohort_id or "CH_SHADOW_DEFAULT",
+                                    symbol=self.config.symbol,
+                                    source_window_id=str(
+                                        _continuity.window_uid
+                                        or event.get("window_uid")
+                                        or event.get("features_window_id")
+                                        or event.get("epoch_ms", 0)
+                                    ),
+                                    source_event_key=str(
+                                        event.get("event_type", event.get("tipo_evento", "default"))
+                                    ),
+                                    signal_timestamp=int(
+                                        event.get(
+                                            "epoch_ms",
+                                            event.get("timestamp", self.clock_ms()),
+                                        )
+                                    ),
+                                    source_side=_inferred_side,
+                                    status=obs_status,
+                                    reason=skip_reason,
+                                    context={
+                                        "quality_status": _continuity.status,
+                                        "quality_reasons": list(_continuity.quality_reasons),
+                                        "decision_eligible": False,
+                                        "window_uid": _continuity.window_uid,
+                                        "connection_epoch": _continuity.connection_epoch,
+                                        "segment_id": _continuity.segment_id,
+                                    },
+                                    created_at_ms=self.clock_ms(),
+                                )
+                                if ok_skip:
+                                    self._counters["observations_enqueued"] += 1
+                            except Exception:
+                                pass
+                        return ShadowSignalResult(
+                            status="SKIPPED",
+                            skip_reason=f"{obs_status}: {skip_reason}",
+                        )
+
                 # 1. Adapt signal to canonical decision
                 adapter_res = self.signal_adapter.process_signal(event)
 
@@ -577,6 +678,18 @@ class ShadowPaperRuntime:
 
                 # Persist signal observation
                 if self.ledger is not None:
+                    obs_ctx: Dict[str, Any] = {"event_type": str(event.get("event_type", "unknown"))}
+                    if _continuity is not None:
+                        obs_ctx.update(
+                            {
+                                "quality_status": _continuity.status,
+                                "quality_reasons": list(_continuity.quality_reasons),
+                                "decision_eligible": bool(_continuity.decision_eligible),
+                                "window_uid": _continuity.window_uid,
+                                "connection_epoch": _continuity.connection_epoch,
+                                "segment_id": _continuity.segment_id,
+                            }
+                        )
                     ok_obs = self.ledger.record_signal_observation(
                         cohort_id=self.config.cohort_id or "CH_SHADOW_DEFAULT",
                         symbol=self.config.symbol,
@@ -586,7 +699,7 @@ class ShadowPaperRuntime:
                         source_side=adapter_res.source_side or "UNKNOWN",
                         status=obs_status,
                         reason=skip_reason,
-                        context={"event_type": str(event.get("event_type", "unknown"))},
+                        context=obs_ctx,
                         created_at_ms=self.clock_ms(),
                     )
                     if ok_obs:
@@ -660,9 +773,26 @@ class ShadowPaperRuntime:
 
                 self._counters["risk_approved"] += 1
 
+                paper_order = risk_res.paper_order
+                if _continuity is not None:
+                    from dataclasses import replace as _dc_replace
+
+                    _ord_ctx = dict(paper_order.context) if isinstance(paper_order.context, dict) else {}
+                    if _continuity.window_uid:
+                        _ord_ctx.setdefault("window_uid", _continuity.window_uid)
+                    paper_order = _dc_replace(
+                        paper_order,
+                        window_uid=_continuity.window_uid,
+                        connection_epoch=_continuity.connection_epoch,
+                        segment_id=_continuity.segment_id,
+                        quality=_continuity.to_dict(),
+                        decision_eligible=bool(_continuity.decision_eligible),
+                        context=_ord_ctx,
+                    )
+
                 # Persist order BEFORE submitting to sink
                 if self.ledger is not None:
-                    ok_ord = self.ledger.record_order(risk_res.paper_order)
+                    ok_ord = self.ledger.record_order(paper_order)
                     if ok_ord:
                         self._counters["orders_enqueued"] += 1
                     else:
@@ -673,12 +803,12 @@ class ShadowPaperRuntime:
                         return ShadowSignalResult(status="ERROR", error="Failed to enqueue order")
 
                 # 3. Order submission to causal sink
-                sink_res = self.execution_sink.submit_order(risk_res.paper_order)
+                sink_res = self.execution_sink.submit_order(paper_order)
                 if sink_res.status == "ACCEPTED":
                     self._counters["orders_submitted"] += 1
                     return ShadowSignalResult(
                         status="ORDER_SUBMITTED",
-                        order_id=risk_res.paper_order.order_id,
+                        order_id=paper_order.order_id,
                     )
                 else:
                     self._counters["order_rejected"] += 1

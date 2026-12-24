@@ -27,6 +27,41 @@ from paper_trading.execution_sink import ExecutionSink
 from paper_trading.executor import PaperExecutor
 from paper_trading.cost_model import CostModel
 from risk_management.risk_manager import RiskConfig, RiskManager
+from common.continuity_quality import STATUS_FULL, stamp_window_quality
+
+
+def _eligible_continuity(close_ms: int = 1700000000000, symbol: str = "BTCUSDT") -> Dict[str, Any]:
+    seg = f"{symbol}:fut_agg:e000001:{close_ms - 60000}"
+    uid = f"{seg}:w{close_ms}"
+    return stamp_window_quality(
+        connection_epoch=1,
+        segment_id=seg,
+        window_uid=uid,
+        window_start_ms=close_ms - 60000,
+        window_end_ms=close_ms,
+        closed_at_ms=close_ms,
+        status=STATUS_FULL,
+        quality_known=True,
+        quality_reasons=[],
+        no_gap=True,
+        flow_checkpoint={
+            "checkpoint_version": 1,
+            "checkpoint_source": "close",
+            "checkpoint_ms": close_ms,
+            "connection_epoch": 1,
+            "segment_id": seg,
+            "cvd_total": 1.0,
+            "cvd_since_segment_start": 1.0,
+            "cvd_total_crosses_gap": False,
+            "cvd_segment_crosses_gap": False,
+            "cvd_reset_in_segment": False,
+            "flow_window_integrity": {
+                "1m": {"status": "FULL"},
+                "5m": {"status": "FULL"},
+                "15m": {"status": "FULL"},
+            },
+        },
+    ).to_dict()
 
 
 def make_valid_config(
@@ -73,6 +108,7 @@ def test_13_fixed_long_creates_long_decision():
         "epoch_ms": 1700000000000,
         "price": 50000.0,
         "symbol": "BTCUSDT",
+        "continuity": _eligible_continuity(1700000000000),
     }
     res = runtime.on_signal(signal)
     assert res.status == "ORDER_SUBMITTED"
@@ -96,6 +132,7 @@ def test_14_fixed_short_creates_short_decision():
         "epoch_ms": 1700000000000,
         "price": 50000.0,
         "symbol": "BTCUSDT",
+        "continuity": _eligible_continuity(1700000000000),
     }
     res = runtime.on_signal(signal)
     assert res.status == "ORDER_SUBMITTED"
@@ -125,6 +162,7 @@ def test_15_seeded_random_deterministic():
             "epoch_ms": current_ts,
             "price": 50000.0 + i,
             "symbol": "BTCUSDT",
+            "continuity": _eligible_continuity(current_ts),
         }
         res1 = runtime1.on_signal(sig)
         res2 = runtime2.on_signal(sig)
@@ -159,6 +197,7 @@ def test_16_signal_to_risk_to_order_to_sink():
         "epoch_ms": 1700000000000,
         "price": 50000.0,
         "symbol": "BTCUSDT",
+        "continuity": _eligible_continuity(1700000000000),
     }
     res = runtime.on_signal(signal)
     assert res.status == "ORDER_SUBMITTED"
@@ -186,6 +225,7 @@ def test_17_risk_rejection_does_not_submit_order():
         "epoch_ms": 1700000000000,
         "price": 50000.0,
         "symbol": "BTCUSDT",
+        "continuity": _eligible_continuity(1700000000000),
     }
     res = runtime.on_signal(signal)
     assert res.status == "RISK_REJECTED"
@@ -222,6 +262,7 @@ def test_18_neutral_follow_signal_coverage_preserved():
         "symbol": "BTCUSDT",
         "direction": "NEUTRAL",
         "side": "NEUTRAL",
+        "continuity": _eligible_continuity(1700000000000),
     }
     res = runtime.on_signal(neutral_signal)
     assert res.status == "SKIPPED"
@@ -242,7 +283,14 @@ def test_19_on_market_trade_delegates_to_sink():
     runtime.start()
 
     # 1. Submete ordem a 50000
-    sig_res = runtime.on_signal({"epoch_ms": 1700000000000, "price": 50000.0, "symbol": "BTCUSDT"})
+    sig_res = runtime.on_signal(
+        {
+            "epoch_ms": 1700000000000,
+            "price": 50000.0,
+            "symbol": "BTCUSDT",
+            "continuity": _eligible_continuity(1700000000000),
+        }
+    )
     assert sig_res.status == "ORDER_SUBMITTED"
 
     # 2. Envia trade de mercado que preenche a ordem (LONG compra a 49990)
@@ -270,7 +318,14 @@ def test_20_inactive_ignores_signals():
     config = ShadowPaperConfig(enabled=False)
     runtime = ShadowPaperRuntime(config=config)
 
-    res = runtime.on_signal({"epoch_ms": 1700000000000, "price": 50000.0, "symbol": "BTCUSDT"})
+    res = runtime.on_signal(
+        {
+            "epoch_ms": 1700000000000,
+            "price": 50000.0,
+            "symbol": "BTCUSDT",
+            "continuity": _eligible_continuity(1700000000000),
+        }
+    )
     assert res.status == "INACTIVE"
     assert runtime.get_counters()["signals_seen"] == 0
 
@@ -313,7 +368,13 @@ def test_23_signal_exception_does_not_escape():
 
     runtime.signal_adapter.process_signal = explosive_signal
 
-    res = runtime.on_signal({"epoch_ms": 1700000000000, "price": 50000.0})
+    res = runtime.on_signal(
+        {
+            "epoch_ms": 1700000000000,
+            "price": 50000.0,
+            "continuity": _eligible_continuity(1700000000000),
+        }
+    )
     assert res.status == "ERROR"
     assert "Catastrophic explosion" in (res.error or "")
 
@@ -351,7 +412,14 @@ def test_25_counters_coherent():
     # 1 sinal inválido
     runtime.on_signal("not_a_dict")
     # 1 sinal válido submetido
-    runtime.on_signal({"epoch_ms": 1700000000000, "price": 50000.0, "symbol": "BTCUSDT"})
+    runtime.on_signal(
+        {
+            "epoch_ms": 1700000000000,
+            "price": 50000.0,
+            "symbol": "BTCUSDT",
+            "continuity": _eligible_continuity(1700000000000),
+        }
+    )
     # 1 tick recebido que preenche a ordem
     runtime.on_market_trade({"p": 49000.0, "q": 1.0, "T": 1700000001000, "trade_id": 101, "symbol": "BTCUSDT", "m": False, "source": "fut_agg"})
 
@@ -378,7 +446,14 @@ def test_26_cohort_preserved():
     runtime = ShadowPaperRuntime(config=config, clock_ms=lambda: 1700000000000)
     runtime.start()
 
-    res = runtime.on_signal({"epoch_ms": 1700000000000, "price": 50000.0, "symbol": "BTCUSDT"})
+    res = runtime.on_signal(
+        {
+            "epoch_ms": 1700000000000,
+            "price": 50000.0,
+            "symbol": "BTCUSDT",
+            "continuity": _eligible_continuity(1700000000000),
+        }
+    )
     assert res.status == "ORDER_SUBMITTED"
 
     order = runtime.execution_sink.executor.pending_orders[res.order_id]
@@ -398,7 +473,14 @@ def test_27_zero_network_access(monkeypatch):
     runtime = ShadowPaperRuntime(config=config, clock_ms=lambda: 1700000000000)
     runtime.start()
 
-    res_sig = runtime.on_signal({"epoch_ms": 1700000000000, "price": 50000.0, "symbol": "BTCUSDT"})
+    res_sig = runtime.on_signal(
+        {
+            "epoch_ms": 1700000000000,
+            "price": 50000.0,
+            "symbol": "BTCUSDT",
+            "continuity": _eligible_continuity(1700000000000),
+        }
+    )
     assert res_sig.status == "ORDER_SUBMITTED"
 
     res_trade = runtime.on_market_trade({"p": 49000.0, "q": 1.0, "T": 1700000001000, "trade_id": 101, "symbol": "BTCUSDT", "m": False, "source": "fut_agg"})
@@ -438,3 +520,16 @@ def test_30_zero_io_per_tick(monkeypatch):
 
     res = runtime.on_market_trade({"p": 50000.0, "q": 1.0, "T": 1700000001000, "trade_id": 101, "symbol": "BTCUSDT", "m": False, "source": "fut_agg"})
     assert res.status == "PROCESSED"
+
+
+def test_31_missing_continuity_fails_closed():
+    """31. Sinal sem continuity é bloqueado fail-closed com SKIPPED_QUALITY_UNKNOWN."""
+    config = make_valid_config(provider="fixed_long")
+    runtime = ShadowPaperRuntime(config=config, clock_ms=lambda: 1700000000000)
+    runtime.start()
+
+    res = runtime.on_signal({"epoch_ms": 1700000000000, "price": 50000.0, "symbol": "BTCUSDT"})
+    assert res.status == "SKIPPED"
+    assert "SKIPPED_QUALITY_UNKNOWN" in (res.skip_reason or "")
+    assert len(runtime.execution_sink.executor.pending_orders) == 0
+    assert runtime.get_counters()["skipped_unknown"] == 1
