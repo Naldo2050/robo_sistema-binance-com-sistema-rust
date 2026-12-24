@@ -50,10 +50,18 @@ def process_signals(
     total_sell_volume: float,
     valid_window_data: List[Dict[str, Any]],
     cancel_event: Optional[threading.Event] = None,
+    continuity_quality: Optional[Any] = None,
+    orderbook_freshness: Optional[Dict[str, Any]] = None,
 ) -> None:
     """
     Equivalente ao método EnhancedMarketBot._process_signals original.
     """
+    ob_fresh_ok = (
+        True
+        if orderbook_freshness is None
+        else bool(orderbook_freshness.get("fresh_for_decision", False))
+    )
+    ob_for_signal = ob_event if (ob_fresh_ok and isinstance(ob_event, dict)) else {}
 
     # --------------------------------------------------------
     # Garante que exista pelo menos um ANALYSIS_TRIGGER
@@ -76,7 +84,7 @@ def process_signals(
             "preco_fechamento": enriched.get("ohlc", {}).get("close", 0.0),
             "multi_tf": macro_context.get("mtf_trends", {}),
             "historical_vp": historical_profile,
-            "orderbook_data": ob_event,
+            "orderbook_data": ob_for_signal,
         }
         trigger_signal = build_analysis_trigger_event(bot.symbol, raw_event_data)
         
@@ -85,7 +93,7 @@ def process_signals(
             "timestamp": bot.time_manager.now_utc_iso(timespec="seconds"),
             "epoch_ms": close_ms,
             "ml_features": pipeline.get_final_features().get("ml_features", {}),
-            "orderbook_data": ob_event,
+            "orderbook_data": ob_for_signal,
             "historical_vp": historical_profile,
             "multi_tf": macro_context.get("mtf_trends", {}),
             "data_context": "real_time",
@@ -100,6 +108,37 @@ def process_signals(
                 if s.get("tipo_evento") != "ANALYSIS_TRIGGER"
             ]
             signals.append(trigger_signal)
+
+    # ------------------------------------------------------------------
+    # Carimbo único de continuidade e freshness do book em TODOS os sinais da
+    # janela, inclusive no ANALYSIS_TRIGGER recém-criado. A continuidade dos
+    # trades não é rebaixada por book stale, mas decision_eligible reflete ambos.
+    # ------------------------------------------------------------------
+    if continuity_quality is not None:
+        payload = (
+            continuity_quality.to_dict()
+            if hasattr(continuity_quality, "to_dict")
+            else continuity_quality
+        )
+        if isinstance(payload, dict):
+            window_uid = payload.get("window_uid")
+            eligible = bool(payload.get("decision_eligible")) and ob_fresh_ok
+            for signal in signals:
+                if isinstance(signal, dict):
+                    signal["continuity"] = payload
+                    signal["window_uid"] = window_uid
+                    if orderbook_freshness is not None:
+                        signal["orderbook_freshness"] = dict(orderbook_freshness)
+                    signal["decision_eligible"] = eligible
+                    if not eligible:
+                        signal["publish_disposition"] = "AUDIT_ONLY"
+    elif orderbook_freshness is not None:
+        for signal in signals:
+            if isinstance(signal, dict):
+                signal["orderbook_freshness"] = dict(orderbook_freshness)
+                if not ob_fresh_ok:
+                    signal["decision_eligible"] = False
+                    signal["publish_disposition"] = "AUDIT_ONLY"
 
     # 🔧 ENRICHMENT: Adiciona análise avançada aos ANALYSIS_TRIGGER
     config_dict = {k: v for k, v in vars(config).items() if not k.startswith("__")}
@@ -117,15 +156,9 @@ def process_signals(
     bot._log_liquidity_heatmap(flow_metrics)
 
     # --------------------------------------------------------
-    # Features finais + persistência no FeatureStore
+    # Features finais (persistência única no WindowProcessor, com qualidade)
     # --------------------------------------------------------
     features = pipeline.get_final_features()
-    _is_canc = cancel_event is not None and cancel_event.is_set()
-    if not _is_canc:
-        bot.feature_store.save_features(
-            window_id=str(close_ms),
-            features=features,
-        )
 
     ml_payload = features.get("ml_features", {}) or {}
     enriched_snapshot = features.get("enriched", {}) or {}
@@ -264,7 +297,7 @@ def process_signals(
                 ml_payload,
                 enriched_snapshot,
                 contextual_snapshot,
-                ob_event,
+                ob_for_signal,
                 valid_window_data,
                 support_resistance,
                 defense_zones_data,
@@ -310,9 +343,22 @@ def process_signals(
     prior_volume_history = list(bot.volume_history)
     bot._update_histories(enriched, ml_payload)
     bot._log_ml_features(ml_payload)
-    bot._process_institutional_alerts(
-        enriched, pipeline, prior_volumes=prior_volume_history
-    )
+    # Alertas acionáveis só para janelas elegíveis; warmup/parcial/unknown
+    # continuam auditáveis via signal_audit, mas nunca geram alerta/paper.
+    _alerts_eligible = ob_fresh_ok
+    if continuity_quality is not None:
+        try:
+            _alerts_eligible = ob_fresh_ok and bool(
+                continuity_quality.decision_eligible
+                if hasattr(continuity_quality, "decision_eligible")
+                else continuity_quality.get("decision_eligible")
+            )
+        except Exception:
+            _alerts_eligible = False
+    if _alerts_eligible:
+        bot._process_institutional_alerts(
+            enriched, pipeline, prior_volumes=prior_volume_history
+        )
     bot._log_health_check()
     bot._log_window_summary(enriched, historical_profile, macro_context)
     # FORENSIC-AUDIT: captura triggers + constrói payload futuro SEM transmitir à IA

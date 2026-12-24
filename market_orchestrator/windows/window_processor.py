@@ -37,6 +37,7 @@ As janelas são CRIADAS no arquivo principal: market_orchestrator/market_orchest
 """
 
 import asyncio
+import inspect
 import logging
 import os
 import queue
@@ -47,7 +48,10 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import config
 
-from ..orderbook.orderbook_wrapper import fetch_orderbook_with_retry
+from ..orderbook.orderbook_wrapper import (
+    fetch_orderbook_with_retry,
+    stamp_orderbook_freshness,
+)
 from data_pipeline import DataPipeline
 from data_processing.data_handler import (
     SharedSignalWindow,
@@ -58,6 +62,8 @@ from orderbook_core.structured_logging import StructuredLogger
 from orderbook_core.tracing_utils import TracerWrapper
 from core.state_manager import StateManager
 from common.json_safe import is_non_finite_number
+from ..continuity import WindowEnvelope
+from common.continuity_quality import ContinuityQuality
 
 
 # Última janela processada com sucesso (epoch seconds) — usada pelo
@@ -84,27 +90,42 @@ class WindowProcessor:
         windows_minutes: List[int],
         event_bus: Any,
         time_manager: Any,
-        logger: Optional[logging.Logger] = None
+        logger: Optional[logging.Logger] = None,
+        queue_maxsize: int = 32,
+        worker_delay_ms: int = 0,
+        queue_blocking: bool = False,
+        queue_block_timeout_s: float = 15.0,
     ):
         self.symbol = symbol
         self.windows_minutes = windows_minutes
         self.event_bus = event_bus
         self.time_manager = time_manager
         self.logger = logger or logging.getLogger(__name__)
-        
+        self.queue_maxsize = max(1, int(queue_maxsize))
+        self.worker_delay_ms = max(0, int(worker_delay_ms))
+        self.queue_blocking = bool(queue_blocking)
+        self.queue_block_timeout_s = max(0.1, float(queue_block_timeout_s))
+
         self._running = False
         self._task: Optional[asyncio.Task] = None
         self._ticker_task: Optional[asyncio.Task] = None
-        self._queue: "queue.Queue[Optional[Tuple[Any, List[Dict[str, Any]], int]]]" = queue.Queue(
-            maxsize=32
+        self._queue: "queue.Queue[Optional[Tuple[Any, WindowEnvelope]]]" = queue.Queue(
+            maxsize=self.queue_maxsize
         )
         self._worker_stop = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
-        
+
         self.window_count = 0
+        self.windows_dropped_total = 0
+        self.queue_block_timeouts_total = 0
+        self.window_processing_lag_ms = 0
         self._shutdown_event = asyncio.Event()
         self._active_cancel_event: Optional[threading.Event] = None
         self._active_cancel_lock = threading.Lock()
+
+    @property
+    def window_queue_depth(self) -> int:
+        return self._queue.qsize()
         
     async def start(self) -> None:
         """Inicia o WindowProcessor criando tarefas internas."""
@@ -195,25 +216,96 @@ class WindowProcessor:
     def submit_window(
         self,
         bot: Any,
-        window_data: List[Dict[str, Any]],
-        close_ms: Optional[int],
+        window: Any,
+        close_ms: Optional[int] = None,
+        blocking: Optional[bool] = None,
+        timeout: Optional[float] = None,
     ) -> bool:
-        """
-        Enfileira uma janela para processamento em background.
-        O snapshot evita que o caminho de ingestao fique bloqueado.
-        """
-        if not window_data or close_ms is None:
-            return False
+        """Enfileira um :class:`WindowEnvelope` já carimbado.
 
-        snapshot = [dict(trade) for trade in window_data if isinstance(trade, dict)]
-
-        try:
-            self._queue.put_nowait((bot, snapshot, int(close_ms)))
-        except queue.Full:
-            self.logger.warning(
-                "Fila de janelas cheia (%d pendentes). Processando janela atual de forma síncrona.",
-                self._queue.qsize(),
+        Compatibilidade: aceita ``(bot, window_data, close_ms)`` legado, mas
+        nesse caso constrói um envelope fail-closed (UNKNOWN se não houver
+        tracker). Nunca processa a janela em linha no event loop.
+        """
+        if isinstance(window, WindowEnvelope):
+            envelope = window
+        else:
+            if not window or close_ms is None:
+                return False
+            snapshot = tuple(
+                dict(trade) for trade in window if isinstance(trade, dict)
             )
+            close_i = int(close_ms)
+            open_i = close_i - int(getattr(bot, "window_ms", 60_000))
+            quality = None
+            tracker = getattr(bot, "continuity_tracker", None)
+            if tracker is not None:
+                try:
+                    flow_checkpoint = bot.flow_analyzer.capture_checkpoint(
+                        close_i,
+                        connection_epoch=tracker.connection_epoch,
+                        segment_id=tracker.segment_id,
+                    )
+                except Exception:
+                    flow_checkpoint = None
+                quality = tracker.stamp_close(
+                    open_ms=open_i,
+                    close_ms=close_i,
+                    trades=snapshot,
+                    flow_checkpoint=flow_checkpoint,
+                )
+            if quality is None:
+                quality = ContinuityQuality.unknown(
+                    context={"window_data": len(snapshot), "close_ms": close_i},
+                    reason="legacy_submit_without_tracker",
+                )
+            with getattr(bot, "_enqueue_lock", threading.Lock()):
+                seq = int(getattr(bot, "_enqueue_seq", 0)) + 1
+                try:
+                    bot._enqueue_seq = seq
+                except Exception:
+                    pass
+            envelope = WindowEnvelope(
+                window_uid=quality.window_uid,
+                symbol=str(getattr(bot, "symbol", self.symbol)),
+                source=str(getattr(tracker, "source", "fut_agg")),
+                connection_epoch=quality.connection_epoch,
+                segment_id=quality.segment_id,
+                close_ms=close_i,
+                open_ms=open_i,
+                closed_at_ms=quality.closed_at_ms or close_i,
+                trades=snapshot,
+                quality=quality,
+                enqueue_seq=seq,
+            )
+
+        effective_blocking = (
+            self.queue_blocking if blocking is None else (bool(blocking) or self.queue_blocking)
+        )
+        effective_timeout = (
+            self.queue_block_timeout_s if timeout is None else float(timeout)
+        )
+        try:
+            if effective_blocking:
+                self._queue.put((bot, envelope), timeout=effective_timeout)
+            else:
+                self._queue.put_nowait((bot, envelope))
+        except queue.Full:
+            self.windows_dropped_total += 1
+            if effective_blocking:
+                self.queue_block_timeouts_total += 1
+                self.logger.error(
+                    "WINDOW_QUEUE_BLOCK_TIMEOUT (%ss) aguardando vaga na fila (%d pendentes); envelope %s recusado.",
+                    effective_timeout,
+                    self._queue.qsize(),
+                    envelope.window_uid,
+                )
+            else:
+                self.logger.warning(
+                    "Fila de janelas cheia (%d pendentes); envelope %s recusado.",
+                    self._queue.qsize(),
+                    envelope.window_uid,
+                )
             return False
 
         backlog = self._queue.qsize()
@@ -235,7 +327,24 @@ class WindowProcessor:
                 self._queue.task_done()
                 continue
 
-            bot, window_data, close_ms = item
+            legacy_3tuple = False
+            if isinstance(item, tuple) and len(item) == 3:
+                bot, envelope, close_ms = item
+                closed_at_ms = int(close_ms or 0)
+                legacy_3tuple = True
+            else:
+                bot, envelope = item
+                close_ms = envelope.close_ms
+                closed_at_ms = int(getattr(envelope, "closed_at_ms", 0) or close_ms or 0)
+
+            if self.worker_delay_ms > 0:
+                time.sleep(self.worker_delay_ms / 1000.0)
+            try:
+                self.window_processing_lag_ms = max(
+                    0, int(time.time() * 1000) - closed_at_ms
+                )
+            except Exception:
+                self.window_processing_lag_ms = 0
             cancel_event = threading.Event()
             with self._active_cancel_lock:
                 self._active_cancel_event = cancel_event
@@ -249,13 +358,46 @@ class WindowProcessor:
                         max_workers=1,
                         thread_name_prefix=f"win_exec_{self.symbol}",
                     )
-                    future = executor.submit(
-                        process_window_snapshot,
-                        bot,
-                        window_data,
-                        close_ms,
-                        cancel_event=cancel_event,
-                    )
+                    if legacy_3tuple:
+                        future = executor.submit(
+                            process_window_snapshot,
+                            bot,
+                            envelope,
+                            close_ms,
+                            cancel_event=cancel_event,
+                        )
+                    else:
+                        use_legacy_call = False
+                        if isinstance(envelope, WindowEnvelope):
+                            try:
+                                params = list(inspect.signature(process_window_snapshot).parameters.values())
+                                if (
+                                    len(params) >= 3
+                                    and params[2].default is inspect.Parameter.empty
+                                    and params[2].kind
+                                    in (
+                                        inspect.Parameter.POSITIONAL_ONLY,
+                                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                    )
+                                ):
+                                    use_legacy_call = True
+                            except (TypeError, ValueError):
+                                pass
+                        if use_legacy_call:
+                            future = executor.submit(
+                                process_window_snapshot,
+                                bot,
+                                list(envelope.trades),
+                                close_ms,
+                                cancel_event=cancel_event,
+                            )
+                        else:
+                            future = executor.submit(
+                                process_window_snapshot,
+                                bot,
+                                envelope,
+                                cancel_event=cancel_event,
+                            )
                     try:
                         future.result(timeout=45.0)
                         elapsed = time.perf_counter() - start_time
@@ -635,39 +777,57 @@ def _try_record_effort_response_shadow(
 
 def process_window_snapshot(
     bot,
-    window_data: List[Dict[str, Any]],
-    close_ms: Optional[int],
+    window_data: Any,
+    close_ms: Optional[int] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> None:
     """
-    Processa uma janela a partir de um snapshot imutável.
-    Usado pelo worker em background e pelo caminho síncrono de fallback.
+    Processa uma janela a partir de um envelope imutável (ou snapshot legado).
+
+    A qualidade NÃO é recalculada aqui: o worker consome o carimbo do close.
     """
     global last_window_processed_ts
 
-    if not window_data or bot.should_stop or close_ms is None:
-        return
-
-    # PATCH 2: warmup thread-safe com lock
-    with bot._warmup_lock:
-        if bot.warming_up:
-            bot.warmup_windows_remaining -= 1
-
-            logging.info(
-                f"⏳ AQUECIMENTO: Janela processada "
-                f"({bot.warmup_windows_required - bot.warmup_windows_remaining}/"
-                f"{bot.warmup_windows_required})"
-            )
-
-            if bot.warmup_windows_remaining <= 0:
-                bot.warming_up = False
-                logging.info("✅ AQUECIMENTO CONCLUÍDO - Sistema pronto!")
-                if getattr(bot, "health_monitor", None) is not None:
-                    try:
-                        bot.health_monitor.set_recovering(False)
-                    except Exception as e:
-                        logging.debug(f"Erro ao desativar recovering no HealthMonitor: {e}")
+    envelope: Optional[WindowEnvelope] = (
+        window_data if isinstance(window_data, WindowEnvelope) else None
+    )
+    quality: Optional[ContinuityQuality] = None
+    if envelope is not None:
+        trades = [dict(t) for t in envelope.trades]
+        close_ms = envelope.close_ms
+        quality = envelope.quality
+        if not trades or close_ms is None:
             return
+    else:
+        trades = window_data
+        if not trades or close_ms is None or bot.should_stop:
+            return
+        # Caminho legado (testes/chamadas antigas): carimba fail-closed se
+        # houver tracker; caso contrário, UNKNOWN explícito.
+        tracker = getattr(bot, "continuity_tracker", None)
+        if tracker is not None:
+            snapshot_trades = [t for t in trades if isinstance(t, dict)]
+            open_ms = int(close_ms) - int(getattr(bot, "window_ms", 60_000))
+            try:
+                flow_checkpoint = bot.flow_analyzer.capture_checkpoint(
+                    int(close_ms),
+                    connection_epoch=tracker.connection_epoch,
+                    segment_id=tracker.segment_id,
+                )
+            except Exception:
+                flow_checkpoint = None
+            quality = tracker.stamp_close(
+                open_ms=open_ms,
+                close_ms=int(close_ms),
+                trades=snapshot_trades,
+                flow_checkpoint=flow_checkpoint,
+            )
+        else:
+            quality = ContinuityQuality.unknown(
+                context={"legacy_window": True, "close_ms": close_ms},
+                reason="legacy_window_without_tracker",
+            )
+    window_data = trades
 
     # ----------------------------
     # Normalização dos trades
@@ -799,6 +959,18 @@ def process_window_snapshot(
                     dynamic_delta_threshold = 1.0
 
             # ----------------------------
+            # Orderbook: adquirir no primeiro ponto causalmente permitido
+            # após close_ms (antes de get_context/DataPipeline bloqueantes).
+            # A revalidação de freshness ocorre no ponto real de consumo.
+            # ----------------------------
+            if _window_cancelled(cancel_event):
+                logging.info(
+                    f"[WindowProcessor] Janela #{bot.window_count} (close_ms={close_ms}) cancelada antes do orderbook. Abortando."
+                )
+                return
+            ob_event = fetch_orderbook_with_retry(bot, close_ms)
+
+            # ----------------------------
             # Macro contexto + VP histórico
             # ----------------------------
             macro_context = bot.context_collector.get_context()
@@ -860,22 +1032,79 @@ def process_window_snapshot(
                 bot.window_data = []
                 return
 
-            # Métricas de fluxo (FlowAnalyzer)
+            # Métricas de fluxo (FlowAnalyzer) com overlay dos escalares
+            # congelados no fechamento (flow_checkpoint). Rolling aggregates
+            # usam reference_epoch_ms=close_ms; escalares CVD/whale nunca
+            # leem o estado mutável posterior ao close.
             flow_metrics = bot.flow_analyzer.get_flow_metrics(
                 reference_epoch_ms=close_ms
             )
+            if isinstance(flow_metrics, dict) and quality is not None:
+                _cp = quality.flow_checkpoint
+                if isinstance(_cp, dict):
+                    if _cp.get("cvd_total") is not None:
+                        flow_metrics["cvd"] = _cp["cvd_total"]
+                    flow_metrics["cvd_since_segment_start"] = _cp.get(
+                        "cvd_since_segment_start"
+                    )
+                    flow_metrics["cvd_total_crosses_gap"] = _cp.get(
+                        "cvd_total_crosses_gap"
+                    )
+                    flow_metrics["cvd_segment_crosses_gap"] = _cp.get(
+                        "cvd_segment_crosses_gap"
+                    )
+                    flow_metrics["cvd_reset_in_segment"] = _cp.get(
+                        "cvd_reset_in_segment"
+                    )
+                    if _cp.get("whale_buy_volume") is not None:
+                        flow_metrics["whale_buy_volume"] = _cp["whale_buy_volume"]
+                    if _cp.get("whale_sell_volume") is not None:
+                        flow_metrics["whale_sell_volume"] = _cp["whale_sell_volume"]
+                    if _cp.get("whale_delta") is not None:
+                        flow_metrics["whale_delta"] = _cp["whale_delta"]
+                    if isinstance(_cp.get("flow_window_integrity"), dict):
+                        flow_metrics["flow_window_integrity"] = dict(
+                            _cp["flow_window_integrity"]
+                        )
+                flow_metrics["continuity"] = quality.to_dict()
 
-            # Orderbook (via wrapper externo)
-            ob_event = fetch_orderbook_with_retry(bot, close_ms)
+            # Orderbook: revalidar freshness no ponto real de consumo (pós get_context/DataPipeline)
+            ob_participates = isinstance(ob_event, dict) and bool(ob_event)
+            ob_freshness: Optional[Dict[str, Any]] = None
+            ob_for_features: Optional[Dict[str, Any]] = None
+            if ob_participates:
+                ob_freshness = stamp_orderbook_freshness(
+                    ob_event,
+                    close_ms=close_ms,
+                    consumed_at_ms=int(time.time() * 1000),
+                )
+                if envelope is not None:
+                    envelope = envelope.with_orderbook_freshness(ob_freshness)
+                if ob_freshness["fresh_for_decision"]:
+                    ob_for_features = ob_event
+                else:
+                    ob_for_features = None
+                logging.info(
+                    "event=orderbook_consumption symbol=%s window_close_ms=%d "
+                    "source=%s age_at_consume_ms=%s fresh_for_decision=%s "
+                    "stale_reason=%s decision_max_age_ms=%d",
+                    getattr(bot, "symbol", "BTCUSDT"),
+                    int(close_ms),
+                    ob_freshness["source"],
+                    ob_freshness["age_at_consume_ms"],
+                    ob_freshness["fresh_for_decision"],
+                    ob_freshness["stale_reason"],
+                    ob_freshness["decision_max_age_ms"],
+                )
 
             # Enriquecimento
             enriched = pipeline.enrich()
 
-            # Contexto adicional no pipeline
+            # Contexto adicional no pipeline (nunca alimenta book stale/inválido/sintético como atual)
             pipeline.add_context(
                 flow_metrics=flow_metrics,
                 historical_vp=historical_profile,
-                orderbook_data=ob_event,
+                orderbook_data=ob_for_features,
                 multi_tf=macro_context.get("mtf_trends", {}),
                 derivatives=macro_context.get("derivatives", {}),
                 market_context=macro_context.get("market_context", {}),
@@ -886,9 +1115,14 @@ def process_window_snapshot(
             # WindowState: popular com dados do pipeline
             # ----------------------------
             _populate_window_state(
-                window_state, enriched, flow_metrics, ob_event,
+                window_state, enriched, flow_metrics, ob_for_features,
                 macro_context, total_buy_volume, total_sell_volume,
             )
+            if ob_freshness is not None and not ob_freshness["fresh_for_decision"]:
+                window_state.orderbook.is_valid = False
+                window_state.orderbook.data_source = str(
+                    ob_freshness.get("source") or "stale"
+                )
 
             # ----------------------------
             # Shadow Dataset: Effort vs Response (P1-F)
@@ -899,7 +1133,7 @@ def process_window_snapshot(
                 close_ms=close_ms,
                 enriched=enriched,
                 flow_metrics=flow_metrics,
-                ob_event=ob_event,
+                ob_event=ob_for_features,
                 macro_context=macro_context,
             )
 
@@ -927,7 +1161,7 @@ def process_window_snapshot(
                     historical_profile=historical_profile,
                     time_manager=bot.time_manager,
                     event_epoch_ms=close_ms,
-                    orderbook_data=ob_event,
+                    orderbook_data=ob_for_features,
                     **signal_options,
                 ),
                 exhaustion_detector=lambda data, sym: create_exhaustion_event(
@@ -940,10 +1174,10 @@ def process_window_snapshot(
                     historical_profile=historical_profile,
                     time_manager=bot.time_manager,
                     event_epoch_ms=close_ms,
-                    orderbook_data=ob_event,
+                    orderbook_data=ob_for_features,
                     **signal_options,
                 ),
-                orderbook_data=ob_event,
+                orderbook_data=ob_for_features,
                 **signal_options,
             )
             signal_options.clear()
@@ -962,6 +1196,18 @@ def process_window_snapshot(
 
             try:
                 final_features = pipeline.get_final_features()
+                if (
+                    isinstance(final_features, dict)
+                    and ob_freshness is not None
+                ):
+                    final_features["orderbook_freshness"] = dict(ob_freshness)
+                    if not ob_freshness["fresh_for_decision"]:
+                        ml_block = final_features.get("ml_features")
+                        if isinstance(ml_block, dict):
+                            micro = ml_block.get("microstructure")
+                            if isinstance(micro, dict):
+                                # Proibido fallback neutro/zero (order_book_slope=0.0) p/ book stale/inválido
+                                micro.pop("order_book_slope", None)
             except Exception as e:
                 logging.error(
                     f"Erro ao gerar features finais para ML: {e}",
@@ -1107,20 +1353,48 @@ def process_window_snapshot(
                 )
                 return
 
-            # Encaminha para o processador de sinais original com propagação cooperativa
+            # Carimba o contrato de continuidade e freshness do book em TODOS os
+            # sinais antes de qualquer publicação, sem rebaixar a continuidade dos trades.
+            quality_payload = quality.to_dict() if quality is not None else None
+            trade_eligible = bool(
+                quality.decision_eligible if quality is not None else False
+            )
+            ob_eligible = (
+                True
+                if ob_freshness is None
+                else bool(ob_freshness.get("fresh_for_decision", False))
+            )
+            effective_eligible = trade_eligible and ob_eligible
+            for _signal in signals:
+                if isinstance(_signal, dict):
+                    _signal["continuity"] = quality_payload
+                    _signal["window_uid"] = (
+                        quality.window_uid if quality is not None else None
+                    )
+                    if ob_freshness is not None:
+                        _signal["orderbook_freshness"] = dict(ob_freshness)
+                    _signal["decision_eligible"] = effective_eligible
+                    if not effective_eligible:
+                        _signal["publish_disposition"] = "AUDIT_ONLY"
+
+            # Encaminha para o processador de sinais original com propagação cooperativa.
+            # Quando o book não está fresh_for_decision, ob_for_features é None (evita
+            # alimentar features/market_impact/walls com book stale ou fallback sintético).
             bot._process_signals(
                 signals,
                 pipeline,
                 flow_metrics,
                 historical_profile,
                 macro_context,
-                ob_event,
+                ob_for_features if ob_for_features is not None else {},
                 enriched,
                 close_ms,
                 total_buy_volume,
                 total_sell_volume,
                 valid_window_data,
                 cancel_event=cancel_event,
+                continuity_quality=quality,
+                orderbook_freshness=ob_freshness,
             )
 
             # ----------------------------
@@ -1133,8 +1407,36 @@ def process_window_snapshot(
                 features_to_save = locals().get('enriched_features', final_features)
                 
                 if not _window_cancelled(cancel_event) and feature_store is not None and features_to_save is not None:
-                    window_id = f"{bot.symbol}_{close_ms}"
-                    feature_store.save_features(window_id, features_to_save)
+                    _q = quality
+                    window_id = (
+                        _q.window_uid
+                        if _q is not None and _q.window_uid
+                        else f"{bot.symbol}_{close_ms}"
+                    )
+                    _meta = {}
+                    if _q is not None:
+                        _meta = {
+                            "window_uid": _q.window_uid,
+                            "connection_epoch": _q.connection_epoch,
+                            "segment_id": _q.segment_id,
+                            "quality_status": _q.status,
+                            "quality_reasons": ",".join(_q.quality_reasons),
+                            "decision_eligible": effective_eligible,
+                            "quality_cohort": _q.quality_cohort,
+                            "contamination_class": ",".join(_q.contamination_class),
+                        }
+                    if ob_freshness is not None:
+                        _meta.update(
+                            {
+                                "orderbook_source": ob_freshness.get("source"),
+                                "orderbook_age_at_consume_ms": ob_freshness.get("age_at_consume_ms"),
+                                "orderbook_fresh_for_decision": ob_freshness.get("fresh_for_decision"),
+                                "orderbook_stale_reason": ob_freshness.get("stale_reason"),
+                            }
+                        )
+                    feature_store.save_features(
+                        window_id, features_to_save, metadata=_meta
+                    )
             except Exception as e:
                 logging.error(
                     f"Erro ao salvar features no FeatureStore: {e}",

@@ -115,6 +115,12 @@ def initialize_ai_async(bot: "BotAIRuntimeProtocol") -> None:
     permitindo heartbeat periódico do módulo 'ai'.
     """
 
+    # Gate canônico: AI_ENABLED=false impede analyzer, thread e probe.
+    # A presença de GROQ_API_KEY não sobrepõe a flag.
+    if not bool(getattr(config, "AI_ENABLED", False)):
+        logging.info("AI desabilitada (AI_ENABLED=false); inicialização ignorada.")
+        return
+
     # Usa logger/tracer do bot se existirem, senão cria locais
     slog = getattr(
         bot,
@@ -270,6 +276,11 @@ def run_ai_analysis_threaded(
 
     Equivalente ao método EnhancedMarketBot._run_ai_analysis_threaded original.
     """
+
+    # Defesa no ponto de execução: mesmo chamadas diretas respeitam a flag.
+    # Sem log por trade para não poluir o hot path.
+    if not bool(getattr(config, "AI_ENABLED", False)):
+        return
 
     # FORENSIC-AUDIT: kill-switch explícito — nunca transmitir à IA durante captura
     try:

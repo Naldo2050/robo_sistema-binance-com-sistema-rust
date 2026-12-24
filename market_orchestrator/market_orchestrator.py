@@ -22,14 +22,23 @@ import pandas as pd
 from datetime import datetime, timezone
 
 from collections import deque
+import inspect
 import signal
 import atexit
 import asyncio
-from typing import TYPE_CHECKING, Any, Dict, Optional, List, Sequence, Union
+from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, List, Sequence, Union
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 
 import config
-from trading.trade_buffer import AsyncTradeBuffer, BufferStatus
+from trading.trade_buffer import (
+    AsyncTradeBuffer,
+    AsyncTradeBuffer as _RealAsyncTradeBuffer,
+    BufferStatus,
+)
+from .trade_dedup import (
+    DEFAULT_MAX_IDS_PER_STREAM,
+    TradeDeduplicator,
+)
 
 # ====== Contador Prometheus: trades com timestamp corrigido (clamp T<last_T) ======
 # Exposto no endpoint /metrics (porta 8000) via REGISTRY padrão do prometheus_client
@@ -148,8 +157,24 @@ except Exception as _ie_err:
 from .utils.logging_utils import configure_dedup_logs
 from .connection.robust_connection import RobustConnectionManager, RateLimiter
 from .flow.trade_flow_analyzer import TradeFlowAnalyzer
-from .windows import WindowProcessor, process_window
+from .windows import WindowProcessor, process_window, process_window_snapshot
 from .signals.signal_processor import process_signals
+from .continuity import (
+    ContinuityTracker,
+    WindowEnvelope,
+    FLUSH_RECONNECT,
+    FLUSH_SHUTDOWN,
+)
+from common.continuity_quality import (
+    REASON_CVD_RESET,
+    REASON_FLOW_INTEGRITY_PARTIAL,
+    REASON_QUEUE_DROP,
+    STATUS_FULL,
+    STATUS_PARTIAL,
+    STATUS_UNKNOWN,
+    ContinuityQuality,
+    flow_integrity_all_full,
+)
 
 if TYPE_CHECKING:
     from common.ai_protocols import (
@@ -494,6 +519,62 @@ class EnhancedMarketBot:
             getattr(config, "INVALID_TRADE_LOG_STEP", 100) or 100
         )
 
+        # ====== Deduplicação analítica de trades ======
+        # Ponto único, antes do fan-out para FlowAnalyzer/CVD/volume/heatmap,
+        # janelas e shadow runtime. Identidade: (symbol, source, trade_id).
+        try:
+            _dedup_max_ids = int(
+                getattr(
+                    config,
+                    "TRADE_DEDUP_MAX_IDS_PER_STREAM",
+                    DEFAULT_MAX_IDS_PER_STREAM,
+                )
+            )
+        except (TypeError, ValueError):
+            _dedup_max_ids = DEFAULT_MAX_IDS_PER_STREAM
+        if _dedup_max_ids <= 0:
+            _dedup_max_ids = DEFAULT_MAX_IDS_PER_STREAM
+        self.trade_deduplicator = TradeDeduplicator(
+            max_ids_per_stream=_dedup_max_ids
+        )
+        self._last_trade_dedup_stats_log_ts = 0.0
+        self._last_trade_dedup_stats_snapshot: Optional[Dict[str, int]] = None
+
+        # ====== Continuidade/qualidade (contrato aditivo) ======
+        # O tracker mantém época/segmento, warmup, high-water de IDs e lacunas.
+        # É separado do TradeDeduplicator (que não é resetado em reconexão).
+        self.continuity_tracker = ContinuityTracker(
+            symbol=self.symbol,
+            source="fut_agg",
+            window_ms=self.window_ms,
+            warmup_required=self.warmup_windows_required,
+            warmup_initial_windows=int(
+                getattr(config, "WARMUP_INITIAL_WINDOWS", self.warmup_windows_required)
+            ),
+            warmup_reconnect_windows=int(
+                getattr(config, "WARMUP_WINDOWS", self.warmup_windows_required)
+            ),
+            gap_reorder_grace_ms=int(
+                getattr(config, "GAP_REORDER_GRACE_MS", 5_000)
+            ),
+        )
+        self._enqueue_seq = 0
+        self._enqueue_lock = threading.Lock()
+        self.accepting_new_signals = True
+        self._open_count = 0
+        self.reconnect_scheduled_at_ms: Optional[int] = None
+        self._shutdown_summary: Dict[str, Any] = {}
+        self._final_partial_submitted = False
+        self._last_window_quality: Optional[ContinuityQuality] = None
+        self._window_qualities: List[Dict[str, Any]] = []
+        self._window_drops: List[Dict[str, Any]] = []
+        self._persisted_window_uids: set = set()
+        self._persisted_drop_keys: set = set()
+        self._pending_boundary_fence: Optional[Any] = None
+        self._async_close_queue: deque = deque()
+        self._async_close_task: Optional[asyncio.Task] = None
+        self._scheduled_flow_segment_id: Optional[str] = None
+
 
         # ====== Hist?ricos de Volume e Delta ======
         self.delta_history = deque(maxlen=100)  # Hist?rico de deltas
@@ -608,12 +689,31 @@ class EnhancedMarketBot:
             "🔄 RECONEXÃO DETECTADA - Iniciando período de aquecimento..."
         )
 
+        # Se _on_reconnect foi chamado sem on_close prévio ter drenado a janela
+        # corrente, persiste a parcial com a época atual antes de armar warmup.
+        if self.window_data and not self.should_stop:
+            try:
+                self._process_window(flush_kind=FLUSH_RECONNECT)
+            except Exception as flush_exc:
+                logging.warning(
+                    "Falha ao persistir parcial em _on_reconnect: %s", flush_exc
+                )
         with self._warmup_lock:
             self.warming_up = True
             self.warmup_windows_remaining = self.warmup_windows_required
-            self.window_data = []
-            self.window_end_ms = None
+            # A janela corrente é persistida em on_close (ou acima). Nunca limpar
+            # sem antes transformá-la em envelope auditável.
             self._sent_triggers.clear()
+            try:
+                _now_ms = int(time.time() * 1000)
+                self.reconnect_scheduled_at_ms = _now_ms
+                self.continuity_tracker.on_reconnect_scheduled(at_ms=_now_ms)
+            except Exception as exc:
+                logging.warning("Falha ao armar warmup de reconexão: %s", exc)
+            # NOTA: trade_deduplicator NÃO é resetado aqui. Após reconexão a
+            # Binance pode reenviar um lote sobreposto; o estado em memória é
+            # exatamente o que detecta essa duplicação. Só um novo processo
+            # (novo objeto) reinicia a janela de deduplicação.
 
         if getattr(self, "health_monitor", None) is not None:
             try:
@@ -847,6 +947,82 @@ class EnhancedMarketBot:
         return ((ts_ms // self.window_ms) + 1) * self.window_ms
 
     # ========================================
+    # AUDITORIA E MÉTRICAS DE DEDUPLICAÇÃO
+    # ========================================
+    def _audit_raw_trade(
+        self,
+        *,
+        trade_id: Any,
+        p: float,
+        q: float,
+        T: int,
+        m: Any,
+        source: str,
+        agg_id: Any = None,
+        first_trade_id: Any = None,
+        last_trade_id: Any = None,
+    ) -> None:
+        """Grava o trade recebido no dump bruto, inclusive duplicados.
+
+        A auditoria registra a recepção; a deduplicação apenas decide o que
+        segue para os consumidores analíticos. Erros de I/O não interrompem
+        a ingestão (o evento ainda foi contabilizado pelos contadores).
+        """
+        if self._raw_trades_file is None:
+            return
+        try:
+            with self._raw_trades_lock:
+                trade_line = json.dumps({
+                    "trade_id": trade_id,
+                    "timestamp": T,
+                    "price": p,
+                    "quantity": q,
+                    "is_buyer_maker": bool(m) if m is not None else None,
+                    "source": source,
+                    "a": agg_id,
+                    "f": first_trade_id,
+                    "l": last_trade_id,
+                    "p": p,
+                    "q": q,
+                    "T": T,
+                })
+                self._raw_trades_file.write(trade_line + "\n")
+        except Exception as e_dump:
+            logging.debug(f"Erro ao escrever trade no dump JSONL: {e_dump}")
+
+    def _maybe_log_trade_dedup_stats(self, force: bool = False) -> None:
+        """Emite um resumo agregado rate-limited, nunca um log por trade."""
+        try:
+            now = time.monotonic()
+            if not force and (now - self._last_trade_dedup_stats_log_ts) < 60.0:
+                return
+
+            snapshot = self.trade_deduplicator.stats()
+            if not force and snapshot == self._last_trade_dedup_stats_snapshot:
+                return
+
+            self._last_trade_dedup_stats_log_ts = now
+            self._last_trade_dedup_stats_snapshot = snapshot
+            logging.info(
+                "event=trade_dedup_stats accepted=%d accepted_with_id=%d "
+                "accepted_out_of_order=%d duplicates=%d "
+                "rejected_out_of_window=%d missing_id=%d invalid_id=%d "
+                "streams=%d retained_ids=%d max_ids_per_stream=%d",
+                snapshot["accepted"],
+                snapshot["accepted_with_id"],
+                snapshot["accepted_out_of_order"],
+                snapshot["duplicates"],
+                snapshot["rejected_out_of_window"],
+                snapshot["missing_id"],
+                snapshot["invalid_id"],
+                snapshot["streams"],
+                snapshot["retained_ids"],
+                snapshot["max_ids_per_stream"],
+            )
+        except Exception as e_stats:
+            logging.debug("Falha ao logar métricas de dedup de trades: %s", e_stats)
+
+    # ========================================
     # PROCESSAMENTO DE MENSAGENS
     # ========================================
     def on_message(self, ws: Any, message: str) -> None:
@@ -903,6 +1079,26 @@ class EnhancedMarketBot:
             q = trade.get("q") or trade.get("Q") or trade.get("quantity")
             T = trade.get("T")
             m = trade.get("m")
+            agg_id = trade.get("a")
+            first_trade_seq = trade.get("f")
+            last_trade_seq = trade.get("l")
+            for _name, _value in (
+                ("agg_id", agg_id),
+                ("first_trade_seq", first_trade_seq),
+                ("last_trade_seq", last_trade_seq),
+            ):
+                if _value is not None:
+                    try:
+                        _converted = int(_value)
+                        if _name == "agg_id":
+                            agg_id = _converted
+                        elif _name == "first_trade_seq":
+                            first_trade_seq = _converted
+                        else:
+                            last_trade_seq = _converted
+                    except (TypeError, ValueError):
+                        if _name == "agg_id":
+                            agg_id = _value
 
             # Fallback para mensagens de kline
             if (p is None or q is None or T is None) and isinstance(
@@ -1000,6 +1196,89 @@ class EnhancedMarketBot:
                     )
                 return
 
+            # 5.0) Deduplicação analítica no ingresso, ANTES de qualquer
+            # consumidor (FlowAnalyzer/CVD/volume/heatmap, janelas, shadow).
+            # Identidade: símbolo + fonte + trade_id. A auditoria bruta e o
+            # hook forense continuam recebendo duplicados; apenas o fan-out
+            # analítico é interrompido.
+            dedup_decision = self.trade_deduplicator.check_and_record(
+                self.symbol, source, trade_id
+            )
+            if not dedup_decision.outcome.is_accepted:
+                try:
+                    from audit_live.hooks import on_normalized as _forensic_dup
+
+                    _forensic_dup({
+                        "p": p,
+                        "q": q,
+                        "T": T,
+                        "T_raw": T,
+                        "m": None if m is None else bool(m),
+                        "source": source,
+                        "trade_id": trade_id,
+                        "dedup_outcome": dedup_decision.outcome.value,
+                        "dedup_reason": dedup_decision.reason,
+                    })
+                except Exception as _fe:
+                    logging.warning(
+                        "FORENSIC hook on_normalized(dedup) falhou: %s",
+                        _fe,
+                        exc_info=True,
+                    )
+                self._audit_raw_trade(
+                    trade_id=trade_id,
+                    p=p,
+                    q=q,
+                    T=T,
+                    m=m,
+                    source=source,
+                    agg_id=agg_id,
+                    first_trade_id=first_trade_seq,
+                    last_trade_id=last_trade_seq,
+                )
+                self._maybe_log_trade_dedup_stats()
+                return
+
+            self._maybe_log_trade_dedup_stats()
+
+            # 5.05) Continuidade operacional: observa apenas trades aceitos
+            # pelo dedup. O high-water é separado do TradeDeduplicator e não é
+            # resetado em reconexão. A detecção usa apenas a/f/l/T.
+            _continuity_tick = None
+            try:
+                if self.continuity_tracker.connection_epoch == 0:
+                    self.on_open(ws)
+                continuity_trade = {
+                    "a": agg_id if source == "fut_agg" else trade_id,
+                    "f": first_trade_seq,
+                    "l": last_trade_seq,
+                    "T": T,
+                    "missing_id": trade_id is None,
+                    "invalid_id": (
+                        trade_id is not None
+                        and not isinstance(trade_id, int)
+                    ),
+                }
+                _continuity_tick = self.continuity_tracker.observe_trade(
+                    continuity_trade
+                )
+                _segment = self.continuity_tracker.segment_id
+                _active_flow_seg = (
+                    self._scheduled_flow_segment_id
+                    if self._has_pending_async_closes()
+                    else getattr(self.flow_analyzer, "_segment_id", None)
+                )
+                if _segment is not None and _active_flow_seg != _segment:
+                    self._apply_or_defer_flow_begin_segment(
+                        _segment,
+                        self.continuity_tracker.connection_epoch,
+                        at_ms=T,
+                    )
+            except Exception as _cont_exc:
+                logging.warning(
+                    "Falha ao registrar continuidade do trade: %s", _cont_exc
+                )
+
             # 5.1) Normalização de T para garantir monotonicidade
             # O timestamp ORIGINAL é preservado em T_raw (consumido por
             # flow_analyzer/core.py para a detecção de out-of-order); o clamp
@@ -1045,7 +1324,30 @@ class EnhancedMarketBot:
                 "m": bool(m),
                 "source": source,
                 "trade_id": trade_id,
+                "a": agg_id,
+                "f": first_trade_seq,
+                "l": last_trade_seq,
+                "agg_id": agg_id,
+                "first_trade_id": first_trade_seq,
+                "last_trade_id": last_trade_seq,
+                "connection_epoch": self.continuity_tracker.connection_epoch,
+                "segment_id": self.continuity_tracker.segment_id,
             }
+            try:
+                if _continuity_tick is not None and hasattr(
+                    _continuity_tick, "to_dict"
+                ):
+                    norm["continuity_tick"] = _continuity_tick.to_dict()
+                else:
+                    norm["continuity_tick"] = self.continuity_tracker.tick_continuity()
+            except Exception:
+                norm["continuity_tick"] = {
+                    "connection_epoch": self.continuity_tracker.connection_epoch,
+                    "segment_id": None,
+                    "stream_gap": False,
+                    "gap": None,
+                    "incident_ids": [],
+                }
             # FORENSIC-AUDIT: captura trade normalizado (observacional)
             try:
                 from audit_live.hooks import on_normalized as _forensic_norm_ok
@@ -1054,69 +1356,87 @@ class EnhancedMarketBot:
             except Exception as _fe:
                 logging.warning("FORENSIC hook on_normalized(ok) falhou: %s", _fe, exc_info=True)
 
-            # Adiciona trade ao buffer assíncrono
-            def process_trade_sync(trade):
-                # Envia trade para FlowAnalyzer
-                self.flow_analyzer.process_trade(trade)
-            
-            # Adiciona ao buffer com controle de backpressure (versão thread-safe)
-            success = self.trades_buffer.add_trade_sync(norm, process_trade_sync)
-            
-            if not success:
-                logging.warning("⚠️ Trade descartado pelo buffer (não aceito)")
-                # FORENSIC-AUDIT: contabiliza drop de buffer (observacional)
-                try:
-                    from audit_live.forensic_context import CTX as _fctx
+            # Se este trade cruza a fronteira da janela atual, trava o cutoff no
+            # AsyncTradeBuffer ANTES de admitir o trade pós-fronteira, garantindo
+            # que ele nunca entre no FlowAnalyzer antes do checkpoint da janela anterior.
+            _crossing_boundary = (
+                self.window_end_ms is not None
+                and T >= self.window_end_ms
+                and bool(self.window_data)
+            )
+            _boundary_fence = None
+            if _crossing_boundary and self._is_cutoff_trade_buffer(self.trades_buffer):
+                _boundary_fence = self.trades_buffer.open_cutoff_fence()
+                self._pending_boundary_fence = _boundary_fence
 
-                    _fctx.inc("trade_buffer_drops")
-                except Exception as _fe:
-                    logging.warning("FORENSIC buffer drop count falhou: %s", _fe, exc_info=True)
-
-            if success:
-                if not getattr(self, "_first_trade_logged", False):
-                    self._first_trade_logged = True
-                    logging.info(f"✅ Trade recebido via WebSocket: source={source}, trade_id={trade_id}, p={p}, q={q}")
-                try:
-                    self.health_monitor.heartbeat("trade_ingestion")
-                except Exception:
-                    pass
-
-            # Grava trade bruto em JSONL se configurado
-            if self._raw_trades_file is not None:
-                try:
-                    with self._raw_trades_lock:
-                        trade_line = json.dumps({
-                            "trade_id": trade_id,
-                            "timestamp": T,
-                            "price": p,
-                            "quantity": q,
-                            "is_buyer_maker": bool(m),
-                            "source": source,
-                            "p": p,
-                            "q": q,
-                            "T": T,
-                        })
-                        self._raw_trades_file.write(trade_line + "\n")
-                except Exception as e_dump:
-                    logging.debug(f"Erro ao escrever trade no dump JSONL: {e_dump}")
-
-            # Shadow Paper Trading Hook (Gate C3-C-B3-B)
-            if self.shadow_runtime is not None:
-                try:
-                    self.shadow_runtime.on_market_trade(norm)
-                except Exception as _shadow_exc:
-                    self._handle_shadow_runtime_error(_shadow_exc)
-
-            # 8) Controle de janelas
-            if self.window_end_ms is None:
-                self.window_end_ms = self._next_boundary_ms(T)
-
-            if T >= self.window_end_ms:
-                self._process_window()
-                self.window_end_ms = self._next_boundary_ms(T)
-                self.window_data = [norm]
+            _fa_pt = self.flow_analyzer.process_trade
+            if inspect.iscoroutinefunction(_fa_pt):
+                process_trade_cb = _fa_pt
             else:
-                self.window_data.append(norm)
+                def process_trade_cb(trade):
+                    # Envia trade para FlowAnalyzer
+                    return self.flow_analyzer.process_trade(trade)
+
+            try:
+                # Adiciona ao buffer com controle de backpressure (versão thread-safe)
+                success = self.trades_buffer.add_trade_sync(norm, process_trade_cb)
+
+                if not success:
+                    logging.warning("⚠️ Trade descartado pelo buffer (não aceito)")
+                    # FORENSIC-AUDIT: contabiliza drop de buffer (observacional)
+                    try:
+                        from audit_live.forensic_context import CTX as _fctx
+
+                        _fctx.inc("trade_buffer_drops")
+                    except Exception as _fe:
+                        logging.warning("FORENSIC buffer drop count falhou: %s", _fe, exc_info=True)
+
+                if success:
+                    if not getattr(self, "_first_trade_logged", False):
+                        self._first_trade_logged = True
+                        logging.info(f"✅ Trade recebido via WebSocket: source={source}, trade_id={trade_id}, p={p}, q={q}")
+                    try:
+                        self.health_monitor.heartbeat("trade_ingestion")
+                    except Exception:
+                        pass
+
+                # Grava trade bruto em JSONL se configurado (auditoria de recepção)
+                self._audit_raw_trade(
+                    trade_id=trade_id,
+                    p=p,
+                    q=q,
+                    T=T,
+                    m=m,
+                    source=source,
+                    agg_id=agg_id,
+                    first_trade_id=first_trade_seq,
+                    last_trade_id=last_trade_seq,
+                )
+
+                # Shadow Paper Trading Hook (Gate C3-C-B3-B)
+                if self.shadow_runtime is not None:
+                    try:
+                        self.shadow_runtime.on_market_trade(norm)
+                    except Exception as _shadow_exc:
+                        self._handle_shadow_runtime_error(_shadow_exc)
+
+                # 8) Controle de janelas
+                if self.window_end_ms is None:
+                    self.window_end_ms = self._next_boundary_ms(T)
+
+                if T >= self.window_end_ms:
+                    self._process_window()
+                    self.window_end_ms = self._next_boundary_ms(T)
+                    self.window_data = [norm]
+                else:
+                    self.window_data.append(norm)
+            finally:
+                if (
+                    _boundary_fence is not None
+                    and self._pending_boundary_fence is _boundary_fence
+                ):
+                    self._pending_boundary_fence = None
+                    self.trades_buffer.release_cutoff_fence(_boundary_fence)
 
         except Exception as e:
             logging.error(f"Erro ao processar mensagem: {e}", exc_info=True)
@@ -1124,30 +1444,679 @@ class EnhancedMarketBot:
     # ========================================
     # PONTOS DE DELEGAÇÃO PARA SUBMÓDULOS
     # ========================================
-    def _process_window(self) -> None:
-        # FIX P2: Nunca bloquear o event loop com processamento síncrono.
-        # Se a fila estiver cheia, descartamos a janela ao invés de travar.
-        if not self.window_data:
-            return
+    def _paper_ledger(self) -> Any:
+        runtime = getattr(self, "shadow_runtime", None)
+        return getattr(runtime, "ledger", None) if runtime is not None else None
 
-        window_snapshot = [dict(trade) for trade in self.window_data if isinstance(trade, dict)]
-        close_ms = self.window_end_ms
-        self.window_data = []
+    def _record_window_quality(self, quality: ContinuityQuality) -> None:
+        """Persiste a qualidade imutável da janela uma única vez por UID."""
+        try:
+            payload = quality.to_json_safe()
+            key = str(quality.window_uid or f"close:{quality.window_end_ms}")
+            if key not in self._persisted_window_uids:
+                self._persisted_window_uids.add(key)
+                self._window_qualities.append(payload)
+                if len(self._window_qualities) > 10_000:
+                    self._window_qualities = self._window_qualities[-5_000:]
+                ledger = self._paper_ledger()
+                if ledger is not None:
+                    if hasattr(ledger, "record_window_quality"):
+                        ledger.record_window_quality(quality.to_dict())
+                    if hasattr(ledger, "record_continuity_incident"):
+                        for inc in self.continuity_tracker.incidents_snapshot():
+                            try:
+                                ledger.record_continuity_incident(inc)
+                            except Exception:
+                                pass
+        except Exception as exc:
+            logging.warning("Falha ao registrar window_quality: %s", exc)
 
-        if self.window_processor is not None:
-            if self.window_processor.submit_window(self, window_snapshot, close_ms):
-                return
-            # Fila cheia — descartar janela protegendo o event loop
-            logging.warning(
-                "⚠️ Janela descartada (fila cheia, %d pendentes). "
-                "Event loop protegido contra bloqueio.",
-                self.window_processor._queue.qsize(),
+    def _record_window_drop(
+        self,
+        envelope: Optional[WindowEnvelope] = None,
+        *,
+        reason: str = "QUEUE_FULL",
+        drop: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        try:
+            if drop is None:
+                quality = envelope.quality if envelope is not None else None
+                drop = {
+                    "window_uid": (
+                        quality.window_uid
+                        if quality is not None
+                        else (envelope.window_uid if envelope is not None else None)
+                    ),
+                    "reason": str(reason),
+                    "trade_count": (
+                        envelope.trade_count if envelope is not None else 0
+                    ),
+                    "first_ts": (
+                        quality.coverage.get("first_trade_ts")
+                        if quality is not None
+                        else None
+                    ),
+                    "last_ts": (
+                        quality.coverage.get("last_trade_ts")
+                        if quality is not None
+                        else None
+                    ),
+                    "quality_json": (
+                        quality.to_json_safe() if quality is not None else None
+                    ),
+                    "connection_epoch": (
+                        quality.connection_epoch if quality is not None else None
+                    ),
+                    "segment_id": (
+                        quality.segment_id if quality is not None else None
+                    ),
+                    "status": quality.status if quality is not None else None,
+                    "quality_reasons": (
+                        list(quality.quality_reasons)
+                        if quality is not None
+                        else []
+                    ),
+                    "decision_eligible": (
+                        bool(quality.decision_eligible)
+                        if quality is not None
+                        else False
+                    ),
+                }
+            drop_key = (
+                str(drop.get("window_uid")),
+                str(drop.get("reason")),
+            )
+            if drop_key in self._persisted_drop_keys:
+                return drop
+            self._persisted_drop_keys.add(drop_key)
+            self._window_drops.append(drop)
+            ledger = self._paper_ledger()
+            if ledger is not None and hasattr(ledger, "record_window_drop"):
+                ledger.record_window_drop(drop)
+        except Exception as exc:
+            logging.warning("Falha ao registrar window_drop: %s", exc)
+        return drop
+
+    @staticmethod
+    def _is_cutoff_trade_buffer(buf: Any) -> bool:
+        cls = AsyncTradeBuffer
+        if isinstance(cls, type) and isinstance(buf, cls):
+            return True
+        return isinstance(buf, _RealAsyncTradeBuffer)
+
+    def _has_pending_async_closes(self) -> bool:
+        task = self._async_close_task
+        return bool(self._async_close_queue) or (task is not None and not task.done())
+
+    def _apply_or_defer_flow_begin_segment(
+        self,
+        segment_id: Optional[str],
+        connection_epoch: int,
+        at_ms: Optional[int],
+    ) -> None:
+        self._scheduled_flow_segment_id = segment_id
+        if self._has_pending_async_closes():
+            self._async_close_queue.append(
+                ("BEGIN_SEGMENT", (segment_id, int(connection_epoch), at_ms))
             )
             return
+        self.flow_analyzer.begin_segment(
+            segment_id,
+            connection_epoch,
+            at_ms=at_ms,
+        )
 
-        # Sem WindowProcessor — processar sync (só acontece se initialize() falhou)
-        self.window_data = window_snapshot
-        process_window(self)
+    @staticmethod
+    def _mark_checkpoint_incoherent(
+        flow_checkpoint: Optional[Dict[str, Any]],
+        critical_windows: Sequence[str],
+    ) -> Optional[Dict[str, Any]]:
+        if not isinstance(flow_checkpoint, dict):
+            return flow_checkpoint
+        degraded = dict(flow_checkpoint)
+        degraded["checkpoint_coherent"] = False
+        raw_int = degraded.get("flow_window_integrity")
+        integrity = dict(raw_int) if isinstance(raw_int, dict) else {}
+        for w in critical_windows:
+            node = dict(integrity.get(w) or {})
+            node["status"] = "INCOMPLETE"
+            node["is_temporal_coverage_valid"] = False
+            integrity[w] = node
+        degraded["flow_window_integrity"] = integrity
+        return degraded
+
+    def _capture_flow_checkpoint_at_cutoff(
+        self,
+        *,
+        close_ms: int,
+        connection_epoch: int,
+        segment_id: Optional[str],
+        gap_flags: Dict[str, bool],
+        coherent: bool,
+        coherence_timeout_ms: float,
+    ) -> Optional[Dict[str, Any]]:
+        if not coherent:
+            logging.warning(
+                "event=flow_checkpoint_sync_incomplete window_uid_pending=%s "
+                "close_ms=%d timeout_ms=%.1f",
+                segment_id,
+                close_ms,
+                coherence_timeout_ms,
+            )
+        try:
+            cp = self.flow_analyzer.capture_checkpoint(
+                close_ms,
+                connection_epoch=connection_epoch,
+                segment_id=segment_id,
+                cvd_total_crosses_gap=gap_flags["cvd_total_crosses_gap"],
+                cvd_segment_crosses_gap=gap_flags["cvd_segment_crosses_gap"],
+            )
+            if not coherent:
+                cp = self._mark_checkpoint_incoherent(
+                    cp, self.continuity_tracker.critical_flow_windows
+                )
+            return cp
+        except Exception as exc:
+            logging.warning("Falha ao capturar checkpoint de fluxo: %s", exc)
+            return None
+
+    def _stamp_boundary_provisional(
+        self,
+        *,
+        open_ms: int,
+        close_ms: int,
+        trades: List[Dict[str, Any]],
+        gap_flags: Dict[str, bool],
+        flush_kind: Optional[str],
+    ) -> ContinuityQuality:
+        placeholder_cp = {
+            "checkpoint_version": 1,
+            "checkpoint_source": "provisional_boundary",
+            "checkpoint_ms": int(close_ms),
+            "connection_epoch": self.continuity_tracker.connection_epoch,
+            "segment_id": self.continuity_tracker.segment_id,
+            "cvd_total": 0.0,
+            "cvd_since_segment_start": 0.0,
+            "cvd_total_crosses_gap": bool(gap_flags["cvd_total_crosses_gap"]),
+            "cvd_segment_crosses_gap": bool(gap_flags["cvd_segment_crosses_gap"]),
+            "cvd_reset_in_segment": False,
+            "last_cvd_reset_ms": None,
+            "flow_window_integrity": {
+                w: {
+                    "status": STATUS_FULL,
+                    "effective_coverage_pct": 100.0,
+                    "is_temporal_coverage_valid": True,
+                }
+                for w in self.continuity_tracker.critical_flow_windows
+            },
+        }
+        return self.continuity_tracker.stamp_close(
+            open_ms=open_ms,
+            close_ms=close_ms,
+            trades=trades,
+            flow_checkpoint=placeholder_cp,
+            flush_kind=flush_kind,
+        )
+
+    def _finalize_provisional_quality(
+        self,
+        *,
+        provisional: ContinuityQuality,
+        close_ms: int,
+        flow_checkpoint: Optional[Dict[str, Any]],
+        coherent: bool,
+    ) -> ContinuityQuality:
+        critical_windows = self.continuity_tracker.critical_flow_windows
+        reasons: List[str] = list(provisional.quality_reasons)
+        quality_known = bool(provisional.quality_known)
+        unknown_reason = provisional.quality_unknown_reason
+        nominal_end = int(close_ms)
+
+        flow_ok = isinstance(flow_checkpoint, Mapping)
+        cp_ms = flow_checkpoint.get("checkpoint_ms") if flow_ok else None
+        cp_ms_int = int(cp_ms) if isinstance(cp_ms, (int, float)) and not isinstance(cp_ms, bool) else None
+        integrity_ok = (
+            coherent
+            and flow_ok
+            and flow_integrity_all_full(flow_checkpoint, critical_windows)
+        )
+
+        if not flow_ok or cp_ms_int != nominal_end:
+            reasons.append(REASON_FLOW_INTEGRITY_PARTIAL)
+            quality_known = False
+            unknown_reason = unknown_reason or "flow_checkpoint"
+        elif not integrity_ok and not (
+            provisional.warmup is not None
+            or provisional.partial is not None
+            or provisional.gap is not None
+        ):
+            reasons.append(REASON_FLOW_INTEGRITY_PARTIAL)
+
+        if flow_ok and flow_checkpoint.get("cvd_reset_in_segment") is True:
+            reasons.append(REASON_CVD_RESET)
+
+        if flow_ok and flow_checkpoint.get("connection_epoch") is not None:
+            try:
+                if int(flow_checkpoint["connection_epoch"]) != provisional.connection_epoch:
+                    quality_known = False
+                    unknown_reason = unknown_reason or "flow_epoch_mismatch"
+            except (TypeError, ValueError):
+                quality_known = False
+                unknown_reason = unknown_reason or "flow_epoch_mismatch"
+
+        if (
+            flow_ok
+            and flow_checkpoint.get("segment_id") is not None
+            and flow_checkpoint.get("segment_id") != provisional.segment_id
+        ):
+            quality_known = False
+            unknown_reason = unknown_reason or "flow_segment_mismatch"
+
+        status = provisional.status
+        if not quality_known:
+            status = STATUS_UNKNOWN
+        elif status == STATUS_FULL and any(
+            r in (REASON_FLOW_INTEGRITY_PARTIAL, REASON_CVD_RESET) for r in reasons
+        ):
+            status = STATUS_PARTIAL
+
+        return ContinuityQuality.build(
+            connection_epoch=provisional.connection_epoch,
+            segment_id=provisional.segment_id,
+            window_uid=provisional.window_uid,
+            window_start_ms=provisional.window_start_ms,
+            window_end_ms=provisional.window_end_ms,
+            closed_at_ms=provisional.closed_at_ms,
+            status=status,
+            quality_known=quality_known,
+            quality_reasons=reasons,
+            warmup=provisional.warmup,
+            partial=provisional.partial,
+            gap=provisional.gap,
+            coverage=provisional.coverage,
+            flow_checkpoint=dict(flow_checkpoint) if flow_ok else None,
+            source=provisional.source,
+            no_gap=provisional.no_gap,
+            open_incident_ids=provisional.open_incident_ids,
+            critical_flow_windows=critical_windows,
+            quality_unknown_reason=unknown_reason,
+        )
+
+    def _emit_closed_window(
+        self,
+        *,
+        quality: ContinuityQuality,
+        close_ms: int,
+        open_ms: int,
+        window_snapshot: List[Dict[str, Any]],
+        enqueue_seq: int,
+        flush_kind: Optional[str],
+        blocking: bool,
+    ) -> bool:
+        self._last_window_quality = quality
+        self._record_window_quality(quality)
+
+        envelope = WindowEnvelope(
+            window_uid=quality.window_uid,
+            symbol=self.symbol,
+            source=self.continuity_tracker.source,
+            connection_epoch=quality.connection_epoch,
+            segment_id=quality.segment_id,
+            close_ms=close_ms,
+            open_ms=open_ms,
+            closed_at_ms=quality.closed_at_ms or close_ms,
+            trades=tuple(window_snapshot),
+            quality=quality,
+            enqueue_seq=enqueue_seq,
+            flush_kind=flush_kind,
+        )
+
+        if self.window_processor is not None:
+            timeouts_before = int(
+                getattr(self.window_processor, "queue_block_timeouts_total", 0)
+            )
+            accepted = self.window_processor.submit_window(
+                self,
+                envelope,
+                blocking=blocking,
+            )
+            if accepted:
+                if flush_kind == FLUSH_SHUTDOWN:
+                    self._final_partial_submitted = True
+                return True
+            timeouts_after = int(
+                getattr(self.window_processor, "queue_block_timeouts_total", 0)
+            )
+            drop_reason = (
+                "WINDOW_QUEUE_BLOCK_TIMEOUT"
+                if timeouts_after > timeouts_before
+                else "QUEUE_FULL"
+            )
+            self._record_window_drop(envelope=envelope, reason=drop_reason)
+            logging.warning(
+                "⚠️ Janela descartada (%s): %s trades=%d",
+                drop_reason,
+                quality.window_uid,
+                len(window_snapshot),
+            )
+            return False
+
+        # Sem WindowProcessor (initialize falhou): processa o envelope já
+        # carimbado, sem reclassificar qualidade.
+        if flush_kind == FLUSH_SHUTDOWN:
+            self._final_partial_submitted = True
+        process_window_snapshot(self, envelope)
+        return True
+
+    async def _drain_async_closes(self) -> None:
+        """Processa fechamentos assíncronos em ordem FIFO estrita, sem bloquear o event loop."""
+        while self._async_close_queue:
+            kind, job = self._async_close_queue[0]
+            try:
+                if kind == "BEGIN_SEGMENT":
+                    seg_id, conn_epoch, at_ms = job
+                    try:
+                        self.flow_analyzer.begin_segment(
+                            seg_id, conn_epoch, at_ms=at_ms
+                        )
+                    except Exception as seg_exc:
+                        logging.debug("begin_segment diferido falhou: %s", seg_exc)
+                elif kind == "WINDOW_CLOSE":
+                    fence = job["fence"]
+                    close_ms = job["close_ms"]
+                    open_ms = job["open_ms"]
+                    provisional: ContinuityQuality = job["provisional_quality"]
+                    gap_flags = job["gap_flags"]
+                    timeout_ms = job["coherence_timeout_ms"]
+                    coherent = False
+                    flow_cp: Optional[Dict[str, Any]] = None
+                    try:
+                        if self._is_cutoff_trade_buffer(self.trades_buffer):
+                            coherent = await self.trades_buffer.wait_for_processed_async(
+                                timeout_ms=timeout_ms,
+                                fence=fence,
+                            )
+                        else:
+                            coherent = True
+                        flow_cp = self._capture_flow_checkpoint_at_cutoff(
+                            close_ms=close_ms,
+                            connection_epoch=provisional.connection_epoch,
+                            segment_id=provisional.segment_id,
+                            gap_flags=gap_flags,
+                            coherent=coherent,
+                            coherence_timeout_ms=timeout_ms,
+                        )
+                    finally:
+                        if self._async_close_queue and self._async_close_queue[0][1] is job:
+                            self._async_close_queue.popleft()
+                        while (
+                            self._async_close_queue
+                            and self._async_close_queue[0][0] == "BEGIN_SEGMENT"
+                        ):
+                            _, seg_job = self._async_close_queue.popleft()
+                            seg_id, conn_epoch, at_ms = seg_job
+                            try:
+                                self.flow_analyzer.begin_segment(
+                                    seg_id, conn_epoch, at_ms=at_ms
+                                )
+                            except Exception as seg_exc:
+                                logging.debug(
+                                    "begin_segment diferido falhou: %s", seg_exc
+                                )
+                        if self._is_cutoff_trade_buffer(self.trades_buffer) and fence is not None:
+                            self.trades_buffer.release_cutoff_fence(fence)
+
+                    quality = self._finalize_provisional_quality(
+                        provisional=provisional,
+                        close_ms=close_ms,
+                        flow_checkpoint=flow_cp,
+                        coherent=coherent,
+                    )
+                    self._emit_closed_window(
+                        quality=quality,
+                        close_ms=close_ms,
+                        open_ms=open_ms,
+                        window_snapshot=job["window_snapshot"],
+                        enqueue_seq=job["enqueue_seq"],
+                        flush_kind=job["flush_kind"],
+                        blocking=job["blocking"],
+                    )
+            except Exception as close_exc:
+                logging.error(
+                    "Falha no fechamento assíncrono de janela: %s",
+                    close_exc,
+                    exc_info=True,
+                )
+            finally:
+                if self._async_close_queue and self._async_close_queue[0][1] is job:
+                    self._async_close_queue.popleft()
+
+    async def wait_for_pending_window_closes(
+        self,
+        timeout_s: Optional[float] = None,
+    ) -> bool:
+        """Aguarda a conclusão de todos os fechamentos assíncronos de janela pendentes."""
+        task = self._async_close_task
+        if task is None or task.done():
+            return not self._async_close_queue
+        if timeout_s is None:
+            timeout_ms = float(
+                getattr(config, "FLOW_CHECKPOINT_SYNC_TIMEOUT_MS", 15000.0)
+            )
+            timeout_s = max(5.0, timeout_ms / 1000.0 + 5.0)
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=timeout_s)
+            return not self._async_close_queue
+        except asyncio.TimeoutError:
+            logging.warning(
+                "Timeout aguardando fechamentos assíncronos pendentes (pending=%d)",
+                len(self._async_close_queue),
+            )
+            return False
+
+    def _update_warmup_mirror(self) -> None:
+        try:
+            _tracker_snap = self.continuity_tracker.snapshot()
+            self.warmup_windows_remaining = int(
+                _tracker_snap.get("warmup_remaining", 0)
+            )
+            self.warming_up = self.warmup_windows_remaining > 0
+        except Exception:
+            pass
+
+    def _process_window(
+        self,
+        flush_kind: Optional[str] = None,
+        blocking: bool = False,
+    ) -> Optional[bool]:
+        """Carimba a janela no close e a enfileira imutável.
+
+        Quando chamado no event loop do ``AsyncTradeBuffer`` com tasks in-flight
+        (ou lote grande pendente), fixa a barreira de cutoff e os metadados de
+        época/segmento/warmup na fronteira e conclui o checkpoint via ``await``
+        sem bloquear o WebSocket nem o event loop.
+        """
+        fence = self._pending_boundary_fence
+        self._pending_boundary_fence = None
+
+        if not self.window_data:
+            if fence is not None and self._is_cutoff_trade_buffer(self.trades_buffer):
+                self.trades_buffer.release_cutoff_fence(fence)
+            return None
+
+        window_snapshot = [
+            dict(trade) for trade in self.window_data if isinstance(trade, dict)
+        ]
+        close_ms = self.window_end_ms
+        if close_ms is None:
+            last_ts = max(
+                (int(t.get("T", 0)) for t in window_snapshot if t.get("T")),
+                default=0,
+            )
+            close_ms = self._next_boundary_ms(last_ts) if last_ts else 0
+        close_ms = int(close_ms)
+        open_ms = close_ms - self.window_ms
+
+        # A janela sai do buffer corrente imediatamente após virar snapshot.
+        self.window_data = []
+        self.window_end_ms = None
+
+        is_real_buffer = self._is_cutoff_trade_buffer(self.trades_buffer)
+        if fence is None and is_real_buffer:
+            fence = self.trades_buffer.open_cutoff_fence()
+
+        _coherence_timeout_ms = float(
+            getattr(config, "FLOW_CHECKPOINT_SYNC_TIMEOUT_MS", 15000.0)
+        )
+        on_worker_loop = (
+            is_real_buffer
+            and self.trades_buffer._running_on_worker_loop(
+                self.trades_buffer._processing_task
+            )
+        )
+
+        if on_worker_loop:
+            sync_res: Optional[bool] = None
+            if not self._has_pending_async_closes() and fence is not None:
+                deadline = time.monotonic() + max(0.0, _coherence_timeout_ms) / 1000.0
+                sync_res = self.trades_buffer.try_drain_cutoff_sync(
+                    target=fence.cutoff_seq,
+                    max_items=64,
+                    deadline=deadline,
+                    baseline_shutdown_drops=fence.baseline_shutdown_drops,
+                    spawn_awaitable=True,
+                )
+
+            if sync_res is not None:
+                try:
+                    gap_flags = self.continuity_tracker.flow_gap_flags(
+                        close_ms=close_ms
+                    )
+                    flow_checkpoint = self._capture_flow_checkpoint_at_cutoff(
+                        close_ms=close_ms,
+                        connection_epoch=self.continuity_tracker.connection_epoch,
+                        segment_id=self.continuity_tracker.segment_id,
+                        gap_flags=gap_flags,
+                        coherent=bool(sync_res),
+                        coherence_timeout_ms=_coherence_timeout_ms,
+                    )
+                finally:
+                    if fence is not None:
+                        self.trades_buffer.release_cutoff_fence(fence)
+
+                quality = self.continuity_tracker.stamp_close(
+                    open_ms=open_ms,
+                    close_ms=close_ms,
+                    trades=window_snapshot,
+                    flow_checkpoint=flow_checkpoint,
+                    flush_kind=flush_kind,
+                )
+                self._update_warmup_mirror()
+                with self._enqueue_lock:
+                    self._enqueue_seq += 1
+                    enqueue_seq = self._enqueue_seq
+                return self._emit_closed_window(
+                    quality=quality,
+                    close_ms=close_ms,
+                    open_ms=open_ms,
+                    window_snapshot=window_snapshot,
+                    enqueue_seq=enqueue_seq,
+                    flush_kind=flush_kind,
+                    blocking=blocking,
+                )
+
+            # Caminho assíncrono não bloqueante: congela continuidade na borda
+            # e aguarda o cutoff via coroutine FIFO no event loop ativo.
+            gap_flags = self.continuity_tracker.flow_gap_flags(close_ms=close_ms)
+            provisional_quality = self._stamp_boundary_provisional(
+                open_ms=open_ms,
+                close_ms=close_ms,
+                trades=window_snapshot,
+                gap_flags=gap_flags,
+                flush_kind=flush_kind,
+            )
+            self._update_warmup_mirror()
+            with self._enqueue_lock:
+                self._enqueue_seq += 1
+                enqueue_seq = self._enqueue_seq
+
+            self._async_close_queue.append(
+                (
+                    "WINDOW_CLOSE",
+                    {
+                        "close_ms": close_ms,
+                        "open_ms": open_ms,
+                        "window_snapshot": window_snapshot,
+                        "gap_flags": gap_flags,
+                        "provisional_quality": provisional_quality,
+                        "flush_kind": flush_kind,
+                        "blocking": blocking,
+                        "enqueue_seq": enqueue_seq,
+                        "fence": fence,
+                        "coherence_timeout_ms": _coherence_timeout_ms,
+                    },
+                )
+            )
+            if self._async_close_task is None or self._async_close_task.done():
+                self._async_close_task = asyncio.create_task(
+                    self._drain_async_closes()
+                )
+            return None
+
+        # Caminho fora do event loop do worker (ex.: replay em to_thread, testes síncronos)
+        flow_checkpoint = None
+        try:
+            _coherent = True
+            _wait_processed = getattr(
+                self.trades_buffer, "wait_for_processed", None
+            )
+            if callable(_wait_processed):
+                if is_real_buffer and fence is not None:
+                    _coherent = bool(
+                        self.trades_buffer.wait_for_processed(
+                            timeout_ms=_coherence_timeout_ms,
+                            fence=fence,
+                        )
+                    )
+                else:
+                    _coherent = bool(
+                        _wait_processed(timeout_ms=_coherence_timeout_ms)
+                    )
+            gap_flags = self.continuity_tracker.flow_gap_flags(close_ms=close_ms)
+            flow_checkpoint = self._capture_flow_checkpoint_at_cutoff(
+                close_ms=close_ms,
+                connection_epoch=self.continuity_tracker.connection_epoch,
+                segment_id=self.continuity_tracker.segment_id,
+                gap_flags=gap_flags,
+                coherent=_coherent,
+                coherence_timeout_ms=_coherence_timeout_ms,
+            )
+        except Exception as exc:
+            logging.warning("Falha ao capturar checkpoint de fluxo: %s", exc)
+        finally:
+            if is_real_buffer and fence is not None:
+                self.trades_buffer.release_cutoff_fence(fence)
+
+        quality = self.continuity_tracker.stamp_close(
+            open_ms=open_ms,
+            close_ms=close_ms,
+            trades=window_snapshot,
+            flow_checkpoint=flow_checkpoint,
+            flush_kind=flush_kind,
+        )
+        self._update_warmup_mirror()
+        with self._enqueue_lock:
+            self._enqueue_seq += 1
+            enqueue_seq = self._enqueue_seq
+        return self._emit_closed_window(
+            quality=quality,
+            close_ms=close_ms,
+            open_ms=open_ms,
+            window_snapshot=window_snapshot,
+            enqueue_seq=enqueue_seq,
+            flush_kind=flush_kind,
+            blocking=blocking,
+        )
 
     def _process_signals(
         self,
@@ -1163,6 +2132,8 @@ class EnhancedMarketBot:
         total_sell_volume,
         valid_window_data,
         cancel_event: Optional[threading.Event] = None,
+        continuity_quality: Optional[Any] = None,
+        orderbook_freshness: Optional[Dict[str, Any]] = None,
     ):
         return process_signals(
             self,
@@ -1178,6 +2149,8 @@ class EnhancedMarketBot:
             total_sell_volume,
             valid_window_data,
             cancel_event=cancel_event,
+            continuity_quality=continuity_quality,
+            orderbook_freshness=orderbook_freshness,
         )
 
     def _setup_ai(self) -> None:
@@ -1190,12 +2163,19 @@ class EnhancedMarketBot:
 
     def _initialize_ai_async(self) -> None:
         """Inicializa a IA em background thread via ai_runner."""
+        # Gate antes de qualquer setup/analyzer/thread. Default False.
+        if not bool(getattr(config, "AI_ENABLED", False)):
+            logging.info("AI desabilitada (AI_ENABLED=false); setup ignorado.")
+            return
         self._setup_ai()
         from .ai.ai_runner import initialize_ai_async
         initialize_ai_async(self)
 
     def _run_ai_analysis_threaded(self, event_data: Dict[str, Any]) -> None:
         """Executa análise da IA em thread separada via ai_runner."""
+        # Defesa no ponto de execução, sem log por trade.
+        if not bool(getattr(config, "AI_ENABLED", False)):
+            return
         self._setup_ai()
         from .ai.ai_runner import run_ai_analysis_threaded
         run_ai_analysis_threaded(self, event_data)
@@ -1531,6 +2511,108 @@ class EnhancedMarketBot:
         cancel_event: Optional[threading.Event] = None,
     ) -> None:
         """Enriquece sinal com dados adicionais e gera evento institucional."""
+        if cancel_event is not None and cancel_event.is_set():
+            logging.warning(
+                f"[SignalEnricher] Janela expirada/cancelada antes de publicar sinal: {signal.get('tipo_evento')}. Descartando publicação."
+            )
+            return
+
+        # ====== Gate de continuidade/qualidade e freshness do orderbook (fail-closed) ======
+        # Nenhum sinal operacional normal é publicado quando a janela não é
+        # elegível (seja por continuidade de trades ou por orderbook stale/inválido).
+        # A continuidade dos trades permanece preservada no bloco `continuity`.
+        continuity = ContinuityQuality.from_dict(signal.get("continuity"))
+        signal["continuity"] = continuity.to_dict()
+        ob_freshness: Optional[Dict[str, Any]] = None
+        if isinstance(signal.get("orderbook_freshness"), dict):
+            ob_freshness = dict(signal["orderbook_freshness"])
+        elif isinstance(ob_event, dict):
+            if isinstance(ob_event.get("orderbook_freshness"), dict):
+                ob_freshness = dict(ob_event["orderbook_freshness"])
+            elif "fresh_for_decision" in ob_event:
+                ob_freshness = {
+                    "consumed": True,
+                    "source": ob_event.get("source"),
+                    "age_at_consume_ms": ob_event.get("age_at_consume_ms"),
+                    "fresh_for_decision": bool(ob_event.get("fresh_for_decision")),
+                    "stale_reason": ob_event.get("stale_reason"),
+                }
+        if ob_freshness is not None:
+            signal["orderbook_freshness"] = ob_freshness
+        ob_fresh_ok = (
+            True
+            if ob_freshness is None
+            else bool(ob_freshness.get("fresh_for_decision", False))
+        )
+
+        # `flow_data_quality` é derivado apenas da continuidade do fluxo de trades.
+        if continuity.status == "UNKNOWN":
+            flow_data_quality = None
+        elif continuity.decision_eligible:
+            flow_data_quality = "complete"
+        else:
+            flow_data_quality = "incomplete"
+        signal["flow_data_quality"] = flow_data_quality
+        effective_eligible = bool(continuity.decision_eligible) and ob_fresh_ok
+        signal["decision_eligible"] = effective_eligible
+        accepting_new = bool(getattr(self, "accepting_new_signals", True))
+        if not effective_eligible or not accepting_new:
+            signal["publish_disposition"] = "AUDIT_ONLY"
+            gate_reasons: List[str] = []
+            if not accepting_new:
+                gate_reasons.append("ACCEPTING_NEW_SIGNALS_FALSE")
+            if not continuity.decision_eligible:
+                gate_reasons.append(
+                    ",".join(continuity.quality_reasons) or "QUALITY_UNKNOWN"
+                )
+            if not ob_fresh_ok:
+                ob_reason = str(
+                    (ob_freshness or {}).get("stale_reason") or "ORDERBOOK_NOT_FRESH"
+                )
+                gate_reasons.append(f"ORDERBOOK_STALE:{ob_reason}")
+            gate_reason = ",".join(gate_reasons) or "QUALITY_UNKNOWN"
+            signal["gate_reason"] = gate_reason
+            audit_event = {
+                "tipo_evento": "SIGNAL_AUDIT_ONLY",
+                "symbol": getattr(self, "symbol", "UNKNOWN"),
+                "epoch_ms": close_ms,
+                "window_uid": signal.get("window_uid"),
+                "signal_type": signal.get("tipo_evento"),
+                "resultado_da_batalha": signal.get("resultado_da_batalha"),
+                "direcao": signal.get("direcao"),
+                "gate_reason": gate_reason,
+                "publish_disposition": "AUDIT_ONLY",
+                "decision_eligible": False,
+                "flow_data_quality": flow_data_quality,
+                "continuity": continuity.to_dict(),
+            }
+            if ob_freshness is not None:
+                audit_event["orderbook_freshness"] = dict(ob_freshness)
+            try:
+                saver = getattr(self, "event_saver", None)
+                if saver is not None:
+                    saver.save_event(audit_event)
+            except Exception as audit_exc:
+                logging.warning(
+                    "Falha ao persistir sinal audit-only: %s", audit_exc
+                )
+            try:
+                self.event_bus.publish("signal_audit", audit_event)
+            except Exception as audit_pub_exc:
+                logging.warning(
+                    "Falha ao publicar sinal audit-only: %s", audit_pub_exc
+                )
+            logging.info(
+                "event=signal_blocked_quality symbol=%s close_ms=%d type=%s "
+                "status=%s reasons=%s gate_reason=%s",
+                getattr(self, "symbol", "UNKNOWN"),
+                close_ms,
+                signal.get("tipo_evento"),
+                continuity.status,
+                ",".join(continuity.quality_reasons),
+                gate_reason,
+            )
+            return
 
         signal.setdefault("janela_numero", self.window_count)
 
@@ -1831,6 +2913,7 @@ class EnhancedMarketBot:
             f"janela_numero={signal.get('janela_numero')}"
         )
 
+        signal["publish_disposition"] = "SIGNAL"
         self.event_bus.publish("signal", signal)
 
         institutional_event = self._build_institutional_event(signal)
@@ -2671,13 +3754,68 @@ class EnhancedMarketBot:
             f"Fuso: New York (America/New_York)"
         )
         try:
+            _now_ms = int(time.time() * 1000)
+            _first_open = self._open_count == 0
+            open_info = self.continuity_tracker.on_open(
+                at_ms=_now_ms, first_open=_first_open
+            )
+            self._open_count += 1
+            self.connection_epoch = open_info["connection_epoch"]
+            # Warmup inicial (primeiro open) e de reconexão usam o mesmo
+            # contador, mas a decisão é sempre do carimbo do close.
+            self.warming_up = open_info["warmup_remaining"] > 0
+            self.warmup_windows_remaining = open_info["warmup_remaining"]
+            self.accepting_new_signals = True
+            try:
+                self._apply_or_defer_flow_begin_segment(
+                    self.continuity_tracker.segment_id,
+                    self.continuity_tracker.connection_epoch,
+                    at_ms=None,
+                )
+            except Exception as flow_exc:
+                logging.debug("begin_segment no on_open falhou: %s", flow_exc)
+        except Exception as e:
+            logging.warning(f"Falha ao registrar on_open de continuidade: {e}")
+        try:
             self.health_monitor.heartbeat("main")
         except Exception as e:
             logging.warning(f"Erro ignorado: {e}")
 
     def on_close(self, ws: Any, code: int, msg: str) -> None:
-        if self.window_data and not self.should_stop:
-            self._process_window()
+        # A parcial pré-disconnect precisa ser persistida ANTES de
+        # _on_reconnect/on_open e com a época antiga. Quando o close decorre
+        # de shutdown/observação, o motivo é SHUTDOWN_PARTIAL, não reconexão.
+        _reason = str(msg or "").strip().lower()
+        _shutdown_reasons = {
+            "observation_stop",
+            "preflight_end",
+            "preflight_stop",
+            "replay_end",
+            "replay_finish",
+            "shutdown",
+            "stop",
+            "graceful_shutdown",
+        }
+        _flush_kind = (
+            FLUSH_SHUTDOWN
+            if self.should_stop or _reason in _shutdown_reasons
+            else FLUSH_RECONNECT
+        )
+        try:
+            if self.window_data and not self.should_stop:
+                self._process_window(flush_kind=_flush_kind)
+        finally:
+            try:
+                _close_at = (
+                    self._last_trade_ts_ms
+                    if self._last_trade_ts_ms is not None
+                    else int(time.time() * 1000)
+                )
+                self.continuity_tracker.on_close(
+                    at_ms=_close_at, reason="ws_close"
+                )
+            except Exception as exc:
+                logging.warning("Falha ao marcar on_close de continuidade: %s", exc)
 
     # ========================================
     # INITIALIZE (assíncrona)
@@ -2884,6 +4022,42 @@ class EnhancedMarketBot:
 
                 self.should_stop = True
 
+                # Observabilidade final da deduplicação (não há mais ingestão
+                # após should_stop=True, então o snapshot é estável).
+                try:
+                    dedup_stats = self.trade_deduplicator.stats()
+                    if any(
+                        dedup_stats.get(key, 0) > 0
+                        for key in (
+                            "accepted",
+                            "duplicates",
+                            "rejected_out_of_window",
+                            "missing_id",
+                            "invalid_id",
+                        )
+                    ):
+                        logging.info(
+                            "event=trade_dedup_final accepted=%d "
+                            "accepted_with_id=%d accepted_out_of_order=%d "
+                            "duplicates=%d rejected_out_of_window=%d "
+                            "missing_id=%d invalid_id=%d streams=%d "
+                            "retained_ids=%d",
+                            dedup_stats["accepted"],
+                            dedup_stats["accepted_with_id"],
+                            dedup_stats["accepted_out_of_order"],
+                            dedup_stats["duplicates"],
+                            dedup_stats["rejected_out_of_window"],
+                            dedup_stats["missing_id"],
+                            dedup_stats["invalid_id"],
+                            dedup_stats["streams"],
+                            dedup_stats["retained_ids"],
+                        )
+                except Exception as e_dedup_stats:
+                    logging.debug(
+                        "Falha ao registrar estatísticas finais de dedup: %s",
+                        e_dedup_stats,
+                    )
+
                 # Cancela periodic_sync task
                 if hasattr(self, "_periodic_sync_task") and self._periodic_sync_task:
                     self._periodic_sync_task.cancel()
@@ -2896,6 +4070,27 @@ class EnhancedMarketBot:
 
         cancelled_during_stop: Optional[asyncio.CancelledError] = None
         try:
+            # 0) Fecha novas decisões e persiste a parcial de shutdown antes
+            # de parar geradores/fila. A janela parcial nunca é descartada em
+            # silêncio; se a fila não aceitar, fica registrada em window_drops.
+            self.accepting_new_signals = False
+            try:
+                if self.window_data:
+                    _submitted = self._process_window(
+                        flush_kind=FLUSH_SHUTDOWN,
+                        blocking=True,
+                    )
+                    self._final_partial_submitted = bool(
+                        self._final_partial_submitted or (_submitted is True)
+                    )
+                else:
+                    self._final_partial_submitted = bool(
+                        self._final_partial_submitted
+                    )
+                await self.wait_for_pending_window_closes()
+            except Exception as e_partial:
+                logging.error("Falha ao submeter parcial de shutdown: %s", e_partial)
+
             # 1) Para geradores de trabalho primeiro
             try:
                 if self.connection_manager:
@@ -2921,6 +4116,96 @@ class EnhancedMarketBot:
                     await self.window_processor.stop()
             except Exception as e:
                 logging.warning(f"Falha ao parar WindowProcessor: {e}")
+
+            # 1.1) Sumário de shutdown com qualidade explícita. Nunca rotular
+            # CLEAN_STOP quando houve parcial, warmup, lacuna aberta ou drop.
+            try:
+                open_incidents = [
+                    i
+                    for i in self.continuity_tracker.incidents_snapshot()
+                    if i.get("status") == "OPEN"
+                ]
+                queue_pending = 0
+                queue_drained = True
+                if self.window_processor is not None:
+                    queue_pending = int(self.window_processor._queue.qsize())
+                    queue_drained = queue_pending == 0
+                warmup_active = bool(
+                    self.continuity_tracker.snapshot().get("warmup_remaining", 0)
+                )
+                last_quality = self._last_window_quality
+                clean_stop = bool(
+                    not self._final_partial_submitted
+                    and not warmup_active
+                    and not open_incidents
+                    and queue_pending == 0
+                    and queue_drained
+                    and not self._window_drops
+                )
+                stop_reason = "CLEAN"
+                shutdown_quality_reasons: List[str] = []
+                if self._final_partial_submitted:
+                    shutdown_quality_reasons.append("SHUTDOWN_PARTIAL")
+                if open_incidents:
+                    shutdown_quality_reasons.append("STREAM_GAP")
+                if warmup_active:
+                    shutdown_quality_reasons.append("WARMUP")
+                if self._window_drops:
+                    shutdown_quality_reasons.append("QUEUE_DROP")
+                if not queue_drained or queue_pending > 0:
+                    shutdown_quality_reasons.append("PENDING_WINDOWS")
+                if shutdown_quality_reasons:
+                    stop_reason = shutdown_quality_reasons[0]
+                self._shutdown_summary = {
+                    "clean_stop": clean_stop,
+                    "stop_reason": stop_reason,
+                    "shutdown_quality_reasons": shutdown_quality_reasons,
+                    "final_partial_submitted": bool(self._final_partial_submitted),
+                    "coverage_end_ms": (
+                        last_quality.coverage.get("last_trade_ts")
+                        if last_quality is not None
+                        else None
+                    ),
+                    "last_window_uid": (
+                        last_quality.window_uid if last_quality is not None else None
+                    ),
+                    "pending_windows": queue_pending,
+                    "open_incident_ids": [i.get("incident_id") for i in open_incidents],
+                    "warmup_active": warmup_active,
+                    "queue_drained": queue_drained,
+                    "event_saver_incomplete": False,
+                    "window_drops": list(self._window_drops),
+                }
+                try:
+                    saver = getattr(self, "event_saver", None)
+                    if saver is not None:
+                        saver.save_event(
+                            {
+                                "tipo_evento": "SHUTDOWN_SUMMARY",
+                                "symbol": self.symbol,
+                                **self._shutdown_summary,
+                            }
+                        )
+                    ledger = self._paper_ledger()
+                    if ledger is not None and hasattr(ledger, "record_shutdown_summary"):
+                        ledger.record_shutdown_summary(
+                            {"symbol": self.symbol, **self._shutdown_summary}
+                        )
+                except Exception as save_exc:
+                    logging.warning(
+                        "Falha ao persistir shutdown_summary: %s", save_exc
+                    )
+                logging.info(
+                    "event=shutdown_summary clean_stop=%s reason=%s partial=%s "
+                    "pending=%d open_incidents=%d",
+                    clean_stop,
+                    stop_reason,
+                    self._final_partial_submitted,
+                    queue_pending,
+                    len(open_incidents),
+                )
+            except Exception as summary_exc:
+                logging.warning("Falha ao montar shutdown_summary: %s", summary_exc)
 
             # 2) Fecha IA (async) antes do loop encerrar
             try:
@@ -3021,11 +4306,28 @@ class EnhancedMarketBot:
                 and hasattr(self.event_saver, "stop")
             ):
                 try:
+                    import inspect
+
                     stop_fn = self.event_saver.stop
+                    stop_kwargs: Dict[str, Any] = {}
+                    try:
+                        sig = inspect.signature(stop_fn)
+                        if "shutdown_context" in sig.parameters:
+                            stop_kwargs["shutdown_context"] = {
+                                **self._shutdown_summary,
+                                "already_persisted": True,
+                            }
+                        if "clean_stop" in sig.parameters and self._shutdown_summary:
+                            stop_kwargs["clean_stop"] = bool(
+                                self._shutdown_summary.get("clean_stop", False)
+                            )
+                    except (TypeError, ValueError):
+                        pass
+
                     if asyncio.iscoroutinefunction(stop_fn):
-                        stop_coro = stop_fn()
+                        stop_coro = stop_fn(**stop_kwargs)
                     else:
-                        stop_coro = asyncio.to_thread(stop_fn)
+                        stop_coro = asyncio.to_thread(stop_fn, **stop_kwargs)
                     stop_task = asyncio.create_task(stop_coro)
                 except Exception as e_sub:
                     logging.warning(f"Falha ao agendar parada do EventSaver: {e_sub}")
