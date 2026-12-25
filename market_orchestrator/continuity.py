@@ -23,6 +23,7 @@ from common.continuity_quality import (
     REASON_PARTIAL_RECONNECT,
     REASON_PARTIAL_STARTUP,
     REASON_QUALITY_UNKNOWN,
+    REASON_QUEUE_DROP,
     REASON_SHUTDOWN_PARTIAL,
     REASON_STREAM_GAP,
     REASON_WARMUP_INICIAL,
@@ -330,6 +331,7 @@ class ContinuityTracker:
         self._warmup_remaining = 0
         self._warmup_index = 0
         self._warmup_started_at_ms: Optional[int] = None
+        self._queue_drop_recovery_remaining = 0
 
         self._high_water_a: Optional[int] = None
         self._high_water_l: Optional[int] = None
@@ -361,6 +363,19 @@ class ContinuityTracker:
         with self._lock:
             self._shutdown_at_ms = at_ms
             self._segment_open = False
+
+    def record_queue_drop(self) -> None:
+        """Marca lacuna por descarte de janela na fila sem afetar o estado do CVD.
+
+        Reutiliza a janela de recuperação padrão do tracker
+        (``warmup_reconnect_required`` / ``WARMUP_WINDOWS``). Novos descartes
+        renovam o prazo de recuperação.
+        """
+        with self._lock:
+            self._queue_drop_recovery_remaining = max(
+                self._queue_drop_recovery_remaining,
+                self.warmup_reconnect_required,
+            )
 
     # ------------------------------------------------------------------
     # Conexão / época / segmento
@@ -1130,6 +1145,11 @@ class ContinuityTracker:
             ):
                 reasons.append(REASON_OUT_OF_ORDER_CLAMP)
 
+            queue_drop_active = self._queue_drop_recovery_remaining > 0
+            if queue_drop_active:
+                reasons.append(REASON_QUEUE_DROP)
+                unknown_reason = unknown_reason or "queue_drop"
+
             # Promove pendente no fechamento; incidentes fechados ainda
             # contaminam janelas cujo intervalo intersecta.
             if self._pending is not None and not self._pending.empty:
@@ -1276,6 +1296,10 @@ class ContinuityTracker:
                 self._warmup_remaining = max(0, self._warmup_remaining - 1)
                 if self._warmup_remaining == 0:
                     self._warmup_kind = None
+            if queue_drop_active:
+                self._queue_drop_recovery_remaining = max(
+                    0, self._queue_drop_recovery_remaining - 1
+                )
 
             # Snapshot por janela: zera apenas contadores de janela.
             self._window_flags.clear()
@@ -1303,6 +1327,7 @@ class ContinuityTracker:
                 "warmup_remaining": self._warmup_remaining,
                 "warmup_windows_remaining": self._warmup_remaining,
                 "warmup_index": self._warmup_index,
+                "queue_drop_recovery_remaining": self._queue_drop_recovery_remaining,
                 "high_water_a": self._high_water_a,
                 "high_water_l": self._high_water_l,
                 "last_accepted_ts": self.last_accepted_ts,
