@@ -1529,6 +1529,9 @@ class EnhancedMarketBot:
                 return drop
             self._persisted_drop_keys.add(drop_key)
             self._window_drops.append(drop)
+            tracker = getattr(self, "continuity_tracker", None)
+            if tracker is not None and hasattr(tracker, "record_queue_drop"):
+                tracker.record_queue_drop()
             ledger = self._paper_ledger()
             if ledger is not None and hasattr(ledger, "record_window_drop"):
                 ledger.record_window_drop(drop)
