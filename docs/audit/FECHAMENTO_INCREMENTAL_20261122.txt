@@ -1,0 +1,85 @@
+AVALIAÇÃO INCREMENTAL DO FECHAMENTO — 22/11/2026
+
+Recomendação
+Otimizar Python com preparação compartilhada por janela, mantendo a opção desligada por padrão para revisão. Os eventos comparados conservaram ordem, tipos e valores financeiros. A mediana melhorou nas três cargas. O p95 do pico segue inconclusivo com a variabilidade medida. Antes de ativar por padrão ou ampliar a migração, avaliar este resultado com o usuário. A recomendação para buffers permanece experimental.
+
+Estado confirmado
+Pasta principal na branch rust-main, HEAD 0c30ddd, acompanhando rust/main. O git status inicial possui oito exclusões em dados/audit e manifestos e desktop.ini não rastreado. Esses arquivos pertencem ao trabalho preexistente.
+A extensão carregada é 0.1.1 para CPython 3.12 Windows. Funções efetivamente usadas em Rust são orderbook_microstructure e liquidity_heatmap_groups. A 0.1.2 do protótipo 759f3a7 foi compilada em diretório isolado e importada somente pelo processo de teste correspondente.
+A mudança está no worktree C:/Users/Micro/AppData/Local/Temp/robo-binance-shared-signals-1ac50b02, branch perf/shared-window-signals, baseada em 0c30ddd.
+Os processos filhos tiveram credenciais removidas antes dos imports, dotenv desabilitado e rede externa bloqueada. A execução do replay usa inferência fixa, livro sintético e processamento síncrono. Nenhum envio de ordens ou deploy integra este experimento. A branch permanece local.
+
+Protocolo
+Windows 11 build 26200, Ryzen 5 1500X, 4 núcleos/8 threads; CPython 3.12.8, NumPy 2.5.3, pandas 3.0.6. Threads BLAS/OMP limitadas a uma; hash seed 0.
+Arquivo diário Binance BTCUSDT Futures aggTrades de 19/11/2026, checksum SHA256 55c07892b7c00d81b29fcb744a9f391ffa052aebce3d19c3b4a1d4c0e235770c.
+Típico começa às 04:08 UTC, 8.904 trades; pico às 15:20 UTC, 26.669 trades. Cada bloco possui oito minutos. Janela leve GW1 possui 120 trades.
+Doze replays por variante em cada bloco, 96 fechamentos. A janela leve foi repetida 96 vezes. Aquecimento em cada processo com duas janelas leves, bloco típico e pico. Processos separados e ordem alternada, trabalho medido serialmente.
+As 96 observações históricas repetem oito populações de mercado. Elas caracterizam variabilidade computacional dos blocos escolhidos e não equivalem a 96 minutos independentes de mercado.
+p50 por mediana; p95 por posto ceil(0,95*N); máximos preservados. Bootstrap pareado reamostra replays completos. Perfil interno e RSS foram coletados em replays separados. Durações internas incluem suas subchamadas e não devem ser somadas.
+RSS Windows amostrado a cada 10 ms, incluindo interpretador, bibliotecas e dados. Pode perder picos muito curtos. Pico acumulado do processo inclui aquecimento e todos os testes.
+
+Gargalos
+O bloco detect_signals e get_flow_metrics disputam o maior custo no pico. Diagnóstico separado em oito fechamentos de referência mediu 623,63 ms em sinais e 679,94 ms nas métricas de fluxo. Em outro diagnóstico, os sinais custaram 679,42 ms e as métricas de fluxo 580,38 ms. A posição varia com a execução.
+Há duplicação comprovada dentro dos sinais. No pico, records usa 16 chamadas/257,12 ms; validação 16/122,98 ms; preparação de arrays 16/35,39 ms; perfil dinâmico 16/91,50 ms. A opção reduz cada uma para oito chamadas, respectivamente 127,10; 56,56; 16,35 e 43,23 ms.
+detect_signals caiu de 623,63 para 344,34 ms. Absorção 167,58 para 166,35 ms; exaustão 185,65 para 48,95 ms. As proteções e formatações de cada detector continuam executadas.
+Os agregadores de 1, 5 e 15 minutos adicionam custo na ingestão. No diagnóstico do pico, 80.007 adições/514,40 ms e 80.031 expirações/173,26 ms. Não são a mesma população temporal do cálculo pelo horário do fechamento. Compartilhar conversões Decimal exige conservar o roundtrip atual do trade serializado. Não houve alteração de Decimal, CVD, delta ou arredondamento.
+O FFI do mapa 0.1.1 no pico teve 2.972 chamadas/790,19 ms, incluindo extração de objetos e núcleo Rust. A interface direta do buffer 0.1.2 teve cerca de 529,11 ms mais 29,72 ms no adaptador NumPy. O livro Rust teve aproximadamente 0,06–0,07 ms em oito fechamentos. Esses dados não justificam outra migração do livro nesta etapa.
+
+Semântica e mudança proposta
+SharedSignalWindow é criado somente na chamada de produção, quando WINDOW_SHARE_SIGNAL_DATA=1. A mesma conversão DataFrame→records serve os dois detectores. Cache preguiçoso preserva a ordem de execução dos guards.
+Ambos validam p/q/T, filtram dados, ordenam por T com sort estável e usam os mesmos arrays e contexto de agressor. A quantidade mínima de dois trades é verificada antes do filtro adicional, preservando o caso com um sobrevivente.
+Absorção mantém guard de OHLC, threshold, verificação de delta e rótulos. Exaustão mantém saneamento do histórico e rejeição de delta não finito antes de criar identidade.
+O perfil dinâmico é equivalente somente quando arrays, símbolo, ATR, CVD e volumes de whales coincidem. O cache verifica identidade dos arrays e parâmetros finitos com representação exata, incluindo zero com sinal. Reutiliza somente sucesso e devolve cópias para preservar a propriedade dos campos mutáveis.
+Avisos, erros e exceções do perfil são tentados independentemente no segundo detector. Os fallbacks estáticos e o diagnóstico VAL/POC/VAH continuam em cada detector. Nenhum cache cruza janelas.
+Chamadas públicas sem opção e callbacks personalizados continuam recebendo records independentes. A opção compartilhada é restrita ao par de detectores controlado pelo orquestrador.
+Arquivos alterados são data_processing/data_handler.py, data_pipeline/pipeline.py e market_orchestrator/windows/window_processor.py. Testes diferenciais estão em tests/unit/test_shared_signal_window.py.
+
+Resultados
+Todas as medições de mapa, ingestão e fechamento, com p50/p95/máximo/N e variação por replay, estão em medicoes.txt e nos JSON de resumo. Os dois experimentos têm baselines próprios, pareados em sua execução.
+
+light — fechamento em ms, N=96 por versão
+  Referência p50 35.8256, p95 44.4852, máximo 183.685; RSS separado máximo 440.457 MiB, pico acumulado 470.7539 MiB.
+  Otimizada p50 29.7699, p95 35.0522, máximo 42.1835; RSS separado máximo 437.7617 MiB, pico acumulado 492.7188 MiB.
+  Diferença p95 -9.433 ms, intervalo bootstrap pareado 95% [-45.7627, -6.8147].
+
+typical — fechamento em ms, N=96 por versão
+  Referência p50 84.4578, p95 113.9998, máximo 166.967; RSS separado máximo 440.4805 MiB, pico acumulado 470.7539 MiB.
+  Otimizada p50 68.6325, p95 83.4508, máximo 133.8683; RSS separado máximo 439.9219 MiB, pico acumulado 492.7188 MiB.
+  Diferença p95 -30.549 ms, intervalo bootstrap pareado 95% [-66.2089, -14.9309].
+
+peak — fechamento em ms, N=96 por versão
+  Referência p50 190.4347, p95 243.8718, máximo 291.7152; RSS separado máximo 442.8359 MiB, pico acumulado 470.7539 MiB.
+  Otimizada p50 165.1578, p95 237.758, máximo 286.7574; RSS separado máximo 434.793 MiB, pico acumulado 492.7188 MiB.
+  Diferença p95 -6.1138 ms, intervalo bootstrap pareado 95% [-73.1427, 24.3123].
+
+A ingestão do candidato teve máximo isolado de aproximadamente 221 ms no pico, frente a 11,91 ms na referência. Seu p95 ficou 0,790 contra 0,793 ms. A alteração atua no fechamento, mas a causa desse extremo de ingestão não foi estabelecida. Essa observação e o intervalo do p95 do pico justificam manter a ativação sob revisão.
+O RSS isolado ficou menor neste replay; o pico acumulado do candidato foi maior (492,72 contra 470,75 MiB). Há diferenças de aquecimento e estado dos alocadores. Estes dados não comprovam redução geral de memória.
+
+Investigação dos buffers
+A piora anterior do p95 no pico não foi reproduzida como efeito estável. A diferença listas→buffers no pico foi -49,16 ms, intervalo pareado [-98,53,+14,03]. No típico foi +27,21 ms, intervalo [+4,63,+135,07].
+A mediana da diferença pareada foi pequena (+0,20 ms típico; +0,54 ms pico). O maior atraso típico dos buffers atingiu 1.351 ms. Nesse replay houve 3,31 s de tempo de parede e 2,09 s de CPU, com apenas 6,8 ms de coleta de lixo total e pausa máxima de 1,3 ms. A coleta registrada não explica esse extremo. Houve atrasos também em Python e listas.
+O mapa é atualizado antes do fechamento síncrono. O fechamento lê clusters já materializados. O replay não mede filas de produção, contenção real de locks, rede nem serviços externos. Nenhuma causa dos atrasos foi comprovada. Os buffers melhoram o mapa, mas a ativação permanece pendente dessa investigação.
+
+Equivalência
+288 pares de eventos originais comparados entre Python/listas/buffers e 288 pares referência/compartilhado, cobrindo leve, típico e pico. As 576 observações do segundo experimento coincidiram também com os hashes por janela do código original.
+Comparação tipada preserva tipo, ordem de dicionários/listas, floats via hexadecimal e escalares NumPy via bytes. O mesmo conjunto de resultados foi obtido em todas as repetições.
+Exclusões limitadas aos campos de relógio da execução data_quality.processing_time_ms, observability.processing_times_ms, observability.circuit_breaker.time_in_state_ms, price_targets.timestamp (geração), health_stats.cache_age_seconds e health_stats.stale_age_seconds. Horários de mercado, identidade, valores financeiros e resultado dos guards permanecem comparados.
+
+Ativação e reversão
+A pasta principal permanece em rust-main com extensão 0.1.1. Abra o worktree da branch perf/shared-window-signals para revisar o protótipo.
+No processo de replay offline, WINDOW_SHARE_SIGNAL_DATA=1 ativa; WINDOW_SHARE_SIGNAL_DATA=0 ou variável ausente volta à referência. Reinicie o processo ao trocar a opção para evitar misturar amostras. Cada janela cria seu próprio cache.
+Não é necessária troca de extensão para o teste Python. Para descartar todo o protótipo, volte ao checkout rust-main; o trabalho anterior está na pasta principal.
+O comando de reprodução completo está em scratch/rust-window-review-20261122/metodologia.txt. runner.py usa o checkout 759f3a7 e a wheel isolada nos caminhos originais em TEMP; os resumos e JSONL foram copiados para scratch para auditoria.
+Linux, Docker e CI não foram executados para esta alteração local. O host não oferece Docker e o WSL não possui distribuição instalada. Nenhum resultado anterior de CI serve como aprovação deste diff.
+
+Validação executada
+- Testes focados com flag ativa antes do benchmark, 16 aprovados.
+- Bateria ampla com flag padrão, 1.163 aprovados, um ignorado e quatro avisos. Cobre fluxo, pipeline, perfis de volume, identidade, payload, persistência, golden, paper trading e gates em tests/unit/meta. O teste ignorado requer banco preservado D0-C ausente no checkout.
+- Opção ativa com testes diferenciais e golden, 37 aprovados.
+- Fallbacks em processos novos para extensão ausente, exportações ausentes e ImportError de DLL aprovados. Golden system com opção ativa e Rust ausente, três aprovados.
+- Rust 0.1.1 compilado offline em release/locked com maturin; wheel CPython 3.12 Windows instalada em diretório isolado e validada por chamadas reais. rustfmt aprovado. A extensão do ambiente principal permaneceu 0.1.1.
+- Ruff nos testes novos e git diff --check aprovados.
+- Os avisos incluem overflow intencional no teste de rejeição de delta não finito e dois testes antigos que retornam bool. O wrapper PowerShell inicialmente tratou stderr informativo do maturin como exceção; a compilação foi repetida com sucesso. O pytest amplo terminou em 100%/1.163 passados, mas o wrapper retornou 1 por um aviso de heartbeat em stderr. Estes diagnósticos estão preservados nos logs.
+- Falhas financeiras ou de igualdade não foram observadas. A precisão das medições do p95 do pico continua limitada aos oito minutos repetidos e à variabilidade do host.
+
+A revisão pode usar o diff local e este relatório antes de decidir ativação. A melhoria segura inicial usa Python e o Rust 0.1.1 existente. Recomendação para get_flow_metrics é medir suas recomputações pelo tempo do evento com mais populações antes de selecionar um núcleo específico. Uma mudança em Decimal ou nas fronteiras temporais requer análise separada e aprovação.

@@ -28,8 +28,10 @@ Covers all 20 mandatory runtime hook test scenarios:
 from __future__ import annotations
 
 import asyncio
+import atexit
 import json
-from typing import Any, Dict
+import threading
+from typing import Any, Callable, Dict
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
@@ -42,8 +44,13 @@ def _create_test_bot(
     shadow_runtime: Any = None,
     env: Dict[str, str] | None = None,
     rcm_instance: Any = None,
+    on_created: Callable[[EnhancedMarketBot], None] | None = None,
 ) -> EnhancedMarketBot:
-    """Helper to instantiate EnhancedMarketBot hermetically without external I/O."""
+    """Helper to instantiate EnhancedMarketBot hermetically without external I/O.
+
+    ``on_created`` runs immediately after the constructor returns and before any
+    additional preparation that could fail, allowing guaranteed teardown.
+    """
     from unittest.mock import AsyncMock
 
     rcm_patch = (
@@ -82,6 +89,8 @@ def _create_test_bot(
             wall_std_dev_factor=2.0,
             shadow_runtime=shadow_runtime,
         )
+        if on_created is not None:
+            on_created(bot)
         if hasattr(bot, "trades_buffer") and bot.trades_buffer is not None:
             bot.trades_buffer.start = AsyncMock()
             bot.trades_buffer.stop = AsyncMock()
@@ -90,30 +99,155 @@ def _create_test_bot(
         return bot
 
 
+def _bot_owned_threads(bot: EnhancedMarketBot) -> list[tuple[str, threading.Thread]]:
+    """Return exact thread objects owned by a bot created in this module."""
+    owned: list[tuple[str, threading.Thread]] = []
+    health_monitor = getattr(bot, "health_monitor", None)
+    monitor_thread = (
+        getattr(health_monitor, "_monitor_thread", None)
+        if health_monitor is not None
+        else None
+    )
+    if isinstance(monitor_thread, threading.Thread):
+        owned.append(("health_monitor._monitor_thread[_monitor_loop]", monitor_thread))
+    event_bus = getattr(bot, "event_bus", None)
+    bus_thread = (
+        getattr(event_bus, "_thread", None) if event_bus is not None else None
+    )
+    if isinstance(bus_thread, threading.Thread):
+        owned.append(("event_bus._thread[_process_queue]", bus_thread))
+    async_loop_thread = getattr(bot, "_async_loop_thread", None)
+    if isinstance(async_loop_thread, threading.Thread):
+        owned.append(("orderbook_async_loop", async_loop_thread))
+    return owned
+
+
+class _BotCleanupTracker:
+    """Per-test factory/owner that guarantees shutdown of every bot it creates."""
+
+    def __init__(self) -> None:
+        self._bots: list[EnhancedMarketBot] = []
+        self._explicitly_shutdown: set[int] = set()
+        self._owned_threads: list[
+            tuple[EnhancedMarketBot, str, threading.Thread]
+        ] = []
+        self._captured_thread_ids: set[int] = set()
+
+    def _capture_threads(self, bot: EnhancedMarketBot) -> None:
+        for label, thread in _bot_owned_threads(bot):
+            if id(thread) not in self._captured_thread_ids:
+                self._captured_thread_ids.add(id(thread))
+                self._owned_threads.append((bot, label, thread))
+
+    def _register(self, bot: EnhancedMarketBot) -> None:
+        self._bots.append(bot)
+        owned = _bot_owned_threads(bot)
+        if len(owned) != 3:
+            labels = [label for label, _thread in owned]
+            raise AssertionError(
+                "Expected 3 bot-owned threads right after construction, "
+                f"captured={labels!r}"
+            )
+        self._capture_threads(bot)
+
+    def __call__(
+        self,
+        shadow_runtime: Any = None,
+        env: Dict[str, str] | None = None,
+        rcm_instance: Any = None,
+    ) -> EnhancedMarketBot:
+        return _create_test_bot(
+            shadow_runtime=shadow_runtime,
+            env=env,
+            rcm_instance=rcm_instance,
+            on_created=self._register,
+        )
+
+    def mark_shutdown(self, bot: EnhancedMarketBot) -> None:
+        """Record that the test itself completed ``await bot.shutdown()``."""
+        self._explicitly_shutdown.add(id(bot))
+
+    async def aclose(self) -> None:
+        cleanup_errors: list[BaseException] = []
+        for bot in reversed(self._bots):
+            self._capture_threads(bot)
+            shutdown_ok = id(bot) in self._explicitly_shutdown
+            if not shutdown_ok:
+                try:
+                    await bot.shutdown()
+                    shutdown_ok = True
+                except BaseException as exc:
+                    cleanup_errors.append(exc)
+            if shutdown_ok:
+                try:
+                    cleanup_callback = bot._cleanup_handler
+                    if (
+                        getattr(cleanup_callback, "__self__", None) is not bot
+                        or getattr(cleanup_callback, "__func__", None)
+                        is not EnhancedMarketBot._cleanup_handler
+                    ):
+                        raise AssertionError(
+                            "Unexpected atexit cleanup callback identity for bot"
+                        )
+                    atexit.unregister(cleanup_callback)
+                except BaseException as exc:
+                    cleanup_errors.append(exc)
+
+        enumerated_thread_ids = {id(thread) for thread in threading.enumerate()}
+        thread_errors: list[BaseException] = []
+        for _bot, label, thread in self._owned_threads:
+            is_enumerated = id(thread) in enumerated_thread_ids
+            if thread.is_alive() or is_enumerated:
+                thread_errors.append(
+                    AssertionError(
+                        "Bot-owned thread still alive after cleanup: "
+                        f"{label} name={thread.name!r} ident={thread.ident!r} "
+                        f"is_alive={thread.is_alive()} enumerated={is_enumerated}"
+                    )
+                )
+        errors = cleanup_errors + thread_errors
+        if errors:
+            raise BaseExceptionGroup("Bot lifecycle cleanup failed", errors)
+
+
+@pytest.fixture
+async def bot_factory():
+    """Function-scoped factory; every created bot is shut down in teardown."""
+    tracker = _BotCleanupTracker()
+    try:
+        yield tracker
+    finally:
+        await tracker.aclose()
+
+
 def _make_agg_trade_json(
     price: float = 65000.0,
     qty: float = 1.0,
     ts_ms: int = 1788800000000,
     is_buyer_maker: bool = False,
+    *,
+    trade_id: int = 12345,
+    first_trade_seq: int = 100,
+    last_trade_seq: int = 100,
 ) -> str:
     return json.dumps({
         "e": "aggTrade",
         "E": ts_ms,
         "s": "BTCUSDT",
-        "a": 12345,
+        "a": trade_id,
         "p": str(price),
         "q": str(qty),
-        "f": 100,
-        "l": 100,
+        "f": first_trade_seq,
+        "l": last_trade_seq,
         "T": ts_ms,
         "m": is_buyer_maker,
     })
 
 
 @pytest.mark.asyncio
-async def test_01_bot_off_shadow_runtime_is_none():
+async def test_01_bot_off_shadow_runtime_is_none(bot_factory):
     """1. bot OFF -> shadow_runtime None e status DISABLED."""
-    bot = _create_test_bot(env={"PAPER_SHADOW_ENABLED": "0"})
+    bot = bot_factory(env={"PAPER_SHADOW_ENABLED": "0"})
     assert bot.shadow_runtime is None
     assert bot.paper_shadow_status == "DISABLED"
     assert bot.paper_shadow_error is None
@@ -127,9 +261,9 @@ def _mock_wp_factory(*args: Any, **kwargs: Any) -> MagicMock:
 
 
 @pytest.mark.asyncio
-async def test_02_off_zero_eventbus_subscription():
+async def test_02_off_zero_eventbus_subscription(bot_factory):
     """2. OFF -> zero EventBus subscription paper."""
-    bot = _create_test_bot(env={"PAPER_SHADOW_ENABLED": "0"})
+    bot = bot_factory(env={"PAPER_SHADOW_ENABLED": "0"})
     with patch.object(bot, "_prefetch_ohlc_history", return_value=None), \
          patch("market_orchestrator.market_orchestrator.WindowProcessor", side_effect=_mock_wp_factory):
         await bot.initialize()
@@ -142,9 +276,9 @@ async def test_02_off_zero_eventbus_subscription():
 
 
 @pytest.mark.asyncio
-async def test_03_off_on_message_preserves_existing_behavior():
+async def test_03_off_on_message_preserves_existing_behavior(bot_factory):
     """3. OFF -> on_message behavior existente preservado."""
-    bot = _create_test_bot(env={"PAPER_SHADOW_ENABLED": "0"})
+    bot = bot_factory(env={"PAPER_SHADOW_ENABLED": "0"})
     bot.trades_buffer.add_trade_sync = MagicMock(return_value=True)
 
     msg = _make_agg_trade_json(price=65100.0, ts_ms=1000)
@@ -156,9 +290,9 @@ async def test_03_off_on_message_preserves_existing_behavior():
 
 
 @pytest.mark.asyncio
-async def test_04_off_tick_does_not_call_paper():
+async def test_04_off_tick_does_not_call_paper(bot_factory):
     """4. OFF -> tick não chama paper."""
-    bot = _create_test_bot(env={"PAPER_SHADOW_ENABLED": "0"})
+    bot = bot_factory(env={"PAPER_SHADOW_ENABLED": "0"})
     msg = _make_agg_trade_json(price=65200.0, ts_ms=2000)
     # Não deve haver shadow_runtime e nenhuma chamada
     assert bot.shadow_runtime is None
@@ -167,10 +301,10 @@ async def test_04_off_tick_does_not_call_paper():
 
 
 @pytest.mark.asyncio
-async def test_05_running_subscribes_exactly_once():
+async def test_05_running_subscribes_exactly_once(bot_factory):
     """5. RUNNING -> subscription exatamente uma vez."""
     mock_runtime = MagicMock()
-    bot = _create_test_bot(shadow_runtime=mock_runtime)
+    bot = bot_factory(shadow_runtime=mock_runtime)
     assert bot.paper_shadow_status == "RUNNING"
 
     with patch.object(bot, "_prefetch_ohlc_history", return_value=None), \
@@ -183,10 +317,10 @@ async def test_05_running_subscribes_exactly_once():
 
 
 @pytest.mark.asyncio
-async def test_06_repeated_initialize_does_not_duplicate_subscription():
+async def test_06_repeated_initialize_does_not_duplicate_subscription(bot_factory):
     """6. initialize repetido -> não duplica subscription."""
     mock_runtime = MagicMock()
-    bot = _create_test_bot(shadow_runtime=mock_runtime)
+    bot = bot_factory(shadow_runtime=mock_runtime)
 
     with patch.object(bot, "_prefetch_ohlc_history", return_value=None), \
          patch("market_orchestrator.market_orchestrator.WindowProcessor", side_effect=_mock_wp_factory):
@@ -203,9 +337,9 @@ async def test_06_repeated_initialize_does_not_duplicate_subscription():
 
 
 @pytest.mark.asyncio
-async def test_07_failed_does_not_subscribe():
+async def test_07_failed_does_not_subscribe(bot_factory):
     """7. FAILED -> não subscribe."""
-    bot = _create_test_bot()
+    bot = bot_factory()
     bot.paper_shadow_status = "FAILED"
     bot.shadow_runtime = None
 
@@ -218,10 +352,10 @@ async def test_07_failed_does_not_subscribe():
 
 
 @pytest.mark.asyncio
-async def test_08_same_norm_object_delivered_to_runtime():
+async def test_08_same_norm_object_delivered_to_runtime(bot_factory):
     """8. Mesmo objeto normalizado chega ao runtime (sem cópia/reparse)."""
     mock_runtime = MagicMock()
-    bot = _create_test_bot(shadow_runtime=mock_runtime)
+    bot = bot_factory(shadow_runtime=mock_runtime)
     bot.trades_buffer.add_trade_sync = MagicMock(return_value=True)
 
     msg = _make_agg_trade_json(price=65300.0, ts_ms=3000)
@@ -235,13 +369,13 @@ async def test_08_same_norm_object_delivered_to_runtime():
 
 
 @pytest.mark.asyncio
-async def test_09_tick_hook_occurs_after_trade_buffer():
+async def test_09_tick_hook_occurs_after_trade_buffer(bot_factory):
     """9. Tick hook ocorre após add_trade_sync do TradeBuffer."""
     call_order = []
     mock_runtime = MagicMock()
     mock_runtime.on_market_trade.side_effect = lambda n: call_order.append("shadow_hook")
 
-    bot = _create_test_bot(shadow_runtime=mock_runtime)
+    bot = bot_factory(shadow_runtime=mock_runtime)
     bot.trades_buffer.add_trade_sync = MagicMock(side_effect=lambda n, cb: call_order.append("trade_buffer"))
 
     msg = _make_agg_trade_json(price=65400.0, ts_ms=4000)
@@ -251,15 +385,17 @@ async def test_09_tick_hook_occurs_after_trade_buffer():
 
 
 @pytest.mark.asyncio
-async def test_10_tick_hook_occurs_before_window_boundary_processing():
+async def test_10_tick_hook_occurs_before_window_boundary_processing(bot_factory):
     """10. Tick hook ocorre antes de _process_window no fechamento da janela."""
     call_order = []
     mock_runtime = MagicMock()
     mock_runtime.on_market_trade.side_effect = lambda n: call_order.append("shadow_hook")
 
-    bot = _create_test_bot(shadow_runtime=mock_runtime)
+    bot = bot_factory(shadow_runtime=mock_runtime)
     bot.trades_buffer.add_trade_sync = MagicMock(return_value=True)
-    bot._process_window = MagicMock(side_effect=lambda: call_order.append("process_window"))
+    bot._process_window = MagicMock(
+        side_effect=lambda *_args, **_kwargs: call_order.append("process_window")
+    )
 
     # Configura janela atual para fechar em 60_000 ms
     bot.window_end_ms = 60_000
@@ -271,12 +407,12 @@ async def test_10_tick_hook_occurs_before_window_boundary_processing():
 
 
 @pytest.mark.asyncio
-async def test_11_paper_hook_exception_does_not_escape_on_message():
+async def test_11_paper_hook_exception_does_not_escape_on_message(bot_factory):
     """11. Exceção do hook de paper trading não escapa de on_message."""
     mock_runtime = MagicMock()
     mock_runtime.on_market_trade.side_effect = RuntimeError("Fatal shadow runtime crash")
 
-    bot = _create_test_bot(shadow_runtime=mock_runtime)
+    bot = bot_factory(shadow_runtime=mock_runtime)
     bot.trades_buffer.add_trade_sync = MagicMock(return_value=True)
 
     msg = _make_agg_trade_json(price=65600.0, ts_ms=5000)
@@ -290,12 +426,12 @@ async def test_11_paper_hook_exception_does_not_escape_on_message():
 
 
 @pytest.mark.asyncio
-async def test_12_paper_failure_does_not_reconnect_websocket():
+async def test_12_paper_failure_does_not_reconnect_websocket(bot_factory):
     """12. Falha no paper trading não dispara reconexão artificial de websocket."""
     mock_runtime = MagicMock()
     mock_runtime.on_market_trade.side_effect = Exception("Isolated paper error")
 
-    bot = _create_test_bot(shadow_runtime=mock_runtime)
+    bot = bot_factory(shadow_runtime=mock_runtime)
     bot.trades_buffer.add_trade_sync = MagicMock(return_value=True)
     bot._on_reconnect = MagicMock()
 
@@ -306,12 +442,12 @@ async def test_12_paper_failure_does_not_reconnect_websocket():
 
 
 @pytest.mark.asyncio
-async def test_13_existing_market_processing_continues_after_hook_failure():
+async def test_13_existing_market_processing_continues_after_hook_failure(bot_factory):
     """13. Processamento regular do mercado continua mesmo após erro do paper."""
     mock_runtime = MagicMock()
     mock_runtime.on_market_trade.side_effect = ValueError("Corrupt tick in paper")
 
-    bot = _create_test_bot(shadow_runtime=mock_runtime)
+    bot = bot_factory(shadow_runtime=mock_runtime)
     bot.trades_buffer.add_trade_sync = MagicMock(return_value=True)
 
     # 1º trade com falha no hook
@@ -321,7 +457,9 @@ async def test_13_existing_market_processing_continues_after_hook_failure():
 
     # 2º trade
     mock_runtime.on_market_trade.side_effect = None
-    msg2 = _make_agg_trade_json(price=65900.0, ts_ms=8000)
+    msg2 = _make_agg_trade_json(
+        price=65900.0, ts_ms=8000, trade_id=12346, first_trade_seq=101, last_trade_seq=101
+    )
     bot.on_message(None, msg2)
 
     # Ambas as mensagens foram adicionadas ao buffer e à janela
@@ -330,20 +468,21 @@ async def test_13_existing_market_processing_continues_after_hook_failure():
 
 
 @pytest.mark.asyncio
-async def test_14_shutdown_calls_shadow_runtime_once():
+async def test_14_shutdown_calls_shadow_runtime_once(bot_factory):
     """14. shutdown chama shadow_runtime.shutdown exatamente uma vez."""
     mock_runtime = MagicMock()
-    bot = _create_test_bot(shadow_runtime=mock_runtime)
+    bot = bot_factory(shadow_runtime=mock_runtime)
 
     with patch.object(bot.trades_buffer, "stop", return_value=None), \
          patch.object(bot.connection_manager, "disconnect", return_value=None):
         await bot.shutdown()
+    bot_factory.mark_shutdown(bot)
 
     mock_runtime.shutdown.assert_called_once()
 
 
 @pytest.mark.asyncio
-async def test_15_shutdown_does_not_create_synthetic_close(tmp_path):
+async def test_15_shutdown_does_not_create_synthetic_close(tmp_path, bot_factory):
     """15. shutdown não sintetiza fechamentos de posição."""
     from paper_trading.factory import create_shadow_runtime
 
@@ -368,10 +507,11 @@ async def test_15_shutdown_does_not_create_synthetic_close(tmp_path):
     runtime = res.runtime
     assert runtime is not None
 
-    bot = _create_test_bot(shadow_runtime=runtime)
+    bot = bot_factory(shadow_runtime=runtime)
     with patch.object(bot.trades_buffer, "stop", return_value=None), \
          patch.object(bot.connection_manager, "disconnect", return_value=None):
         await bot.shutdown()
+    bot_factory.mark_shutdown(bot)
 
     # O runtime encerrou graciosamente sem gerar closed trades sintéticos
     assert runtime.get_counters()["closed_trades"] == 0
@@ -395,20 +535,20 @@ def test_16_observation_safety_continues_blocking_credentials():
 
 
 @pytest.mark.asyncio
-async def test_17_no_second_connection_manager_created():
+async def test_17_no_second_connection_manager_created(bot_factory):
     """17. Nenhuma segunda RobustConnectionManager criada pelo hook."""
     mock_runtime = MagicMock()
-    bot = _create_test_bot(shadow_runtime=mock_runtime)
+    bot = bot_factory(shadow_runtime=mock_runtime)
     assert bot.connection_manager is not None
     from paper_trading.shadow_runtime import ShadowPaperRuntime
     assert not hasattr(ShadowPaperRuntime, "connection_manager")
 
 
 @pytest.mark.asyncio
-async def test_18_ai_not_activated_by_paper():
+async def test_18_ai_not_activated_by_paper(bot_factory):
     """18. IA não é ativada ou invocada pelo shadow runtime hook."""
     mock_runtime = MagicMock()
-    bot = _create_test_bot(shadow_runtime=mock_runtime)
+    bot = bot_factory(shadow_runtime=mock_runtime)
     bot.trades_buffer.add_trade_sync = MagicMock(return_value=True)
 
     msg = _make_agg_trade_json(price=66000.0, ts_ms=9000)
@@ -419,10 +559,10 @@ async def test_18_ai_not_activated_by_paper():
 
 
 @pytest.mark.asyncio
-async def test_19_zero_real_orders_submitted():
+async def test_19_zero_real_orders_submitted(bot_factory):
     """19. Nenhuma ordem real emitida durante processamento de tick ou sinal."""
     mock_runtime = MagicMock()
-    bot = _create_test_bot(shadow_runtime=mock_runtime)
+    bot = bot_factory(shadow_runtime=mock_runtime)
     bot.trades_buffer.add_trade_sync = MagicMock(return_value=True)
 
     msg = _make_agg_trade_json(price=66100.0, ts_ms=10000)
@@ -433,16 +573,16 @@ async def test_19_zero_real_orders_submitted():
 
 
 @pytest.mark.asyncio
-async def test_20_paper_status_observable():
+async def test_20_paper_status_observable(bot_factory):
     """20. Status e erros do paper trading são observáveis diretamente no bot."""
-    bot = _create_test_bot(env={"PAPER_SHADOW_ENABLED": "0"})
+    bot = bot_factory(env={"PAPER_SHADOW_ENABLED": "0"})
     assert bot.paper_shadow_status == "DISABLED"
     assert bot.paper_shadow_error is None
     assert bot.paper_shadow_hook_errors == 0
 
     mock_runtime = MagicMock()
     mock_runtime.on_market_trade.side_effect = TypeError("Sample hook error")
-    bot_with_runtime = _create_test_bot(shadow_runtime=mock_runtime)
+    bot_with_runtime = bot_factory(shadow_runtime=mock_runtime)
     assert bot_with_runtime.paper_shadow_status == "RUNNING"
 
     bot_with_runtime.trades_buffer.add_trade_sync = MagicMock(return_value=True)
@@ -455,11 +595,11 @@ async def test_20_paper_status_observable():
 
 
 @pytest.mark.asyncio
-async def test_21_off_path_regression_exact_sequence():
+async def test_21_off_path_regression_exact_sequence(bot_factory):
     """21. Prova regressão zero no hot path quando OFF: ordem normalização -> buffer -> window."""
     events_log = []
 
-    bot = _create_test_bot(env={"PAPER_SHADOW_ENABLED": "0"})
+    bot = bot_factory(env={"PAPER_SHADOW_ENABLED": "0"})
     assert bot.shadow_runtime is None
 
     # Instrumenta os métodos relevantes
@@ -467,7 +607,7 @@ async def test_21_off_path_regression_exact_sequence():
         events_log.append(("trades_buffer", norm["p"], norm["T"]))
         return True
 
-    def spy_process_window():
+    def spy_process_window(*_args, **_kwargs):
         events_log.append(("process_window", bot.window_end_ms))
 
     bot.trades_buffer.add_trade_sync = MagicMock(side_effect=spy_add_trade)
@@ -480,7 +620,9 @@ async def test_21_off_path_regression_exact_sequence():
     bot.on_message(None, msg1)
 
     # 2º trade que fecha a janela
-    msg2 = _make_agg_trade_json(price=65100.0, ts_ms=60_001)
+    msg2 = _make_agg_trade_json(
+        price=65100.0, ts_ms=60_001, trade_id=12346, first_trade_seq=101, last_trade_seq=101
+    )
     bot.on_message(None, msg2)
 
     expected_sequence = [

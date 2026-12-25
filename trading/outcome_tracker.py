@@ -88,6 +88,19 @@ class OutcomeTracker:
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_outcomes_epoch ON signal_outcomes(signal_epoch_ms);"
                 )
+                existing_cols = {
+                    row[1]
+                    for row in conn.execute("PRAGMA table_info(signal_outcomes);").fetchall()
+                }
+                for col_name, col_def in (
+                    ("window_uid", "TEXT"),
+                    ("quality_cohort", "TEXT DEFAULT 'CLEAN'"),
+                    ("decision_eligible", "INTEGER DEFAULT 1"),
+                ):
+                    if col_name not in existing_cols:
+                        conn.execute(
+                            f"ALTER TABLE signal_outcomes ADD COLUMN {col_name} {col_def};"
+                        )
         except Exception as e:
             logger.error(f"Erro ao criar tabela signal_outcomes: {e}")
 
@@ -130,13 +143,34 @@ class OutcomeTracker:
                 ).get("whale_accumulation", {}).get("score", 0),
             }
 
+            window_uid = event.get("window_uid")
+            quality_cohort = "CLEAN"
+            decision_eligible = 1
+            if "continuity" in event or event.get("decision_eligible") is False:
+                from common.continuity_quality import ContinuityQuality
+
+                cq = ContinuityQuality.from_dict(event.get("continuity"))
+                window_uid = window_uid or cq.window_uid
+                quality_cohort = cq.quality_cohort
+                decision_eligible = 1 if cq.decision_eligible else 0
+
             with self._get_conn() as conn:
                 conn.execute(
                     """INSERT INTO signal_outcomes
-                    (signal_epoch_ms, event_type, battle_result, entry_price, symbol, context_json)
-                    VALUES (?, ?, ?, ?, ?, ?)""",
-                    (epoch_ms, event_type, battle_result, entry_price, symbol,
-                     json.dumps(context, default=str)),
+                    (signal_epoch_ms, event_type, battle_result, entry_price, symbol, context_json,
+                     window_uid, quality_cohort, decision_eligible)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        epoch_ms,
+                        event_type,
+                        battle_result,
+                        entry_price,
+                        symbol,
+                        json.dumps(context, default=str),
+                        window_uid,
+                        quality_cohort,
+                        decision_eligible,
+                    ),
                 )
         except Exception as e:
             logger.error(f"Erro ao registrar sinal: {e}")
@@ -258,7 +292,11 @@ class OutcomeTracker:
             direction_col = f"outcome_direction_{window}"
             pct_col = f"outcome_{window}_pct"
 
-            conditions = [f"{pct_col} IS NOT NULL"]
+            conditions = [
+                f"{pct_col} IS NOT NULL",
+                "COALESCE(quality_cohort, 'CLEAN') != 'CONTAMINATED'",
+                "COALESCE(decision_eligible, 1) != 0",
+            ]
             params = []
 
             if event_type:

@@ -19,7 +19,12 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../.
 
 from paper_trading.contracts import ClosedTrade
 from paper_trading.ledger import PaperLedger
-from paper_trading.scorecard import group_by, prediction_scorecard, scorecard
+from paper_trading.scorecard import (
+    group_by,
+    prediction_scorecard,
+    scorecard,
+    scorecard_by_quality_cohort,
+)
 
 
 def format_percent(val: Optional[float]) -> str:
@@ -39,6 +44,22 @@ def run_cli() -> int:
     parser.add_argument("--db", default="dados/paper_trading.db", help="Path to paper trading SQLite database")
     parser.add_argument("--cohort", default=None, help="Filter by cohort ID")
     parser.add_argument("--provider", default=None, help="Filter by decision_provider name")
+    parser.add_argument(
+        "--quality-cohort",
+        choices=("CLEAN", "CONTAMINATED", "ALL"),
+        default="CLEAN",
+        help="Quality cohort filter (default: CLEAN)",
+    )
+    parser.add_argument(
+        "--include-contaminated",
+        action="store_true",
+        help="Include contaminated trades in headline metrics (default: False)",
+    )
+    parser.add_argument(
+        "--quality-report",
+        action="store_true",
+        help="Print separated contaminated trade breakdown",
+    )
     args = parser.parse_args()
 
     db_path = args.db
@@ -129,7 +150,14 @@ def run_cli() -> int:
         print("=" * 75)
         return 0
 
-    metrics = scorecard(all_trades)
+    separated = scorecard_by_quality_cohort(all_trades)
+    if args.quality_cohort == "CONTAMINATED":
+        cont_only = [t for t in all_trades if t.quality_cohort != "CLEAN" or t.data_gap]
+        metrics = scorecard(cont_only, include_contaminated=True)
+    elif args.quality_cohort == "ALL" or args.include_contaminated:
+        metrics = scorecard(all_trades, include_contaminated=True)
+    else:
+        metrics = separated["clean"]
 
     ci_low, ci_high = metrics.win_rate_ci95
     ci_str = f"[{ci_low*100:.1f}%, {ci_high*100:.1f}%]" if metrics.win_rate is not None else "N/A"
@@ -148,7 +176,11 @@ def run_cli() -> int:
     decided_outcomes = metrics.wins + metrics.losses
     decided_str = f"{metrics.wins} / {metrics.losses} / {metrics.flats} (Decided: {decided_outcomes}, Incomplete: {metrics.unknown})"
 
-    print("ECONOMIC EXECUTION METRICS (CLOSED TRADES):")
+    print(f"  ECONOMIC EXECUTION METRICS (COHORT={args.quality_cohort}, INCLUDE_CONTAMINATED={bool(args.include_contaminated or args.quality_cohort != 'CLEAN')}):")
+    print(f"  Clean Trades:                 {separated['clean_count']}")
+    print(f"  Contaminated Trades (Quaran): {separated['contaminated_count']}")
+    if args.quality_report and separated["contaminated"].contaminated_by_class:
+        print(f"  Contaminated Breakdown:       {dict(separated['contaminated'].contaminated_by_class)}")
     print(f"  Total Trades:                 {metrics.total_trades}")
     print(f"  Trade Direction Profitability: {dir_profit_str}")
     print(f"  Wins / Loss / Flat:           {decided_str}")

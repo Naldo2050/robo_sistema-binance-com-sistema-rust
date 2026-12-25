@@ -16,8 +16,8 @@ import logging
 import math
 import time
 from collections import deque
-from threading import Lock, Event
-from typing import Dict, Any, Optional, Callable
+from threading import Condition, Lock, Event
+from typing import Dict, Any, Optional, Callable, List, Tuple
 from dataclasses import dataclass
 from enum import Enum
 
@@ -94,6 +94,16 @@ class TradeLatencyMetrics:
     last_trade_latency_ms: float
 
 
+@dataclass
+class BufferCutoffFence:
+    """Fronteira de corte FIFO para isolar trades anteriores ao fechamento de janela."""
+
+    fence_id: int
+    cutoff_seq: int
+    baseline_shutdown_drops: int = 0
+    released: bool = False
+
+
 class AsyncTradeBuffer:
     """
     Buffer assíncrono de trades com backpressure e bounded shutdown.
@@ -152,9 +162,17 @@ class AsyncTradeBuffer:
         self._is_stopped: bool = False
         self._is_stopping: bool = False
 
-        # Rastreamento de in-flight
+        # Rastreamento de in-flight e fences de cutoff
         self._in_flight_count: int = 0
         self._current_in_flight_trades: list = []
+        self._fences: deque[BufferCutoffFence] = deque()
+        self._next_fence_id: int = 0
+        self._progress_cond = Condition()
+        self._worker_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._work_event: Optional[asyncio.Event] = None
+        self._async_waiters: List[Tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
+        self._sync_waiters: int = 0
+        self._spawned_item_tasks: set[asyncio.Task] = set()
 
         # Métricas de latência
         self._processing_times = deque(maxlen=1000)
@@ -192,6 +210,7 @@ class AsyncTradeBuffer:
 
     async def start(self) -> None:
         """Inicia ou reinicia o processamento background."""
+        loop = asyncio.get_running_loop()
         with self._buffer_lock:
             if self._is_stopping:
                 raise RuntimeError("Cannot start AsyncTradeBuffer while stop/drain is in progress")
@@ -200,6 +219,10 @@ class AsyncTradeBuffer:
             self._should_stop.clear()
             self._accepting_trades = True
             self._is_stopped = False
+            self._worker_loop = loop
+            self._work_event = asyncio.Event()
+            if self._buffer:
+                self._work_event.set()
             self._processing_task = asyncio.create_task(self._processing_loop())
         logging.info("✅ AsyncTradeBuffer iniciado")
 
@@ -239,6 +262,8 @@ class AsyncTradeBuffer:
             self._is_stopping = True
             self._accepting_trades = False
             self._should_stop.set()
+        self._signal_work()
+        self._signal_progress()
 
         try:
             task = self._processing_task
@@ -246,6 +271,7 @@ class AsyncTradeBuffer:
                 with self._buffer_lock:
                     remaining = len(self._buffer)
                     self._buffer.clear()
+                    self._fences.clear()
                     if remaining > 0:
                         self._dropped_shutdown_trades += remaining
                         self._dropped_trades_count += remaining
@@ -259,6 +285,7 @@ class AsyncTradeBuffer:
                             pass
                     self._is_stopped = True
                     self._processing_task = None
+                self._signal_progress()
                 logging.info("✅ AsyncTradeBuffer parado (sem worker ativo)")
                 return
 
@@ -280,6 +307,7 @@ class AsyncTradeBuffer:
                 await asyncio.sleep(0.005)
 
             if clean_drain:
+                self._signal_work()
                 remaining_wait = max(0.05, deadline - time.monotonic())
                 try:
                     await asyncio.wait_for(task, timeout=remaining_wait)
@@ -290,21 +318,32 @@ class AsyncTradeBuffer:
                     except asyncio.CancelledError:
                         pass
                 with self._buffer_lock:
+                    self._fences.clear()
                     self._is_stopped = True
                     self._processing_task = None
                     if METRICS_AVAILABLE:
                         set_trades_in_buffer(0)
+                self._signal_progress()
                 logging.info("✅ AsyncTradeBuffer finalizado com drain limpo")
             else:
+                spawned = list(self._spawned_item_tasks)
+                for st in spawned:
+                    st.cancel()
                 task.cancel()
                 try:
                     await task
                 except asyncio.CancelledError:
                     pass
+                for st in spawned:
+                    try:
+                        await st
+                    except (asyncio.CancelledError, Exception):
+                        pass
 
                 with self._buffer_lock:
                     remaining_buf = len(self._buffer)
                     self._buffer.clear()
+                    self._fences.clear()
                     remaining_inflight = self._in_flight_count
                     self._in_flight_count = 0
                     self._current_in_flight_trades.clear()
@@ -330,6 +369,7 @@ class AsyncTradeBuffer:
                     self._processing_task = None
                     if METRICS_AVAILABLE:
                         set_trades_in_buffer(0)
+                self._signal_progress()
                 logging.info("✅ AsyncTradeBuffer parado após timeout de drain")
         finally:
             with self._buffer_lock:
@@ -391,8 +431,9 @@ class AsyncTradeBuffer:
                 current_size = len(self._buffer)
 
             # ÚNICO ponto de append no buffer em todo o módulo (trade NOVO aceito)
-            self._buffer.append((trade, processor))
             self._total_accepted_trades += 1
+            seq = self._total_accepted_trades
+            self._buffer.append((trade, processor, seq))
             current_size += 1
 
             if METRICS_AVAILABLE:
@@ -421,6 +462,9 @@ class AsyncTradeBuffer:
 
         self._trade_count += 1
         self._last_trade_time = start_time
+        self._signal_work()
+        if current_size >= self.max_size * 0.95:
+            self._signal_progress()
         return True
 
     async def add_trade(self, trade: Dict[str, Any], processor: Callable) -> bool:
@@ -435,6 +479,378 @@ class AsyncTradeBuffer:
             True se o trade foi aceito no buffer, False se rejeitado.
         """
         return self.add_trade_sync(trade, processor)
+
+    def _signal_work(self) -> None:
+        """Acorda o loop assíncrono do worker de forma thread-safe."""
+        with self._buffer_lock:
+            loop = self._worker_loop
+            ev = self._work_event
+        if loop is None or ev is None or loop.is_closed():
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            ev.set()
+        else:
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                pass
+
+    def _signal_progress(self) -> None:
+        """Notifica consumidores síncronos e assíncronos sobre avanço de corte/dreno."""
+        with self._progress_cond:
+            self._progress_cond.notify_all()
+        with self._buffer_lock:
+            waiters = list(self._async_waiters)
+        if not waiters:
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        for loop, ev in waiters:
+            if loop.is_closed():
+                continue
+            if running is loop:
+                ev.set()
+            else:
+                try:
+                    loop.call_soon_threadsafe(ev.set)
+                except RuntimeError:
+                    pass
+
+    def open_cutoff_fence(self, cutoff_seq: Optional[int] = None) -> BufferCutoffFence:
+        """Abre uma barreira FIFO no corte ``cutoff_seq`` (default: total aceito atual).
+
+        Enquanto esta fence estiver ativa na cabeça da fila, ``_get_batch`` não
+        consome nenhum item com ``seq > cutoff_seq``, impedindo que trades
+        posteriores ao fechamento entrem no ``FlowAnalyzer`` antes do checkpoint.
+        """
+        with self._buffer_lock:
+            accepted_now = int(self._total_accepted_trades)
+            if cutoff_seq is None:
+                seq = accepted_now
+            else:
+                seq = max(0, min(int(cutoff_seq), accepted_now))
+            self._next_fence_id += 1
+            fence = BufferCutoffFence(
+                fence_id=self._next_fence_id,
+                cutoff_seq=seq,
+                baseline_shutdown_drops=int(self._dropped_shutdown_trades),
+            )
+            self._fences.append(fence)
+            return fence
+
+    def release_cutoff_fence(self, fence: Optional[BufferCutoffFence]) -> None:
+        """Libera uma barreira de cutoff previamente aberta e acorda o worker."""
+        if fence is None:
+            return
+        with self._buffer_lock:
+            if fence.released:
+                return
+            fence.released = True
+            while self._fences and self._fences[0].released:
+                self._fences.popleft()
+        self._signal_work()
+        self._signal_progress()
+
+    def _record_trade_completion(
+        self,
+        item: Any,
+        trade_time_ms: float,
+        proc_error: bool,
+    ) -> None:
+        """Contabiliza conclusão de um item in-flight (sucesso ou erro)."""
+        with self._buffer_lock:
+            if proc_error:
+                self._processor_error_trades += 1
+            if item in self._current_in_flight_trades:
+                self._current_in_flight_trades.remove(item)
+            self._in_flight_count = max(0, self._in_flight_count - 1)
+        with self._processing_lock:
+            self._processing_times.append(trade_time_ms)
+            if not proc_error:
+                self._total_trades_processed += 1
+            self._total_processing_time_ms += trade_time_ms
+        self._signal_progress()
+
+    @staticmethod
+    def _running_on_worker_loop(task: Optional[asyncio.Task]) -> bool:
+        """Retorna True se a thread chamadora está executando o próprio loop do worker."""
+        if task is None or task.done():
+            return False
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        try:
+            return task.get_loop() is running_loop
+        except Exception:
+            return False
+
+    def _cutoff_state(
+        self,
+        target: int,
+        baseline_shutdown_drops: int = 0,
+    ) -> Tuple[bool, bool, bool]:
+        """Retorna ``(complete, coherent_ok, worker_alive)`` para itens ``seq <= target``."""
+        with self._buffer_lock:
+            task = self._processing_task
+            worker_alive = task is not None and not task.done()
+            has_pending = bool(self._buffer) and int(self._buffer[0][2]) <= target
+            has_inflight = any(
+                int(it[2]) <= target for it in self._current_in_flight_trades
+            )
+            shutdown_dropped = (
+                int(self._dropped_shutdown_trades) > int(baseline_shutdown_drops)
+            )
+        complete = (not has_pending) and (not has_inflight)
+        coherent_ok = complete and (not shutdown_dropped)
+        return complete, coherent_ok, worker_alive
+
+    async def _await_inflight_item(
+        self,
+        item: Any,
+        awaitable: Any,
+        trade_start: float,
+    ) -> None:
+        """Conclui um awaitable retornado por wrapper síncrono mantendo balanço de massa."""
+        proc_error = False
+        completed = False
+        try:
+            with track_latency("trade_processing"):
+                await awaitable
+            completed = True
+        except asyncio.CancelledError:
+            raise
+        except asyncio.TimeoutError:
+            proc_error = True
+            completed = True
+            if METRICS_AVAILABLE:
+                record_timeout()
+            logging.error("Timeout ao processar trade")
+        except Exception as e:
+            proc_error = True
+            completed = True
+            logging.error(f"Erro ao processar trade: {e}")
+        finally:
+            if completed:
+                trade_time = (time.perf_counter() - trade_start) * 1000
+                self._record_trade_completion(item, trade_time, proc_error)
+
+    def try_drain_cutoff_sync(
+        self,
+        *,
+        target: int,
+        max_items: Optional[int] = 64,
+        deadline: Optional[float] = None,
+        baseline_shutdown_drops: int = 0,
+        spawn_awaitable: bool = True,
+    ) -> Optional[bool]:
+        """Tenta drenar itens síncronos ``seq <= target`` sem bloquear o event loop.
+
+        Retorna:
+        - ``True``: todos os itens ``<= target`` concluíram com ``_in_flight_count == 0`` no corte;
+        - ``False``: falha definitiva (timeout, drop de shutdown ou awaitable não suportado);
+        - ``None``: há tasks in-flight, coroutine processors ou lote acima de ``max_items``
+          que exigem ``await wait_for_processed_async(...)`` para não bloquear o loop.
+        """
+        drained_here = 0
+        while True:
+            complete, coherent_ok, worker_alive = self._cutoff_state(
+                target, baseline_shutdown_drops
+            )
+            if complete:
+                return coherent_ok
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+
+            with self._buffer_lock:
+                if self._in_flight_count > 0:
+                    return None if worker_alive else False
+                if not self._buffer or int(self._buffer[0][2]) > target:
+                    continue
+                if max_items is not None and drained_here >= max_items:
+                    return None if worker_alive else False
+                next_item = self._buffer[0]
+                if inspect.iscoroutinefunction(next_item[1]):
+                    return None if worker_alive else False
+                item = self._buffer.popleft()
+                self._in_flight_count += 1
+                self._current_in_flight_trades.append(item)
+                if METRICS_AVAILABLE:
+                    set_trades_in_buffer(len(self._buffer))
+
+            drained_here += 1
+            trade, processor, _seq = item
+            trade_start = time.perf_counter()
+            proc_error = False
+            try:
+                with track_latency("trade_processing"):
+                    result = processor(trade)
+                    if inspect.isawaitable(result):
+                        if spawn_awaitable and self._running_on_worker_loop(
+                            self._processing_task
+                        ):
+                            t = asyncio.create_task(
+                                self._await_inflight_item(item, result, trade_start)
+                            )
+                            self._spawned_item_tasks.add(t)
+                            t.add_done_callback(self._spawned_item_tasks.discard)
+                            return None
+                        if inspect.iscoroutine(result):
+                            result.close()
+                        proc_error = True
+                        logging.error(
+                            "Processor assíncrono requer wait_for_processed_async no mesmo loop"
+                        )
+                        trade_time = (time.perf_counter() - trade_start) * 1000
+                        self._record_trade_completion(item, trade_time, proc_error)
+                        return False
+            except asyncio.TimeoutError:
+                proc_error = True
+                if METRICS_AVAILABLE:
+                    record_timeout()
+                logging.error("Timeout ao processar trade")
+            except Exception as e:
+                proc_error = True
+                logging.error(f"Erro ao processar trade: {e}")
+
+            trade_time = (time.perf_counter() - trade_start) * 1000
+            self._record_trade_completion(item, trade_time, proc_error)
+
+    def _resolve_wait_target(
+        self,
+        target_accepted: Optional[int],
+        fence: Optional[BufferCutoffFence],
+    ) -> Tuple[int, int, Optional[asyncio.Task]]:
+        with self._buffer_lock:
+            accepted_now = int(self._total_accepted_trades)
+            if fence is not None:
+                target = max(0, min(int(fence.cutoff_seq), accepted_now))
+                baseline_drops = int(fence.baseline_shutdown_drops)
+            elif target_accepted is None:
+                target = accepted_now
+                baseline_drops = int(self._dropped_shutdown_trades)
+            else:
+                try:
+                    target = max(0, min(int(target_accepted), accepted_now))
+                except (TypeError, ValueError):
+                    target = accepted_now
+                baseline_drops = int(self._dropped_shutdown_trades)
+            task = self._processing_task
+        return target, baseline_drops, task
+
+    async def wait_for_processed_async(
+        self,
+        *,
+        timeout_ms: float = 5000.0,
+        target_accepted: Optional[int] = None,
+        fence: Optional[BufferCutoffFence] = None,
+    ) -> bool:
+        """Aguarda de forma assíncrona (sem bloquear o event loop) até ``seq <= target`` concluir."""
+        if timeout_ms is None or timeout_ms < 0:
+            timeout_ms = 0.0
+
+        target, baseline_drops, _task = self._resolve_wait_target(
+            target_accepted, fence
+        )
+        complete, coherent_ok, worker_alive = self._cutoff_state(
+            target, baseline_drops
+        )
+        if complete:
+            return coherent_ok
+        if not worker_alive:
+            return False
+
+        deadline = time.monotonic() + float(timeout_ms) / 1000.0
+        loop = asyncio.get_running_loop()
+        waiter = asyncio.Event()
+        entry = (loop, waiter)
+        with self._buffer_lock:
+            self._async_waiters.append(entry)
+        self._signal_work()
+
+        try:
+            while True:
+                waiter.clear()
+                complete, coherent_ok, worker_alive = self._cutoff_state(
+                    target, baseline_drops
+                )
+                if complete:
+                    return coherent_ok
+                if not worker_alive:
+                    return False
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                try:
+                    await asyncio.wait_for(waiter.wait(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    complete, coherent_ok, _alive = self._cutoff_state(
+                        target, baseline_drops
+                    )
+                    return coherent_ok if complete else False
+        finally:
+            with self._buffer_lock:
+                if entry in self._async_waiters:
+                    self._async_waiters.remove(entry)
+
+    def wait_for_processed(
+        self,
+        *,
+        timeout_ms: float = 5000.0,
+        target_accepted: Optional[int] = None,
+        fence: Optional[BufferCutoffFence] = None,
+    ) -> bool:
+        """Aguarda, em chamada síncrona, a conclusão dos trades até o corte.
+
+        Fora do event loop do worker, aguarda via ``Condition`` (sem ``time.sleep``).
+        No mesmo event loop do worker, drena apenas itens síncronos sem tasks
+        in-flight; se houver tasks in-flight, retorna ``False`` sem bloquear o loop
+        (o fechamento no loop ativo deve usar ``wait_for_processed_async``).
+        """
+        if timeout_ms is None or timeout_ms < 0:
+            timeout_ms = 0.0
+
+        target, baseline_drops, task = self._resolve_wait_target(
+            target_accepted, fence
+        )
+        deadline = time.monotonic() + float(timeout_ms) / 1000.0
+
+        if self._running_on_worker_loop(task):
+            res = self.try_drain_cutoff_sync(
+                target=target,
+                max_items=None,
+                deadline=deadline,
+                baseline_shutdown_drops=baseline_drops,
+                spawn_awaitable=False,
+            )
+            return bool(res)
+
+        self._signal_work()
+        with self._buffer_lock:
+            self._sync_waiters += 1
+        try:
+            with self._progress_cond:
+                while True:
+                    complete, coherent_ok, worker_alive = self._cutoff_state(
+                        target, baseline_drops
+                    )
+                    if complete:
+                        return coherent_ok
+                    if not worker_alive:
+                        return False
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    self._progress_cond.wait(timeout=min(remaining, 0.05))
+        finally:
+            with self._buffer_lock:
+                self._sync_waiters = max(0, self._sync_waiters - 1)
 
     def add_trades_batch_sync(self, trades: list, processor: Callable, max_age_seconds: int = 30) -> int:
         """
@@ -465,8 +881,43 @@ class AsyncTradeBuffer:
         """
         return self.add_trades_batch_sync(trades, processor, max_age_seconds)
 
+    def _purge_fences_unlocked(self) -> None:
+        while self._fences and self._fences[0].released:
+            self._fences.popleft()
+        if (
+            self._should_stop.is_set()
+            and not self._async_waiters
+            and self._sync_waiters == 0
+        ):
+            while self._fences:
+                f = self._fences.popleft()
+                f.released = True
+
+    def _has_processable_unlocked(self) -> bool:
+        self._purge_fences_unlocked()
+        if not self._buffer:
+            return False
+        if not self._fences:
+            return True
+        return int(self._buffer[0][2]) <= int(self._fences[0].cutoff_seq)
+
+    async def _wait_for_work(self) -> None:
+        ev = self._work_event
+        interval_s = self.processing_interval_ms / 1000.0
+        if ev is None:
+            await asyncio.sleep(interval_s)
+            return
+        ev.clear()
+        with self._buffer_lock:
+            if self._should_stop.is_set() or self._has_processable_unlocked():
+                return
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=interval_s)
+        except asyncio.TimeoutError:
+            pass
+
     async def _processing_loop(self):
-        """Loop de processamento background com suporte a bounded drain."""
+        """Loop de processamento background FIFO com suporte a cutoff fences e bounded drain."""
         while True:
             try:
                 with self._buffer_lock:
@@ -478,21 +929,17 @@ class AsyncTradeBuffer:
                 if should_stop and buf_len == 0 and in_flight == 0:
                     break
 
-                # Se não há itens para processar no buffer:
                 if buf_len == 0:
                     if should_stop:
                         break
-                    await asyncio.sleep(self.processing_interval_ms / 1000.0)
+                    await self._wait_for_work()
                     continue
 
                 batch = self._get_batch()
                 if batch:
                     batch_start = time.perf_counter()
 
-                    if len(batch) >= 20:
-                        await self._process_batch_parallel(batch)
-                    else:
-                        await self._process_batch_sequential(batch)
+                    await self._process_batch_sequential(batch)
 
                     batch_time = (time.perf_counter() - batch_start) * 1000
 
@@ -517,10 +964,12 @@ class AsyncTradeBuffer:
                             logging.debug(f"Erro ao enviar heartbeat: {e}")
 
                     with self._buffer_lock:
-                        if len(self._buffer) > 0:
-                            continue
+                        more_ready = self._has_processable_unlocked()
+                    if more_ready:
+                        await asyncio.sleep(0)
+                        continue
 
-                await asyncio.sleep(self.processing_interval_ms / 1000.0)
+                await self._wait_for_work()
 
             except asyncio.CancelledError:
                 break
@@ -529,16 +978,19 @@ class AsyncTradeBuffer:
                 await asyncio.sleep(0.05)
 
     async def _process_batch_sequential(self, batch: list) -> None:
-        """Processa batch sequencialmente com rastreamento preciso de in-flight e erros."""
+        """Processa batch estritamente em ordem FIFO com yield cooperativo em lotes grandes."""
+        sync_streak = 0
         for item in batch:
-            trade, processor = item
+            trade, processor = item[0], item[1]
             trade_start = time.perf_counter()
             proc_error = False
             completed = False
+            awaited_here = False
             try:
                 with track_latency("trade_processing"):
                     result = processor(trade)
                     if inspect.isawaitable(result):
+                        awaited_here = True
                         await result
                 completed = True
             except asyncio.CancelledError:
@@ -556,80 +1008,43 @@ class AsyncTradeBuffer:
             finally:
                 if completed:
                     trade_time = (time.perf_counter() - trade_start) * 1000
-                    with self._buffer_lock:
-                        if proc_error:
-                            self._processor_error_trades += 1
-                        if item in self._current_in_flight_trades:
-                            self._current_in_flight_trades.remove(item)
-                        self._in_flight_count = max(0, self._in_flight_count - 1)
-                    with self._processing_lock:
-                        self._processing_times.append(trade_time)
-                        if not proc_error:
-                            self._total_trades_processed += 1
-                        self._total_processing_time_ms += trade_time
+                    self._record_trade_completion(item, trade_time, proc_error)
+            if awaited_here:
+                sync_streak = 0
+            else:
+                sync_streak += 1
+                if sync_streak >= 64:
+                    sync_streak = 0
+                    await asyncio.sleep(0)
 
     async def _process_batch_parallel(self, batch: list) -> None:
-        """Processa batch em paralelo particionando em workers."""
-        num_workers = 4
-        chunk_size = max(1, len(batch) // num_workers)
-        chunks = [batch[i:i+chunk_size] for i in range(0, len(batch), chunk_size)]
-
-        await asyncio.gather(*[
-            self._process_chunk(chunk) for chunk in chunks
-        ])
+        """Mantido por compatibilidade; delega ao caminho sequencial para preservar FIFO."""
+        await self._process_batch_sequential(batch)
 
     async def _process_chunk(self, chunk: list) -> None:
-        """Processa um chunk de trades em paralelo com rastreamento de in-flight e erros."""
-        for item in chunk:
-            trade, processor = item
-            trade_start = time.perf_counter()
-            proc_error = False
-            completed = False
-            try:
-                with track_latency("trade_processing"):
-                    result = processor(trade)
-                    if inspect.isawaitable(result):
-                        await result
-                completed = True
-            except asyncio.CancelledError:
-                raise
-            except asyncio.TimeoutError:
-                proc_error = True
-                completed = True
-                if METRICS_AVAILABLE:
-                    record_timeout()
-                logging.error("Timeout ao processar trade")
-            except Exception as e:
-                proc_error = True
-                completed = True
-                logging.error(f"Erro ao processar trade: {e}")
-            finally:
-                if completed:
-                    trade_time = (time.perf_counter() - trade_start) * 1000
-                    with self._buffer_lock:
-                        if proc_error:
-                            self._processor_error_trades += 1
-                        if item in self._current_in_flight_trades:
-                            self._current_in_flight_trades.remove(item)
-                        self._in_flight_count = max(0, self._in_flight_count - 1)
-                    with self._processing_lock:
-                        self._processing_times.append(trade_time)
-                        if not proc_error:
-                            self._total_trades_processed += 1
-                        self._total_processing_time_ms += trade_time
+        """Processa um chunk preservando FIFO e contabilidade in-flight."""
+        await self._process_batch_sequential(chunk)
 
     def _get_batch(self):
-        """Obtém batch de trades do buffer e atualiza contagem in-flight."""
+        """Obtém batch FIFO do buffer respeitando qualquer cutoff fence ativa."""
         with self._buffer_lock:
+            self._purge_fences_unlocked()
             if len(self._buffer) == 0:
                 return []
 
-            batch_size = min(self.processing_batch_size, len(self._buffer))
+            active_cutoff = (
+                int(self._fences[0].cutoff_seq) if self._fences else None
+            )
+            batch_limit = min(self.processing_batch_size, len(self._buffer))
             batch = []
 
-            for _ in range(batch_size):
-                if self._buffer:
-                    batch.append(self._buffer.popleft())
+            while len(batch) < batch_limit and self._buffer:
+                if active_cutoff is not None and int(self._buffer[0][2]) > active_cutoff:
+                    break
+                batch.append(self._buffer.popleft())
+
+            if not batch:
+                return []
 
             self._in_flight_count += len(batch)
             self._current_in_flight_trades.extend(batch)

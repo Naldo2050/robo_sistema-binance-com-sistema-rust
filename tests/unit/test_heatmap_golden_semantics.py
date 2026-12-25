@@ -36,7 +36,7 @@ def _feed_direct(hm, prices, volumes=None, sides=None, t0=T0, step=1000):
     n = len(prices)
     volumes = volumes if volumes is not None else [0.1] * n
     sides = sides if sides is not None else ["buy"] * n
-    for i, (p, v, s) in enumerate(zip(prices, volumes, sides)):
+    for i, (p, v, s) in enumerate(zip(prices, volumes, sides, strict=True)):
         hm.price_levels.append(float(p))
         hm.volume_levels.append(float(v))
         hm.side_levels.append(s)
@@ -147,7 +147,7 @@ def test_08_out_of_order_timestamps():
     hm = _mk(pct=0.05, min_trades=2)
     prices = [100.0, 101.0, 100.5]
     # timestamps fora de ordem; após sort por preço, first/last vêm de min/max
-    hm.price_levels.extend([100.0, 101.0, 100.5])
+    hm.price_levels.extend(prices)
     hm.volume_levels.extend([0.1, 0.1, 0.1])
     hm.side_levels.extend(["buy", "buy", "buy"])
     hm.timestamp_levels.extend([T0 + 3000, T0 + 1000, T0 + 2000])
@@ -185,3 +185,58 @@ def test_10_eviction_beyond_window_size():
     assert len(hm.clusters) == 1
     assert hm.clusters[0]["center"] == pytest.approx(100.0)
     assert hm.clusters[0]["trades_count"] == 4
+
+
+@pytest.fixture
+def rust_groups():
+    native = pytest.importorskip("robo_sistema_binance_native")
+    groups = getattr(native, "liquidity_heatmap_groups", None)
+    if groups is None:
+        pytest.skip("Rust heatmap extension requires a rebuild")
+    return groups
+
+
+def test_rust_heatmap_matches_python_through_updates_and_eviction(monkeypatch, rust_groups):
+    trades = [
+        (200.0, 0.2, "sell", T0),
+        (100.0, 0.2, "buy", T0),
+        (101.0, 0.2, "buy", T0),
+        (200.0, 0.2, "sell", T0),
+        (100.0, 1e-12, "buy", T0 + 5),
+        (200.0, 0.03, "sell", T0 + 5),
+        (100.0, 0.32, "buy", T0 + 6),
+        (100.0, 0.75, "sell", T0 + 7),
+    ]
+
+    def replay():
+        hm = _mk(window_size=6, interval=0)
+        snapshots = []
+        for trade in trades:
+            hm.add_trade(*trade)
+            snapshots.append((hm.get_clusters(), hm.get_support_resistance(), hm.get_stats()))
+        return snapshots
+
+    monkeypatch.setattr(hm_mod, "_rust_heatmap_groups", None)
+    expected = replay()
+    successful_calls = 0
+
+    def track_groups(*args):
+        nonlocal successful_calls
+        result = rust_groups(*args)
+        successful_calls += 1
+        return result
+
+    monkeypatch.setattr(hm_mod, "_rust_heatmap_groups", track_groups)
+    assert replay() == expected
+    assert successful_calls == len(trades) - 1
+
+
+def test_rust_heatmap_falls_back_for_legacy_trade_sides(monkeypatch, rust_groups):
+    prices = [100.0] * 4
+    sides = [" compra ", True, "VENDER", "buy"]
+
+    monkeypatch.setattr(hm_mod, "_rust_heatmap_groups", None)
+    expected = _feed_direct(_mk(), prices, sides=sides).get_clusters()
+
+    monkeypatch.setattr(hm_mod, "_rust_heatmap_groups", rust_groups)
+    assert _feed_direct(_mk(), prices, sides=sides).get_clusters() == expected

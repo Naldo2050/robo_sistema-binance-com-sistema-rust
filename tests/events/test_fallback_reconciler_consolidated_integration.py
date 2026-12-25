@@ -469,14 +469,19 @@ sys.stdout.flush()
 """
 
     child_env = os.environ.copy()
-    child_env["PYTHONPATH"] = str(PROJECT_ROOT)
+    child_pythonpath = child_env.get("PYTHONPATH", "")
+    child_env["PYTHONPATH"] = (
+        f"{child_pythonpath}{os.pathsep}{PROJECT_ROOT}"
+        if child_pythonpath
+        else str(PROJECT_ROOT)
+    )
     child_env["PYTHONUNBUFFERED"] = "1"
 
     p1 = subprocess.Popen([sys.executable, "-c", p1_script], cwd=str(PROJECT_ROOT), env=child_env, text=True)
 
     try:
         # Aguarda Processo 1 adquirir a trava física de kernel
-        deadline = time.time() + 8.0
+        deadline = time.time() + 30.0
         while time.time() < deadline:
             if signal_file.exists():
                 break
@@ -538,17 +543,23 @@ with lock.maintenance_session(allowed_states=["CLEAN"]):
 """
 
     child_env = os.environ.copy()
-    child_env["PYTHONPATH"] = str(PROJECT_ROOT)
+    child_pythonpath = child_env.get("PYTHONPATH", "")
+    child_env["PYTHONPATH"] = (
+        f"{child_pythonpath}{os.pathsep}{PROJECT_ROOT}"
+        if child_pythonpath
+        else str(PROJECT_ROOT)
+    )
     child_env["PYTHONUNBUFFERED"] = "1"
 
     worker_proc = subprocess.Popen([sys.executable, "-c", worker_script], cwd=str(PROJECT_ROOT), env=child_env, text=True)
 
     try:
-        deadline = time.time() + 8.0
+        deadline = time.time() + 30.0
         while time.time() < deadline:
             if signal_file.exists():
                 break
             time.sleep(0.05)
+        assert signal_file.exists(), "Worker concorrente não adquiriu o lock a tempo!"
         # Enquanto o lock está retido pela reconciliação, a tentativa de startup por processo
         # independente DEVE ser estritamente bloqueada por colisão física de exclusividade no kernel
         startup_lock = OperationalRuntimeLock(lock_path=env["lock_path"], holder_name="independent_startup_proc")

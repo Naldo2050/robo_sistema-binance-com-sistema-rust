@@ -17,7 +17,8 @@ from common.signal_direction import infer_signal_side
 logger = logging.getLogger("EventMemory")
 
 # Memória global de eventos (em memória — para produção, use Redis, SQLite, etc.)
-_event_memory: deque = deque(maxlen=1000)  # Mantém os últimos 1000 eventos
+_event_memory: deque = deque(maxlen=1000)  # Somente eventos limpos/elegíveis
+_contaminated_event_memory: deque = deque(maxlen=1000)  # Eventos contaminados/warmup/unknown (separados)
 
 # Outcome tracker para probabilidades reais
 try:
@@ -73,20 +74,45 @@ def _get_outcome_tracker() -> Optional[Any]:
 
 def obter_memoria_eventos(n: int = 5) -> List[Dict]:
     """
-    Retorna os últimos 'n' eventos armazenados.
+    Retorna os últimos 'n' eventos limpos armazenados.
     """
     return list(_event_memory)[-n:]
 
 
-def adicionar_memoria_evento(evento: Dict):
+def obter_memoria_eventos_contaminados(n: int = 5) -> List[Dict]:
     """
-    Adiciona um evento ao histórico de memória.
-    Também registra no OutcomeTracker para tracking de resultados.
+    Retorna os últimos 'n' eventos contaminados/audit-only armazenados separadamente.
+    """
+    return list(_contaminated_event_memory)[-n:]
+
+
+def adicionar_memoria_evento(evento: Dict, continuity: Optional[Any] = None):
+    """
+    Adiciona um evento ao histórico de memória separando coorte limpa e contaminada.
+    Também registra no OutcomeTracker para tracking de resultados (com quality_cohort).
     """
     if isinstance(evento, dict) and "timestamp" in evento:
-        _event_memory.append(evento)
+        cont_raw = continuity if continuity is not None else evento.get("continuity")
+        is_contaminated = False
+        if cont_raw is not None:
+            from common.continuity_quality import ContinuityQuality
 
-        # Registrar sinal para tracking de outcome
+            cq = (
+                cont_raw
+                if isinstance(cont_raw, ContinuityQuality)
+                else ContinuityQuality.from_dict(cont_raw)
+            )
+            is_contaminated = not cq.decision_eligible or cq.quality_cohort != "CLEAN"
+            if "continuity" not in evento:
+                evento = dict(evento)
+                evento["continuity"] = cq.to_dict()
+
+        if is_contaminated:
+            _contaminated_event_memory.append(evento)
+        else:
+            _event_memory.append(evento)
+
+        # Registrar sinal para tracking de outcome (preservando quality_cohort)
         tipo = evento.get("tipo_evento", "")
         if tipo in ("Absorção", "Exaustão", "AbsorÃ§Ã£o"):
             tracker = _get_outcome_tracker()

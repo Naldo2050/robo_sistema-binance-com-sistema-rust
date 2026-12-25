@@ -117,7 +117,7 @@ def _setup_sandbox(
     archive_dir.mkdir(parents=True, exist_ok=True)
     fallback_dir = tmp_path / "fallback_events"
     fallback_dir.mkdir(parents=True, exist_ok=True)
-    backup_base = tmp_path / "backups" / "reconciliation_snapshots"
+    backup_base = tmp_path / "backups"
     backup_base.mkdir(parents=True, exist_ok=True)
 
     sqlite_path = data_dir / "trading_bot.db"

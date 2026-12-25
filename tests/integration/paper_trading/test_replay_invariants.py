@@ -31,6 +31,7 @@ def generate_random_decisions(
     sl_dist=50.0,
     tp_dist=50.0,
     random_side=True,
+    n_providers=5,
 ):
     rng = random.Random(seed)
     decisions = []
@@ -59,7 +60,7 @@ def generate_random_decisions(
             cohort_id="c_integ",
             symbol="BTCUSDT",
             window_id=f"win_{i}",
-            decision_provider=f"prov_{i % 5}",
+            decision_provider=f"prov_{i % n_providers}",
             strategy_version="1.0",
             signal_timestamp=ts - 50,
             decision_timestamp=ts,
@@ -167,6 +168,7 @@ def test_placebo_random_side_converges_to_fifty_percent():
         sl_dist=100.0,
         tp_dist=100.0,
         random_side=True,
+        n_providers=50,
     )
 
     runner = ReplayRunner(decisions, tape, cost_config=zero_cost, db_path=":memory:")

@@ -37,6 +37,7 @@ class HeartbeatManager:
 
         self.last_heartbeat = time.time()
         self._running = False
+        self._stop_event = threading.Event()
         self._task: Optional[asyncio.Task] = None
         self._auto_beat_thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
@@ -64,6 +65,7 @@ class HeartbeatManager:
     async def start(self):
         """Inicia monitoramento de heartbeat em background"""
         self._running = True
+        self._stop_event.clear()
         
         # Inicia loop de monitoramento async
         self._task = asyncio.create_task(self._monitor_loop())
@@ -82,6 +84,7 @@ class HeartbeatManager:
     async def stop(self):
         """Para monitoramento"""
         self._running = False
+        self._stop_event.set()
         
         # Para thread de auto-beat
         if self._auto_beat_thread:
@@ -101,12 +104,12 @@ class HeartbeatManager:
         """Thread que faz heartbeat automaticamente"""
         while self._running:
             try:
-                time.sleep(self.auto_beat_interval)
+                self._stop_event.wait(self.auto_beat_interval)
                 if self._running:
                     self.beat()
             except Exception as e:
                 logger.error(f"Erro no auto-beat: {e}")
-                time.sleep(5)
+                self._stop_event.wait(5)
 
     async def _monitor_loop(self):
         """Loop de monitoramento de silêncio"""

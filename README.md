@@ -1,4 +1,4 @@
-# Robo Sistema Binance API
+# Robô Sistema Binance com Sistema Rust
 
 Um bot para análise de dados de mercado da Binance com suporte a análise de IA.
 
@@ -41,6 +41,36 @@ pip install openai        # Para OpenAI (opcional)
 # Dependências de desenvolvimento (tests/linters)
 pip install -r requirements-dev.txt
 ```
+
+## Processamento em Rust
+
+O `main.py` inicia o `EnhancedMarketBot`. O orquestrador recebe negociações via WebSocket, processa as janelas com o pipeline de dados e o analisador de fluxo e consulta o livro de ofertas da Binance Futures. Os resultados alimentam os eventos e a camada de IA.
+
+A extensão em `rust/` acelera os cálculos de VWAP e distância média no livro de ofertas e agrupa por preço os trades do mapa de liquidez. O Python formata os resultados em `advanced_metrics.microstructure` e `liquidity_heatmap`, respectivamente. Quando a extensão está indisponível, o bot usa as implementações Python.
+
+Após instalar as dependências Python, compile a extensão no mesmo ambiente virtual usado pelo robô. O build requer Python 3.11 ou superior e uma toolchain Rust estável disponível no `PATH`. [Instalação do Rust](https://rust-lang.org/tools/install/)
+
+No Windows, a toolchain Rust MSVC usa as ferramentas C++ do Visual Studio. Para Rust GNU, inclua no `PATH` a pasta de binários do MinGW-w64 que contém `dlltool.exe` e `as.exe`.
+
+Com o ambiente virtual em `.venv`, compile e verifique o import pelo PowerShell.
+
+```powershell
+$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
+.\.venv\Scripts\python.exe -m pip install .\rust
+.\.venv\Scripts\python.exe -c "import robo_sistema_binance_native; print(robo_sistema_binance_native.__file__)"
+```
+
+Em Linux ou macOS, ative o ambiente virtual e use `python -m pip install ./rust`. Após editar o código Rust, reinstale a extensão no mesmo ambiente. A imagem usada pelo Docker Compose já inclui a extensão ao executar `docker compose build`.
+
+### Benchmark do mapa de liquidez
+
+Com a extensão e as dependências de desenvolvimento instaladas, execute `python -m scripts.benchmarks.benchmark_market_window` a partir da raiz. O benchmark reproduz 1.500 trades sintéticos em três janelas e alterna o agrupamento Python e Rust sobre os mesmos dados. Ele mede os tempos de ingestão, do agrupamento, do livro de ofertas e do processamento das janelas. Os snapshots do livro usam dados locais e o benchmark compara o conteúdo de `liquidity_heatmap` em cada janela.
+
+### Experimento local de preparação dos sinais
+
+No checkout de teste, defina `WINDOW_SHARE_SIGNAL_DATA=1` para reaproveitar a preparação da janela entre os detectores de absorção e exaustão. O perfil dinâmico é reaproveitado após um cálculo bem-sucedido com os mesmos arrays, símbolo, ATR, CVD e volumes de whales. Cada detector mantém seus guards e seu tratamento de falhas.
+
+Use a opção em replay offline. Para voltar ao caminho de referência no mesmo checkout, defina `WINDOW_SHARE_SIGNAL_DATA=0` ou remova a variável do processo. O padrão é o caminho de referência.
 
 ## MarketOrchestrator
 

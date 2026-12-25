@@ -17,6 +17,9 @@ build/
 .mypy_cache/
 .ruff_cache/
 
+# Artefatos de compilação Rust
+/rust/target/
+
 # ==============================
 # Virtual Environments
 # ==============================
@@ -24,6 +27,7 @@ venv/
 env/
 ENV/
 .venv/
+.venv_old/
 .env
 .env.local
 .env.*.local

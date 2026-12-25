@@ -181,7 +181,8 @@ class HealthMonitor:
         metric_push_interval = 60  # Enviar métricas a cada 60s
 
         while not self._stop_event.is_set():
-            time.sleep(self.check_interval)
+            if self._stop_event.wait(self.check_interval):
+                break
             now = time.time()
             recovering = self.is_recovering()
             

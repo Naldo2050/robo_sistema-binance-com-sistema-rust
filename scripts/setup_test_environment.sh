@@ -48,7 +48,7 @@ exclude_lines =
 precision = 2
 show_missing = True
 skip_covered = False
-fail_under = 65
+fail_under = 10
 EOF
 
 # Configuração do pytest

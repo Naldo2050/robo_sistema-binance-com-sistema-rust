@@ -6,6 +6,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+import pandas as pd
 import pytest
 
 from market_orchestrator.windows import window_processor as wp
@@ -62,8 +63,21 @@ class HealthMonitorStub:
 class FeatureStoreStub:
     saved: List[Dict[str, Any]] = field(default_factory=list)
 
-    def save_features(self, window_id: str, features: Dict[str, Any]) -> None:
-        self.saved.append({"window_id": window_id, "features": features})
+    def save_features(
+        self,
+        window_id: str,
+        features: Dict[str, Any],
+        metadata: Optional[Dict[str, Any]] = None,
+        continuity: Any = None,
+    ) -> None:
+        self.saved.append(
+            {
+                "window_id": window_id,
+                "features": features,
+                "metadata": metadata,
+                "continuity": continuity,
+            }
+        )
 
     def close(self) -> None:
         pass
@@ -93,6 +107,7 @@ class FakePipeline:
         cross_asset_snapshot=None,
     ):
         self.data = data
+        self.df = pd.DataFrame(data)
         self.symbol = symbol
         self.time_manager = time_manager
         self.onchain_updater = onchain_updater
@@ -113,7 +128,9 @@ class FakePipeline:
     def add_context(self, **kwargs) -> None:
         self.context_added.update(kwargs)
 
-    def detect_signals(self, absorption_detector, exhaustion_detector, orderbook_data):
+    def detect_signals(
+        self, absorption_detector, exhaustion_detector, orderbook_data, *, shared_signal_window=None
+    ):
         # Não chamamos de fato os detectores nos testes
         self.last_orderbook_data = orderbook_data
         self.signals = [
@@ -215,35 +232,62 @@ class FakeBot:
 
 
 @pytest.mark.asyncio
-async def test_process_window_warmup_does_not_advance_window(monkeypatch, tm):
+async def test_process_window_warmup_processes_audit_only_and_saves_features(monkeypatch, tm):
     """
-    Quando bot.warming_up=True, process_window deve apenas
-    decrementar warmup_windows_remaining e não criar pipeline
-    nem avançar window_count.
+    No contrato de continuidade, warmup NÃO descarta a janela em silêncio:
+    processa o pipeline, salva features com decision_eligible=False e carimba
+    todos os sinais como inelegíveis (audit-only).
     """
+    from market_orchestrator.continuity import ContinuityTracker
+
     bot = FakeBot()
     bot.time_manager = tm
-    bot.window_data = [{"p": 100.0, "q": 1.0, "T": tm.now_ms()}]
-    bot.warming_up = True
-    bot.warmup_windows_remaining = bot.warmup_windows_required
+    bot.min_trades_for_pipeline = 3
+    now = tm.now_ms()
+    close_ms = now + 60_000
+    tracker = ContinuityTracker(symbol=bot.symbol, source="fut_agg", warmup_windows=3)
+    tracker.on_open(at_ms=now, first_open=True)
+    trades = [
+        {"a": 1, "f": 1, "l": 1, "p": 100.0, "q": 1.0, "T": now},
+        {"a": 2, "f": 2, "l": 2, "p": 101.0, "q": 2.0, "T": now + 1000},
+        {"a": 3, "f": 3, "l": 3, "p": 102.0, "q": 3.0, "T": close_ms - 10},
+    ]
+    for tr in trades:
+        tracker.observe_trade(tr)
+    bot.continuity_tracker = tracker
+    bot.window_data = trades
+    bot.window_end_ms = close_ms
 
-    # Se DataPipeline for chamado, queremos saber (falha)
-    def _boom(*args, **kwargs):
-        raise AssertionError("DataPipeline não deve ser chamado em warmup")
-
-    monkeypatch.setattr(wp, "DataPipeline", _boom)
-
-    # Também não deve chamar orderbook
-    def _fetch_boom(*args, **kwargs):
-        raise AssertionError("fetch_orderbook_with_retry não deve ser chamado em warmup")
-
-    monkeypatch.setattr(wp, "fetch_orderbook_with_retry", _fetch_boom)
+    monkeypatch.setattr(wp, "DataPipeline", FakePipeline)
+    monkeypatch.setattr(
+        wp,
+        "fetch_orderbook_with_retry",
+        lambda *a, **k: {"is_valid": True, "orderbook_data": {}, "data_quality": {"data_source": "live"}},
+    )
+    monkeypatch.setattr(
+        wp,
+        "create_absorption_event",
+        lambda *a, **k: {"tipo_evento": "ABS", "resultado_da_batalha": "ABS_TEST"},
+    )
+    monkeypatch.setattr(
+        wp,
+        "create_exhaustion_event",
+        lambda *a, **k: None,
+    )
 
     wp.process_window(bot)
 
-    assert bot.window_count == 0
-    assert bot.warming_up is True  # ainda em aquecimento (faltam janelas)
+    assert bot.window_count == 1
     assert bot.window_data == []
+    assert tracker.snapshot()["warmup_remaining"] == 2
+    assert len(bot.feature_store.saved) == 1
+    saved = bot.feature_store.saved[0]
+    assert saved["metadata"]["decision_eligible"] is False
+    assert "WARMUP_INICIAL" in saved["metadata"]["quality_reasons"]
+    assert bot.last_process_signals_args is not None
+    for sig in bot.last_process_signals_args["signals"]:
+        assert sig["decision_eligible"] is False
+        assert "WARMUP_INICIAL" in sig["continuity"]["quality_reasons"]
 
 
 def test_process_window_insufficient_trades_no_buffer(monkeypatch, tm):

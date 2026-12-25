@@ -588,11 +588,54 @@ def test_cancellation_before_publish_does_not_pollute_sent_triggers(monkeypatch)
     now_dt = datetime.datetime.now(datetime.timezone.utc)
     bot.time_manager.from_timestamp_ms.return_value = now_dt
 
+    from common.continuity_quality import STATUS_FULL, stamp_window_quality
+
+    close_ms = 1700000000000
+    seg_id = f"BTCUSDT:fut_agg:e000001:{close_ms - 180_000}"
+    eligible_continuity = stamp_window_quality(
+        connection_epoch=1,
+        segment_id=seg_id,
+        window_uid=f"{seg_id}:w{close_ms}",
+        window_start_ms=close_ms - 60_000,
+        window_end_ms=close_ms,
+        closed_at_ms=close_ms,
+        status=STATUS_FULL,
+        quality_known=True,
+        quality_reasons=[],
+        coverage={
+            "observed_trade_count": 10,
+            "observed_agg_id_count": 10,
+            "first_trade_id": 1,
+            "last_trade_id": 10,
+            "first_trade_ts": close_ms - 59_000,
+            "last_trade_ts": close_ms - 10,
+        },
+        flow_checkpoint={
+            "checkpoint_version": 1,
+            "checkpoint_source": "close",
+            "checkpoint_ms": close_ms,
+            "connection_epoch": 1,
+            "segment_id": seg_id,
+            "cvd_total": 10.0,
+            "cvd_since_segment_start": 10.0,
+            "cvd_total_crosses_gap": False,
+            "cvd_segment_crosses_gap": False,
+            "cvd_reset_in_segment": False,
+            "flow_window_integrity": {
+                "1m": {"status": "FULL"},
+                "5m": {"status": "FULL"},
+                "15m": {"status": "FULL"},
+            },
+        },
+        no_gap=True,
+    ).to_dict()
+
     signal = {
         "tipo_evento": "ANALYSIS_TRIGGER",
         "features_window_id": "WINDOW_100",
-        "epoch_ms": 1700000000000,
+        "epoch_ms": close_ms,
         "timestamp_utc": "2026-10-04T00:00:00Z",
+        "continuity": eligible_continuity,
     }
     trigger_key = ("ANALYSIS_TRIGGER", "WINDOW_100")
 

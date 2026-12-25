@@ -138,7 +138,7 @@ def test_e01_financial_pipeline_nominal_four_producers(tmp_path: Path):
 # ==============================================================================
 # E02: E2E CONTINGÊNCIA SQLITE DOWN -> FALLBACK -> RECONCILER
 # ==============================================================================
-def test_e02_financial_pipeline_sqlite_down_fallback_and_reconciliation(tmp_path: Path):
+def test_e02_financial_pipeline_sqlite_down_fallback_and_reconciliation(tmp_path: Path, request):
     """E02: Falha operacional no SQLite desvia válidos para fallback e quarentena os inválidos; reconciliação esvazia fila."""
     db_path = tmp_path / "trading_bot.db"
     jsonl_path = tmp_path / "eventos_fluxo.jsonl"
@@ -150,6 +150,7 @@ def test_e02_financial_pipeline_sqlite_down_fallback_and_reconciliation(tmp_path
     quarantine = FinancialQuarantine(quarantine_dir=quarantine_dir)
     store = EventStore(db_path=str(db_path), quarantine=quarantine)
     saver = EventSaver(quarantine=quarantine)
+    request.addfinalizer(lambda: saver.stop(timeout=1.0))
     saver.history_file = jsonl_path
     saver.visual_log_file = tmp_path / "eventos_visuais.log"
     saver.db = store
@@ -438,7 +439,7 @@ def test_e07_g5_enospc_in_financial_quarantine_cleanup_atomic(tmp_path: Path, mo
 # ==============================================================================
 # E08: G5 — ENOSPC NO EVENT SAVER DURANTE FALLBACK/JSONL
 # ==============================================================================
-def test_e08_g5_enospc_in_event_saver_telemetry_and_critical_log(tmp_path: Path, monkeypatch):
+def test_e08_g5_enospc_in_event_saver_telemetry_and_critical_log(tmp_path: Path, monkeypatch, request):
     """E08: Falha de ENOSPC no EventSaver incrementa telemetria enospc e emite log CRITICAL."""
     db_path = tmp_path / "trading_bot.db"
     jsonl_path = tmp_path / "eventos_fluxo.jsonl"
@@ -446,6 +447,7 @@ def test_e08_g5_enospc_in_event_saver_telemetry_and_critical_log(tmp_path: Path,
 
     store = EventStore(db_path=str(db_path))
     saver = EventSaver()
+    request.addfinalizer(lambda: saver.stop(timeout=1.0))
     saver.history_file = jsonl_path
     saver.visual_log_file = tmp_path / "eventos_visuais.log"
     saver.db = store

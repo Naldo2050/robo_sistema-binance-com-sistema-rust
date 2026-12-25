@@ -354,6 +354,13 @@ async def main(data_dir: Optional[Path] = None, lock_path: Optional[Path] = None
 
     logger = logging.getLogger(__name__)
 
+    # Gate de observabilidade: registrar status das extensões nativas em Rust
+    try:
+        from common.backend_status import log_native_backend_status
+        log_native_backend_status()
+    except Exception as _e_backend_log:
+        logger.warning("Falha defensiva ao emitir log_native_backend_status: %s", _e_backend_log)
+
     # HeartbeatManager "main": o auto-beat representa APENAS "processo vivo".
     # NAO e usado nas decisoes de health/degraded do container
     # (monitoring/pipeline_health ignora "main"); o progresso real e medido
@@ -367,6 +374,7 @@ async def main(data_dir: Optional[Path] = None, lock_path: Optional[Path] = None
     )
 
     bot = None  # ✅ Inicializa fora do try
+    health_http_server = None
 
     # Gate G4-D B2/B3-A / Gate G4-D B3-B2-A: Startup Fail-Closed, Anti-Bypass e Integridade Prévia
     from common.runtime_lock import (
@@ -438,8 +446,8 @@ async def main(data_dir: Optional[Path] = None, lock_path: Optional[Path] = None
 
             # Porta configurável via env var (default 8000)
             prometheus_port = int(os.getenv("PROMETHEUS_PORT", "8000"))
-            serve_metrics_and_health(prometheus_port)
-            logging.info(f"📊 Servidor HTTP iniciado na porta {prometheus_port} (/metrics e /health)")
+            health_http_server = serve_metrics_and_health(prometheus_port)
+            logging.info(f"📊 Servidor HTTP iniciado em {health_http_server.server_address[0]}:{prometheus_port} (/metrics e /health)")
         except ImportError:
             logging.warning("⚠️ prometheus_client não disponível - métricas não serão exportadas")
         except Exception as e:
@@ -600,6 +608,15 @@ async def main(data_dir: Optional[Path] = None, lock_path: Optional[Path] = None
             try:
                 from fetchers.macro_update_service import stop_macro_service
                 await stop_macro_service()
+            except Exception:
+                pass
+            try:
+                from monitoring.pipeline_health import (
+                    stop_metrics_and_health,
+                    stop_pipeline_health,
+                )
+                stop_pipeline_health()
+                stop_metrics_and_health(health_http_server)
             except Exception:
                 pass
 

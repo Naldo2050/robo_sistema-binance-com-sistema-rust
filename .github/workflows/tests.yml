@@ -3,9 +3,7 @@
 on:
   push:
     branches:
-      - main
       - master
-      - develop
   pull_request:
     branches:
       - main
@@ -54,6 +52,7 @@ jobs:
           BINANCE_API_SECRET: "${{ github.event_name == 'push' && secrets.BINANCE_API_SECRET || '' }}"
 
       - name: Run benchmark
+        if: ${{ github.event_name != 'pull_request' || github.base_ref != 'main' }}
         run: pytest tests/benchmark/ --no-cov --timeout=60
 
       - name: Upload coverage report
@@ -61,7 +60,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: coverage-report-${{ matrix.python-version }}
-          path: htmlcov/
+          path: coverage_html/
           retention-days: 30
 
       - name: Upload coverage to Codecov

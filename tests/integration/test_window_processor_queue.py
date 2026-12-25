@@ -14,12 +14,12 @@ async def test_submit_window_processes_snapshot_in_background(monkeypatch):
     processed = []
     done = threading.Event()
 
-    def _fake_process(bot, window_data, close_ms, **kwargs):
+    def _fake_process(bot, envelope, cancel_event=None):
         processed.append(
             {
                 "bot": bot,
-                "window_data": window_data,
-                "close_ms": close_ms,
+                "envelope": envelope,
+                "cancel_event": cancel_event,
             }
         )
         done.set()
@@ -45,7 +45,10 @@ async def test_submit_window_processes_snapshot_in_background(monkeypatch):
 
     assert len(processed) == 1
     assert processed[0]["bot"] is bot
-    assert processed[0]["close_ms"] == 456
-    assert processed[0]["window_data"] == window_data
-    assert processed[0]["window_data"] is not window_data
-
+    envelope = processed[0]["envelope"]
+    assert isinstance(envelope, wp.WindowEnvelope)
+    assert envelope.close_ms == 456
+    assert envelope.trades == tuple(window_data)
+    # Cópia defensiva: o envelope não compartilha a lista mutável de entrada.
+    assert envelope.trades is not window_data
+    assert processed[0]["cancel_event"] is not None

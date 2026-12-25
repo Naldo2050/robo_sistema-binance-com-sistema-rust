@@ -34,6 +34,9 @@ VALID_SIGNAL_OBSERVATION_STATUSES = {
     "DECISION_CREATED",
     "SKIPPED_NON_DIRECTIONAL",
     "INVALID_SIGNAL",
+    "SKIPPED_WARMUP",
+    "SKIPPED_CONTAMINATED",
+    "SKIPPED_QUALITY_UNKNOWN",
 }
 VALID_RISK_STATUSES = {"APPROVED", "REJECTED", "ERROR"}
 VALID_COHORT_EVENT_TYPES = {
@@ -137,6 +140,11 @@ CREATE TABLE IF NOT EXISTS orders (
     take_profit REAL,
     funding_rate_at_decision REAL,
     funding_rate_source TEXT,
+    window_uid TEXT,
+    connection_epoch INTEGER,
+    segment_id TEXT,
+    quality_json TEXT,
+    decision_eligible INTEGER,
     context_json TEXT
 );
 
@@ -156,7 +164,9 @@ CREATE TABLE IF NOT EXISTS fills (
     trade_id_used TEXT,
     fee_usdt REAL NOT NULL,
     decision_to_fill_ms INTEGER NOT NULL,
-    available_to_fill_ms INTEGER NOT NULL
+    available_to_fill_ms INTEGER NOT NULL,
+    window_uid TEXT,
+    quality_cohort TEXT NOT NULL DEFAULT 'UNKNOWN'
 );
 
 CREATE TABLE IF NOT EXISTS positions (
@@ -186,6 +196,14 @@ CREATE TABLE IF NOT EXISTS positions (
     ticks_processed INTEGER NOT NULL,
     last_tick_ts_ms INTEGER NOT NULL,
     data_gap INTEGER NOT NULL,
+    connection_epoch INTEGER,
+    segment_id TEXT,
+    window_uid TEXT,
+    entry_quality_json TEXT,
+    quality_cohort TEXT NOT NULL DEFAULT 'UNKNOWN',
+    quality_reasons_json TEXT,
+    data_gap_reasons_json TEXT,
+    crossed_incident_ids_json TEXT,
     context_json TEXT,
     is_open INTEGER NOT NULL DEFAULT 1
 );
@@ -223,6 +241,14 @@ CREATE TABLE IF NOT EXISTS closed_trades (
     mae_bps REAL NOT NULL,
     mfe_bps REAL NOT NULL,
     ticks_count INTEGER NOT NULL,
+    quality_cohort TEXT NOT NULL DEFAULT 'CONTAMINATED',
+    contamination_class_json TEXT,
+    crossed_incident_ids_json TEXT,
+    data_gap_reasons_json TEXT,
+    entry_connection_epoch INTEGER,
+    exit_connection_epoch INTEGER,
+    entry_window_uid TEXT,
+    exit_window_uid TEXT,
     context_json TEXT
 );
 
@@ -255,6 +281,12 @@ CREATE TABLE IF NOT EXISTS signal_observations (
     source_side TEXT NOT NULL,
     status TEXT NOT NULL,
     reason TEXT,
+    quality_status TEXT,
+    quality_reasons_json TEXT,
+    decision_eligible INTEGER,
+    window_uid TEXT,
+    connection_epoch INTEGER,
+    segment_id TEXT,
     context_json TEXT,
     created_at_ms INTEGER NOT NULL
 );
@@ -317,6 +349,80 @@ CREATE INDEX IF NOT EXISTS idx_pred_outcomes_decision ON prediction_outcomes(dec
 CREATE INDEX IF NOT EXISTS idx_pred_outcomes_result ON prediction_outcomes(result);
 CREATE INDEX IF NOT EXISTS idx_closed_trades_ts ON closed_trades(closed_ts_ms);
 CREATE INDEX IF NOT EXISTS idx_cohort_events_ts ON cohort_events(timestamp_ms);
+
+CREATE TABLE IF NOT EXISTS window_quality (
+    window_uid TEXT PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    close_ms INTEGER NOT NULL,
+    open_ms INTEGER NOT NULL,
+    connection_epoch INTEGER NOT NULL,
+    segment_id TEXT,
+    status TEXT NOT NULL,
+    quality_known INTEGER NOT NULL,
+    quality_reasons_json TEXT NOT NULL,
+    decision_eligible INTEGER NOT NULL,
+    warmup_json TEXT,
+    partial_json TEXT,
+    gap_json TEXT,
+    coverage_json TEXT,
+    flow_checkpoint_json TEXT,
+    quality_cohort TEXT NOT NULL,
+    contamination_class_json TEXT,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS continuity_incidents (
+    incident_id TEXT PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    source TEXT NOT NULL,
+    status TEXT NOT NULL,
+    gap_start_ms INTEGER NOT NULL,
+    gap_end_ms INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    agg_id_gap_count INTEGER,
+    trade_seq_gap_count INTEGER,
+    first_missing_agg_id INTEGER,
+    last_missing_agg_id INTEGER,
+    first_missing_trade_seq INTEGER,
+    last_missing_trade_seq INTEGER,
+    detected_by_json TEXT,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS window_drops (
+    drop_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    window_uid TEXT,
+    reason TEXT NOT NULL,
+    trade_count INTEGER NOT NULL,
+    first_ts INTEGER,
+    last_ts INTEGER,
+    connection_epoch INTEGER,
+    segment_id TEXT,
+    status TEXT,
+    quality_reasons_json TEXT,
+    decision_eligible INTEGER,
+    quality_json TEXT,
+    dropped_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS shutdown_summary (
+    summary_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    symbol TEXT NOT NULL,
+    clean_stop INTEGER NOT NULL,
+    stop_reason TEXT NOT NULL,
+    final_partial_submitted INTEGER NOT NULL,
+    coverage_end_ms INTEGER,
+    last_window_uid TEXT,
+    pending_windows INTEGER NOT NULL,
+    open_incident_ids_json TEXT,
+    warmup_active INTEGER NOT NULL,
+    queue_drained INTEGER NOT NULL,
+    event_saver_incomplete INTEGER NOT NULL,
+    summary_json TEXT,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_window_quality_close ON window_quality(close_ms);
 """
 
 
@@ -326,6 +432,7 @@ class PaperLedger:
     """
 
     def __init__(self, db_path: str = "dados/paper_trading.db", read_only: bool = False) -> None:
+        db_path = str(db_path)
         self.db_path = db_path
         self.read_only = read_only
         self._is_memory = (db_path == ":memory:" or "mode=memory" in db_path)
@@ -386,6 +493,61 @@ class PaperLedger:
     def _init_schema(self) -> None:
         with self._conn:
             self._conn.executescript(SCHEMA_SQL)
+            # Migração aditiva idempotente para bancos já existentes: nunca reescreve
+            # dados antigos e nunca os rotula CLEAN automaticamente.
+            migrations = {
+                "orders": (
+                    ("window_uid", "TEXT"),
+                    ("connection_epoch", "INTEGER"),
+                    ("segment_id", "TEXT"),
+                    ("quality_json", "TEXT"),
+                    ("decision_eligible", "INTEGER"),
+                ),
+                "fills": (
+                    ("window_uid", "TEXT"),
+                    ("quality_cohort", "TEXT NOT NULL DEFAULT 'UNKNOWN'"),
+                ),
+                "positions": (
+                    ("connection_epoch", "INTEGER"),
+                    ("segment_id", "TEXT"),
+                    ("window_uid", "TEXT"),
+                    ("entry_quality_json", "TEXT"),
+                    ("quality_cohort", "TEXT NOT NULL DEFAULT 'UNKNOWN'"),
+                    ("quality_reasons_json", "TEXT"),
+                    ("data_gap_reasons_json", "TEXT"),
+                    ("crossed_incident_ids_json", "TEXT"),
+                ),
+                "closed_trades": (
+                    ("quality_cohort", "TEXT NOT NULL DEFAULT 'CONTAMINATED'"),
+                    ("contamination_class_json", "TEXT"),
+                    ("crossed_incident_ids_json", "TEXT"),
+                    ("data_gap_reasons_json", "TEXT"),
+                    ("entry_connection_epoch", "INTEGER"),
+                    ("exit_connection_epoch", "INTEGER"),
+                    ("entry_window_uid", "TEXT"),
+                    ("exit_window_uid", "TEXT"),
+                ),
+                "signal_observations": (
+                    ("quality_status", "TEXT"),
+                    ("quality_reasons_json", "TEXT"),
+                    ("decision_eligible", "INTEGER"),
+                    ("window_uid", "TEXT"),
+                    ("connection_epoch", "INTEGER"),
+                    ("segment_id", "TEXT"),
+                ),
+            }
+            for table, cols_spec in migrations.items():
+                existing = {
+                    row["name"]
+                    for row in self._conn.execute(
+                        f"PRAGMA table_info({table})"
+                    ).fetchall()
+                }
+                for column, ddl in cols_spec:
+                    if column not in existing:
+                        self._conn.execute(
+                            f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"
+                        )
 
     def _writer_loop(self) -> None:
         while not self._stop_event.is_set() or not self._queue.empty():
@@ -426,6 +588,14 @@ class PaperLedger:
                     self._write_cohort_event(payload)
                 elif action == "RECORD_PREDICTION_OUTCOME":
                     self._write_prediction_outcome(payload)
+                elif action == "RECORD_WINDOW_QUALITY":
+                    self._write_window_quality(payload)
+                elif action == "RECORD_CONTINUITY_INCIDENT":
+                    self._write_continuity_incident(payload)
+                elif action == "RECORD_WINDOW_DROP":
+                    self._write_window_drop(payload)
+                elif action == "RECORD_SHUTDOWN_SUMMARY":
+                    self._write_shutdown_summary(payload)
                 self._conn.commit()
             except Exception as exc:
                 try:
@@ -529,6 +699,8 @@ class PaperLedger:
         )
 
     def _write_order(self, order: PaperOrder) -> None:
+        elig = getattr(order, "decision_eligible", None)
+        elig_int = (1 if elig else 0) if isinstance(elig, bool) else None
         self._conn.execute(
             """
             INSERT OR REPLACE INTO orders (
@@ -536,8 +708,9 @@ class PaperLedger:
                 side, reference_price, notional_usdt, signal_timestamp,
                 decision_timestamp, available_at, expires_at, horizon_s,
                 stop_loss, take_profit, funding_rate_at_decision,
-                funding_rate_source, context_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                funding_rate_source, window_uid, connection_epoch, segment_id,
+                quality_json, decision_eligible, context_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 order.order_id,
@@ -557,6 +730,11 @@ class PaperLedger:
                 order.take_profit,
                 order.funding_rate_at_decision,
                 order.funding_rate_source,
+                getattr(order, "window_uid", None),
+                getattr(order, "connection_epoch", None),
+                getattr(order, "segment_id", None),
+                json_dumps_safe(getattr(order, "quality", None)) if getattr(order, "quality", None) is not None else None,
+                elig_int,
                 json_dumps_safe(order.context),
             ),
         )
@@ -568,8 +746,8 @@ class PaperLedger:
                 fill_id, order_id, decision_id, cohort_id, symbol,
                 side, fill_price, raw_price, slippage_bps, quantity,
                 notional_usdt, fill_timestamp, trade_id_used, fee_usdt,
-                decision_to_fill_ms, available_to_fill_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                decision_to_fill_ms, available_to_fill_ms, window_uid, quality_cohort
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 fill.fill_id,
@@ -588,10 +766,14 @@ class PaperLedger:
                 fill.fee_usdt,
                 fill.decision_to_fill_ms,
                 fill.available_to_fill_ms,
+                getattr(fill, "window_uid", None),
+                getattr(fill, "quality_cohort", "UNKNOWN") or "UNKNOWN",
             ),
         )
 
     def _write_position(self, position: PaperPosition) -> None:
+        eq = getattr(position, "entry_quality", None)
+        q_reasons = eq.get("quality_reasons", []) if isinstance(eq, dict) else []
         self._conn.execute(
             """
             INSERT OR REPLACE INTO positions (
@@ -601,8 +783,11 @@ class PaperLedger:
                 decision_timestamp, available_at, stop_loss, take_profit,
                 funding_rate_at_decision, funding_rate_source,
                 entry_fee_usdt, entry_slippage_usdt, mae_bps, mfe_bps,
-                ticks_processed, last_tick_ts_ms, data_gap, context_json, is_open
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                ticks_processed, last_tick_ts_ms, data_gap, connection_epoch,
+                segment_id, window_uid, entry_quality_json, quality_cohort,
+                quality_reasons_json, data_gap_reasons_json, crossed_incident_ids_json,
+                context_json, is_open
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
             """,
             (
                 position.position_id,
@@ -631,6 +816,14 @@ class PaperLedger:
                 position.ticks_processed,
                 position.last_tick_ts_ms,
                 1 if position.data_gap else 0,
+                getattr(position, "entry_connection_epoch", None),
+                getattr(position, "entry_segment_id", None),
+                getattr(position, "entry_window_uid", None),
+                json_dumps_safe(eq) if eq is not None else None,
+                getattr(position, "quality_cohort", "UNKNOWN") or "UNKNOWN",
+                json_dumps_safe(list(q_reasons)),
+                json_dumps_safe(list(getattr(position, "data_gap_reasons", ()) or ())),
+                json_dumps_safe(list(getattr(position, "crossed_incident_ids", ()) or ())),
                 json_dumps_safe(position.context),
             ),
         )
@@ -655,8 +848,11 @@ class PaperLedger:
                 prediction_direction_correct, trade_win, gross_pnl_bps, net_pnl_bps,
                 fees_bps, slippage_bps, funding_bps, gross_pnl_usdt, fees_usdt,
                 slippage_usdt, funding_usdt, net_pnl_usdt, pnl_R, costs_complete,
-                data_gap, mae_bps, mfe_bps, ticks_count, context_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                data_gap, mae_bps, mfe_bps, ticks_count, quality_cohort,
+                contamination_class_json, crossed_incident_ids_json,
+                data_gap_reasons_json, entry_connection_epoch, exit_connection_epoch,
+                entry_window_uid, exit_window_uid, context_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 trade.trade_id,
@@ -691,6 +887,14 @@ class PaperLedger:
                 trade.mae_bps,
                 trade.mfe_bps,
                 trade.ticks_count,
+                getattr(trade, "quality_cohort", "CONTAMINATED"),
+                json_dumps_safe(list(getattr(trade, "contamination_class", ()) or ())),
+                json_dumps_safe(list(getattr(trade, "crossed_incident_ids", ()) or ())),
+                json_dumps_safe(list(getattr(trade, "data_gap_reasons", ()) or ())),
+                getattr(trade, "entry_connection_epoch", None),
+                getattr(trade, "exit_connection_epoch", None),
+                getattr(trade, "entry_window_uid", None),
+                getattr(trade, "exit_window_uid", None),
                 json_dumps_safe(trade.context),
             ),
         )
@@ -729,12 +933,18 @@ class PaperLedger:
         )
 
     def _write_signal_observation(self, payload: Dict[str, Any]) -> None:
+        ctx = payload.get("context", {}) if isinstance(payload.get("context"), dict) else {}
+        elig = ctx.get("decision_eligible")
+        elig_int = (1 if elig else 0) if isinstance(elig, bool) else None
+        q_reasons = ctx.get("quality_reasons")
         self._conn.execute(
             """
             INSERT OR REPLACE INTO signal_observations (
                 observation_id, cohort_id, symbol, source_window_id, source_event_key,
-                signal_timestamp, source_side, status, reason, context_json, created_at_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                signal_timestamp, source_side, status, reason, quality_status,
+                quality_reasons_json, decision_eligible, window_uid, connection_epoch,
+                segment_id, context_json, created_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 payload["observation_id"],
@@ -746,8 +956,143 @@ class PaperLedger:
                 payload["source_side"],
                 payload["status"],
                 payload.get("reason"),
-                json_dumps_safe(payload.get("context", {})),
+                ctx.get("quality_status"),
+                json_dumps_safe(q_reasons) if q_reasons is not None else None,
+                elig_int,
+                ctx.get("window_uid"),
+                ctx.get("connection_epoch"),
+                ctx.get("segment_id"),
+                json_dumps_safe(ctx),
                 payload["created_at_ms"],
+            ),
+        )
+
+    def _write_window_quality(self, payload: Dict[str, Any]) -> None:
+        wuid = payload.get("window_uid") or f"unknown:{payload.get('window_end_ms')}:{payload.get('connection_epoch')}"
+        seg = str(payload.get("segment_id") or "")
+        sym = str(payload.get("symbol") or (seg.split(":")[0] if ":" in seg else "BTCUSDT"))
+        close_ms = int(payload.get("window_end_ms") or payload.get("close_ms") or 0)
+        open_ms = int(payload.get("window_start_ms") or payload.get("open_ms") or max(0, close_ms - 60_000))
+        self._conn.execute(
+            """
+            INSERT OR REPLACE INTO window_quality (
+                window_uid, symbol, close_ms, open_ms, connection_epoch, segment_id,
+                status, quality_known, quality_reasons_json, decision_eligible,
+                warmup_json, partial_json, gap_json, coverage_json, flow_checkpoint_json,
+                quality_cohort, contamination_class_json, created_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(wuid),
+                sym,
+                close_ms,
+                open_ms,
+                int(payload.get("connection_epoch") or 0),
+                payload.get("segment_id"),
+                str(payload.get("status") or "UNKNOWN"),
+                1 if payload.get("quality_known") else 0,
+                json_dumps_safe(list(payload.get("quality_reasons") or [])),
+                1 if payload.get("decision_eligible") else 0,
+                json_dumps_safe(payload.get("warmup")) if payload.get("warmup") is not None else None,
+                json_dumps_safe(payload.get("partial")) if payload.get("partial") is not None else None,
+                json_dumps_safe(payload.get("gap")) if payload.get("gap") is not None else None,
+                json_dumps_safe(payload.get("coverage") or {}),
+                json_dumps_safe(payload.get("flow_checkpoint")) if payload.get("flow_checkpoint") is not None else None,
+                str(payload.get("quality_cohort") or "CONTAMINATED"),
+                json_dumps_safe(list(payload.get("contamination_class") or [])),
+                int(payload.get("closed_at_ms") or close_ms),
+            ),
+        )
+
+    def _write_continuity_incident(self, payload: Dict[str, Any]) -> None:
+        inc_id = str(payload.get("incident_id") or "")
+        if not inc_id:
+            return
+        parts = inc_id.split(":")
+        sym = str(payload.get("symbol") or (parts[1] if len(parts) > 2 else "BTCUSDT"))
+        src = str(payload.get("source") or (parts[2] if len(parts) > 3 else "fut_agg"))
+        end_ms = int(payload.get("gap_end_ms") or 0)
+        start_ms = int(payload.get("gap_start_ms") or 0)
+        self._conn.execute(
+            """
+            INSERT OR REPLACE INTO continuity_incidents (
+                incident_id, symbol, source, status, gap_start_ms, gap_end_ms,
+                duration_ms, agg_id_gap_count, trade_seq_gap_count,
+                first_missing_agg_id, last_missing_agg_id,
+                first_missing_trade_seq, last_missing_trade_seq,
+                detected_by_json, created_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                inc_id,
+                sym,
+                src,
+                str(payload.get("status") or "OPEN"),
+                start_ms,
+                end_ms,
+                int(payload.get("duration_ms") or max(0, end_ms - start_ms)),
+                payload.get("agg_id_gap_count"),
+                payload.get("trade_seq_gap_count"),
+                payload.get("first_missing_agg_id"),
+                payload.get("last_missing_agg_id"),
+                payload.get("first_missing_trade_seq"),
+                payload.get("last_missing_trade_seq"),
+                json_dumps_safe(list(payload.get("detected_by") or [])),
+                end_ms,
+            ),
+        )
+
+    def _write_window_drop(self, payload: Dict[str, Any]) -> None:
+        elig = payload.get("decision_eligible")
+        elig_int = (1 if elig else 0) if isinstance(elig, bool) else 0
+        self._conn.execute(
+            """
+            INSERT INTO window_drops (
+                window_uid, reason, trade_count, first_ts, last_ts,
+                connection_epoch, segment_id, status, quality_reasons_json,
+                decision_eligible, quality_json, dropped_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                payload.get("window_uid"),
+                str(payload.get("reason") or "QUEUE_FULL"),
+                int(payload.get("trade_count") or 0),
+                payload.get("first_ts"),
+                payload.get("last_ts"),
+                payload.get("connection_epoch"),
+                payload.get("segment_id"),
+                payload.get("status"),
+                json_dumps_safe(list(payload.get("quality_reasons") or [])),
+                elig_int,
+                json_dumps_safe(payload.get("quality_json")) if payload.get("quality_json") is not None else None,
+                int(payload.get("dropped_at_ms") or payload.get("last_ts") or 0),
+            ),
+        )
+
+    def _write_shutdown_summary(self, payload: Dict[str, Any]) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO shutdown_summary (
+                symbol, clean_stop, stop_reason, final_partial_submitted,
+                coverage_end_ms, last_window_uid, pending_windows,
+                open_incident_ids_json, warmup_active, queue_drained,
+                event_saver_incomplete, summary_json, created_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(payload.get("symbol") or "BTCUSDT"),
+                1 if payload.get("clean_stop") else 0,
+                str(payload.get("stop_reason") or "UNKNOWN"),
+                1 if payload.get("final_partial_submitted") else 0,
+                payload.get("coverage_end_ms"),
+                payload.get("last_window_uid"),
+                int(payload.get("pending_windows") or 0),
+                json_dumps_safe(list(payload.get("open_incident_ids") or [])),
+                1 if payload.get("warmup_active") else 0,
+                1 if payload.get("queue_drained") else 0,
+                1 if payload.get("event_saver_incomplete") else 0,
+                json_dumps_safe(payload),
+                int(payload.get("coverage_end_ms") or 0),
             ),
         )
 
@@ -963,6 +1308,108 @@ class PaperLedger:
         self._queue.put(("RECORD_FUNDING", {"cohort_id": cohort_id, "symbol": symbol, "timestamp_ms": timestamp_ms, "funding_rate": funding_rate, "notional_usdt": notional_usdt, "amount_usdt": amount_usdt, "side": side}, None))
         return True
 
+    def record_window_quality(self, payload: Dict[str, Any]) -> bool:
+        with self._lock:
+            if self._has_error or self.read_only:
+                return False
+        self._queue.put(("RECORD_WINDOW_QUALITY", dict(payload), None))
+        return True
+
+    def record_continuity_incident(self, payload: Dict[str, Any]) -> bool:
+        with self._lock:
+            if self._has_error or self.read_only:
+                return False
+        self._queue.put(("RECORD_CONTINUITY_INCIDENT", dict(payload), None))
+        return True
+
+    def record_window_drop(self, payload: Dict[str, Any]) -> bool:
+        with self._lock:
+            if self._has_error or self.read_only:
+                return False
+        self._queue.put(("RECORD_WINDOW_DROP", dict(payload), None))
+        return True
+
+    def record_shutdown_summary(self, payload: Dict[str, Any]) -> bool:
+        with self._lock:
+            if self._has_error or self.read_only:
+                return False
+        self._queue.put(("RECORD_SHUTDOWN_SUMMARY", dict(payload), None))
+        return True
+
+    def get_window_qualities(self) -> List[Dict[str, Any]]:
+        self.flush()
+        cur = self._conn.cursor()
+        try:
+            cur.execute("SELECT * FROM window_quality ORDER BY close_ms ASC, rowid ASC")
+            rows = cur.fetchall()
+        except sqlite3.OperationalError:
+            return []
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["quality_known"] = bool(d.get("quality_known"))
+            d["decision_eligible"] = bool(d.get("decision_eligible"))
+            d["quality_reasons"] = json.loads(d["quality_reasons_json"]) if d.get("quality_reasons_json") else []
+            d["warmup"] = json.loads(d["warmup_json"]) if d.get("warmup_json") else None
+            d["partial"] = json.loads(d["partial_json"]) if d.get("partial_json") else None
+            d["gap"] = json.loads(d["gap_json"]) if d.get("gap_json") else None
+            d["coverage"] = json.loads(d["coverage_json"]) if d.get("coverage_json") else {}
+            d["flow_checkpoint"] = json.loads(d["flow_checkpoint_json"]) if d.get("flow_checkpoint_json") else None
+            d["contamination_class"] = json.loads(d["contamination_class_json"]) if d.get("contamination_class_json") else []
+            out.append(d)
+        return out
+
+    def get_continuity_incidents(self) -> List[Dict[str, Any]]:
+        self.flush()
+        cur = self._conn.cursor()
+        try:
+            cur.execute("SELECT * FROM continuity_incidents ORDER BY gap_start_ms ASC, rowid ASC")
+            rows = cur.fetchall()
+        except sqlite3.OperationalError:
+            return []
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["detected_by"] = json.loads(d["detected_by_json"]) if d.get("detected_by_json") else []
+            out.append(d)
+        return out
+
+    def get_window_drops(self) -> List[Dict[str, Any]]:
+        self.flush()
+        cur = self._conn.cursor()
+        try:
+            cur.execute("SELECT * FROM window_drops ORDER BY drop_id ASC")
+            rows = cur.fetchall()
+        except sqlite3.OperationalError:
+            return []
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["quality_reasons"] = json.loads(d["quality_reasons_json"]) if d.get("quality_reasons_json") else []
+            d["quality"] = json.loads(d["quality_json"]) if d.get("quality_json") else None
+            out.append(d)
+        return out
+
+    def get_shutdown_summaries(self) -> List[Dict[str, Any]]:
+        self.flush()
+        cur = self._conn.cursor()
+        try:
+            cur.execute("SELECT * FROM shutdown_summary ORDER BY summary_id ASC")
+            rows = cur.fetchall()
+        except sqlite3.OperationalError:
+            return []
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["clean_stop"] = bool(d.get("clean_stop"))
+            d["final_partial_submitted"] = bool(d.get("final_partial_submitted"))
+            d["warmup_active"] = bool(d.get("warmup_active"))
+            d["queue_drained"] = bool(d.get("queue_drained"))
+            d["event_saver_incomplete"] = bool(d.get("event_saver_incomplete"))
+            d["open_incident_ids"] = json.loads(d["open_incident_ids_json"]) if d.get("open_incident_ids_json") else []
+            out.append(d)
+        return out
+
     def record_kill_switch(self, cohort_id: str, triggered_at_ms: int, reason: str, count: int) -> bool:
         with self._lock:
             if self._has_error:
@@ -1143,13 +1590,7 @@ class PaperLedger:
         cur = self._conn.cursor()
         cur.execute(
             """
-            SELECT position_id, cohort_id, decision_provider, symbol, side,
-                   entry_price, reference_price, quantity, notional_usdt, opened_ts_ms,
-                   horizon_deadline_ms, decision_id, signal_timestamp,
-                   decision_timestamp, available_at, stop_loss, take_profit,
-                   funding_rate_at_decision, funding_rate_source,
-                   entry_fee_usdt, entry_slippage_usdt, mae_bps, mfe_bps,
-                   ticks_processed, last_tick_ts_ms, data_gap, context_json
+            SELECT *
             FROM positions
             WHERE cohort_id = ? AND is_open = 1
             """,
@@ -1158,7 +1599,11 @@ class PaperLedger:
         rows = cur.fetchall()
         positions = []
         for r in rows:
+            rk = set(r.keys())
             ctx = json.loads(r["context_json"]) if r["context_json"] else {}
+            eq = json.loads(r["entry_quality_json"]) if ("entry_quality_json" in rk and r["entry_quality_json"]) else None
+            dgr = json.loads(r["data_gap_reasons_json"]) if ("data_gap_reasons_json" in rk and r["data_gap_reasons_json"]) else []
+            cid = json.loads(r["crossed_incident_ids_json"]) if ("crossed_incident_ids_json" in rk and r["crossed_incident_ids_json"]) else []
             pos = PaperPosition(
                 position_id=r["position_id"],
                 cohort_id=r["cohort_id"],
@@ -1186,10 +1631,91 @@ class PaperLedger:
                 ticks_processed=r["ticks_processed"],
                 last_tick_ts_ms=r["last_tick_ts_ms"],
                 data_gap=bool(r["data_gap"]),
+                quality_cohort=(r["quality_cohort"] if "quality_cohort" in rk and r["quality_cohort"] else "UNKNOWN"),
+                crossed_incident_ids=list(cid) if isinstance(cid, list) else [],
+                data_gap_reasons=list(dgr) if isinstance(dgr, list) else [],
+                entry_window_uid=(r["window_uid"] if "window_uid" in rk else None),
+                entry_connection_epoch=(r["connection_epoch"] if "connection_epoch" in rk else None),
+                entry_segment_id=(r["segment_id"] if "segment_id" in rk else None),
+                entry_quality=eq if isinstance(eq, dict) else None,
                 context=ctx,
             )
             positions.append(pos)
         return positions
+
+    @staticmethod
+    def _row_to_closed_trade(r: sqlite3.Row) -> ClosedTrade:
+        rk = set(r.keys())
+        ctx = json.loads(r["context_json"]) if r["context_json"] else {}
+        tw = bool(r["trade_win"]) if r["trade_win"] is not None else None
+        dir_prof = bool(r["trade_direction_profitable"]) if r["trade_direction_profitable"] is not None else None
+        pred_corr = bool(r["prediction_direction_correct"]) if r["prediction_direction_correct"] is not None else None
+        q_cohort = (
+            str(r["quality_cohort"])
+            if "quality_cohort" in rk and r["quality_cohort"]
+            else "CONTAMINATED"
+        )
+        if bool(r["data_gap"]) and q_cohort == "CLEAN":
+            q_cohort = "CONTAMINATED"
+        cont_cls = (
+            tuple(json.loads(r["contamination_class_json"]))
+            if "contamination_class_json" in rk and r["contamination_class_json"]
+            else ()
+        )
+        crossed = (
+            tuple(json.loads(r["crossed_incident_ids_json"]))
+            if "crossed_incident_ids_json" in rk and r["crossed_incident_ids_json"]
+            else ()
+        )
+        dgr = (
+            tuple(json.loads(r["data_gap_reasons_json"]))
+            if "data_gap_reasons_json" in rk and r["data_gap_reasons_json"]
+            else ()
+        )
+        return ClosedTrade(
+            trade_id=r["trade_id"],
+            decision_id=r["decision_id"],
+            cohort_id=r["cohort_id"],
+            decision_provider=r["decision_provider"],
+            symbol=r["symbol"],
+            side=r["side"],
+            entry_price=r["entry_price"],
+            exit_price=r["exit_price"],
+            quantity=r["quantity"],
+            notional_usdt=r["notional_usdt"],
+            opened_ts_ms=r["opened_ts_ms"],
+            closed_ts_ms=r["closed_ts_ms"],
+            exit_reason=r["exit_reason"],
+            trade_direction_profitable=dir_prof,
+            prediction_direction_correct=pred_corr,
+            trade_win=tw,
+            gross_pnl_bps=r["gross_pnl_bps"],
+            net_pnl_bps=r["net_pnl_bps"],
+            fees_bps=r["fees_bps"],
+            slippage_bps=r["slippage_bps"],
+            funding_bps=r["funding_bps"],
+            gross_pnl_usdt=r["gross_pnl_usdt"],
+            fees_usdt=r["fees_usdt"],
+            slippage_usdt=r["slippage_usdt"],
+            funding_usdt=r["funding_usdt"],
+            net_pnl_usdt=r["net_pnl_usdt"],
+            pnl_R=r["pnl_R"],
+            costs_complete=bool(r["costs_complete"]),
+            data_gap=bool(r["data_gap"]),
+            mae_bps=r["mae_bps"],
+            mfe_bps=r["mfe_bps"],
+            ticks_count=r["ticks_count"],
+            direction_correct=dir_prof,
+            quality_cohort=q_cohort,
+            contamination_class=cont_cls,
+            crossed_incident_ids=crossed,
+            data_gap_reasons=dgr,
+            entry_connection_epoch=(r["entry_connection_epoch"] if "entry_connection_epoch" in rk else None),
+            exit_connection_epoch=(r["exit_connection_epoch"] if "exit_connection_epoch" in rk else None),
+            entry_window_uid=(r["entry_window_uid"] if "entry_window_uid" in rk else None),
+            exit_window_uid=(r["exit_window_uid"] if "exit_window_uid" in rk else None),
+            context=ctx,
+        )
 
     def get_closed_trades(self, cohort_id: Optional[str] = None) -> List[ClosedTrade]:
         """Synchronously fetch closed trades from the ledger."""
@@ -1200,58 +1726,7 @@ class PaperLedger:
         else:
             cur.execute("SELECT * FROM closed_trades")
         rows = cur.fetchall()
-
-        trades = []
-        for r in rows:
-            ctx = json.loads(r["context_json"]) if r["context_json"] else {}
-            tw = None
-            if r["trade_win"] is not None:
-                tw = bool(r["trade_win"])
-            dir_prof = None
-            if r["trade_direction_profitable"] is not None:
-                dir_prof = bool(r["trade_direction_profitable"])
-            pred_corr = None
-            if r["prediction_direction_correct"] is not None:
-                pred_corr = bool(r["prediction_direction_correct"])
-
-            tr = ClosedTrade(
-                trade_id=r["trade_id"],
-                decision_id=r["decision_id"],
-                cohort_id=r["cohort_id"],
-                decision_provider=r["decision_provider"],
-                symbol=r["symbol"],
-                side=r["side"],
-                entry_price=r["entry_price"],
-                exit_price=r["exit_price"],
-                quantity=r["quantity"],
-                notional_usdt=r["notional_usdt"],
-                opened_ts_ms=r["opened_ts_ms"],
-                closed_ts_ms=r["closed_ts_ms"],
-                exit_reason=r["exit_reason"],
-                trade_direction_profitable=dir_prof,
-                prediction_direction_correct=pred_corr,
-                trade_win=tw,
-                gross_pnl_bps=r["gross_pnl_bps"],
-                net_pnl_bps=r["net_pnl_bps"],
-                fees_bps=r["fees_bps"],
-                slippage_bps=r["slippage_bps"],
-                funding_bps=r["funding_bps"],
-                gross_pnl_usdt=r["gross_pnl_usdt"],
-                fees_usdt=r["fees_usdt"],
-                slippage_usdt=r["slippage_usdt"],
-                funding_usdt=r["funding_usdt"],
-                net_pnl_usdt=r["net_pnl_usdt"],
-                pnl_R=r["pnl_R"],
-                costs_complete=bool(r["costs_complete"]),
-                data_gap=bool(r["data_gap"]),
-                mae_bps=r["mae_bps"],
-                mfe_bps=r["mfe_bps"],
-                ticks_count=r["ticks_count"],
-                direction_correct=dir_prof,
-                context=ctx,
-            )
-            trades.append(tr)
-        return trades
+        return [self._row_to_closed_trade(r) for r in rows]
 
     def get_decisions(self, cohort_id: Optional[str] = None) -> List[CanonicalDecision]:
         """Synchronously fetch decisions from the ledger."""
@@ -1324,27 +1799,32 @@ class PaperLedger:
         else:
             cur.execute("SELECT * FROM fills")
         rows = cur.fetchall()
-        return [
-            PaperFill(
-                fill_id=r["fill_id"],
-                order_id=r["order_id"],
-                decision_id=r["decision_id"],
-                cohort_id=r["cohort_id"],
-                symbol=r["symbol"],
-                side=r["side"],
-                fill_price=r["fill_price"],
-                raw_price=r["raw_price"],
-                slippage_bps=r["slippage_bps"],
-                quantity=r["quantity"],
-                notional_usdt=r["notional_usdt"],
-                fill_timestamp=r["fill_timestamp"],
-                trade_id_used=r["trade_id_used"],
-                fee_usdt=r["fee_usdt"],
-                decision_to_fill_ms=r["decision_to_fill_ms"],
-                available_to_fill_ms=r["available_to_fill_ms"],
+        out_fills: List[PaperFill] = []
+        for r in rows:
+            rk = set(r.keys())
+            out_fills.append(
+                PaperFill(
+                    fill_id=r["fill_id"],
+                    order_id=r["order_id"],
+                    decision_id=r["decision_id"],
+                    cohort_id=r["cohort_id"],
+                    symbol=r["symbol"],
+                    side=r["side"],
+                    fill_price=r["fill_price"],
+                    raw_price=r["raw_price"],
+                    slippage_bps=r["slippage_bps"],
+                    quantity=r["quantity"],
+                    notional_usdt=r["notional_usdt"],
+                    fill_timestamp=r["fill_timestamp"],
+                    trade_id_used=r["trade_id_used"],
+                    fee_usdt=r["fee_usdt"],
+                    decision_to_fill_ms=r["decision_to_fill_ms"],
+                    available_to_fill_ms=r["available_to_fill_ms"],
+                    window_uid=(r["window_uid"] if "window_uid" in rk else None),
+                    quality_cohort=(r["quality_cohort"] if "quality_cohort" in rk and r["quality_cohort"] else "UNKNOWN"),
+                )
             )
-            for r in rows
-        ]
+        return out_fills
 
     def get_signal_observations(self, cohort_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """Synchronously query signal observations."""
@@ -1444,52 +1924,7 @@ class PaperLedger:
             (start_ms, end_ms),
         )
         rows = cur.fetchall()
-
-        trades = []
-        for r in rows:
-            ctx = json.loads(r["context_json"]) if r["context_json"] else {}
-            tw = bool(r["trade_win"]) if r["trade_win"] is not None else None
-            dir_prof = bool(r["trade_direction_profitable"]) if r["trade_direction_profitable"] is not None else None
-            pred_corr = bool(r["prediction_direction_correct"]) if r["prediction_direction_correct"] is not None else None
-
-            tr = ClosedTrade(
-                trade_id=r["trade_id"],
-                decision_id=r["decision_id"],
-                cohort_id=r["cohort_id"],
-                decision_provider=r["decision_provider"],
-                symbol=r["symbol"],
-                side=r["side"],
-                entry_price=r["entry_price"],
-                exit_price=r["exit_price"],
-                quantity=r["quantity"],
-                notional_usdt=r["notional_usdt"],
-                opened_ts_ms=r["opened_ts_ms"],
-                closed_ts_ms=r["closed_ts_ms"],
-                exit_reason=r["exit_reason"],
-                trade_direction_profitable=dir_prof,
-                prediction_direction_correct=pred_corr,
-                trade_win=tw,
-                gross_pnl_bps=r["gross_pnl_bps"],
-                net_pnl_bps=r["net_pnl_bps"],
-                fees_bps=r["fees_bps"],
-                slippage_bps=r["slippage_bps"],
-                funding_bps=r["funding_bps"],
-                gross_pnl_usdt=r["gross_pnl_usdt"],
-                fees_usdt=r["fees_usdt"],
-                slippage_usdt=r["slippage_usdt"],
-                funding_usdt=r["funding_usdt"],
-                net_pnl_usdt=r["net_pnl_usdt"],
-                pnl_R=r["pnl_R"],
-                costs_complete=bool(r["costs_complete"]),
-                data_gap=bool(r["data_gap"]),
-                mae_bps=r["mae_bps"],
-                mfe_bps=r["mfe_bps"],
-                ticks_count=r["ticks_count"],
-                direction_correct=dir_prof,
-                context=ctx,
-            )
-            trades.append(tr)
-        return trades
+        return [self._row_to_closed_trade(r) for r in rows]
 
     def get_open_positions_count(self) -> int:
         """

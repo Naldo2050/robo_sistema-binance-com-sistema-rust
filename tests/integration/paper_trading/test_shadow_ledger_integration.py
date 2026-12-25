@@ -24,6 +24,7 @@ import threading
 from typing import Any, Dict, List, Optional
 import pytest
 
+from common.continuity_quality import STATUS_FULL, stamp_window_quality
 from paper_trading.config import ShadowPaperConfig, parse_shadow_config
 from paper_trading.shadow_runtime import (
     ShadowPaperRuntime,
@@ -118,6 +119,51 @@ def make_test_config(
     return res.config
 
 
+def _eligible_continuity(close_ms: int, symbol: str = "BTCUSDT") -> Dict[str, Any]:
+    """Build a FULL/eligible continuity payload in production signal format."""
+    end_ms = int(close_ms)
+    start_ms = max(0, end_ms - 60_000)
+    seg = f"{symbol}:fut_agg:e000001:{start_ms}"
+    uid = f"{seg}:w{end_ms}"
+    return stamp_window_quality(
+        connection_epoch=1,
+        segment_id=seg,
+        window_uid=uid,
+        window_start_ms=start_ms,
+        window_end_ms=end_ms,
+        closed_at_ms=end_ms,
+        status=STATUS_FULL,
+        quality_known=True,
+        quality_reasons=[],
+        no_gap=True,
+        flow_checkpoint={
+            "checkpoint_version": 1,
+            "checkpoint_source": "close",
+            "checkpoint_ms": end_ms,
+            "connection_epoch": 1,
+            "segment_id": seg,
+            "cvd_total": 1.0,
+            "cvd_since_segment_start": 1.0,
+            "cvd_total_crosses_gap": False,
+            "cvd_segment_crosses_gap": False,
+            "cvd_reset_in_segment": False,
+            "flow_window_integrity": {
+                "1m": {"status": "FULL"},
+                "5m": {"status": "FULL"},
+                "15m": {"status": "FULL"},
+            },
+        },
+    ).to_dict()
+
+
+def _send_signal(runtime: ShadowPaperRuntime, event: Any) -> ShadowSignalResult:
+    """Send a signal carrying eligible continuity in the production wire format."""
+    if isinstance(event, dict) and "continuity" not in event:
+        timestamp = event.get("epoch_ms", 1000)
+        event = {**event, "continuity": _eligible_continuity(int(timestamp))}
+    return runtime.on_signal(event)
+
+
 def test_1_start_cohort():
     """1. start cohort: strict initialization creates cohort and records STARTED event."""
     clock = FakeClock(1700000000000)
@@ -208,7 +254,7 @@ def test_3_duplicate_cohort():
     assert runtime_b.get_status()["accept_new_exposure"] is False
 
     # Runtime B rejects signals
-    sig_res = runtime_b.on_signal({
+    sig_res = _send_signal(runtime_b, {
         "epoch_ms": clock(),
         "price": 50000.0,
         "symbol": "BTCUSDT",
@@ -227,7 +273,7 @@ def test_4_directional_observation():
     runtime = ShadowPaperRuntime(config=config, ledger=ledger, clock_ms=clock)
     runtime.start()
 
-    res = runtime.on_signal({
+    res = _send_signal(runtime, {
         "epoch_ms": 1700000000000,
         "price": 50000.0,
         "symbol": "BTCUSDT",
@@ -268,7 +314,7 @@ def test_5_neutral_observation():
     )
     runtime.start()
 
-    res = runtime.on_signal({
+    res = _send_signal(runtime, {
         "epoch_ms": 1700000000000,
         "price": 50000.0,
         "symbol": "BTCUSDT",
@@ -298,7 +344,7 @@ def test_6_invalid_observation():
     runtime.start()
 
     # Invalid signal: missing required price or non-finite price
-    res = runtime.on_signal({
+    res = _send_signal(runtime, {
         "epoch_ms": 1700000000000,
         "price": float("nan"),
         "symbol": "BTCUSDT",
@@ -339,7 +385,7 @@ def test_7_decision_before_risk_ordering():
     ledger.record_decision = wrapped_record_decision  # type: ignore[assignment]
     runtime.risk_adapter.evaluate = wrapped_evaluate  # type: ignore[assignment]
 
-    res = runtime.on_signal({
+    res = _send_signal(runtime, {
         "epoch_ms": 1700000000000,
         "price": 50000.0,
         "symbol": "BTCUSDT",
@@ -359,7 +405,7 @@ def test_8_risk_approved_persisted():
     runtime = ShadowPaperRuntime(config=config, ledger=ledger, clock_ms=clock)
     runtime.start()
 
-    res = runtime.on_signal({
+    res = _send_signal(runtime, {
         "epoch_ms": 1700000000000,
         "price": 50000.0,
         "symbol": "BTCUSDT",
@@ -395,7 +441,7 @@ def test_9_risk_rejected_persisted():
     )
     runtime.start()
 
-    res = runtime.on_signal({
+    res = _send_signal(runtime, {
         "epoch_ms": 1700000000000,
         "price": 50000.0,
         "symbol": "BTCUSDT",
@@ -439,7 +485,7 @@ def test_10_order_before_submit():
     ledger.record_order = wrapped_record_order  # type: ignore[assignment]
     runtime.execution_sink.submit_order = wrapped_submit_order  # type: ignore[assignment]
 
-    res = runtime.on_signal({
+    res = _send_signal(runtime, {
         "epoch_ms": 1700000000000,
         "price": 50000.0,
         "symbol": "BTCUSDT",
@@ -460,7 +506,7 @@ def test_11_executor_rejection_persisted():
     runtime.start()
 
     # First signal accepted
-    res1 = runtime.on_signal({
+    res1 = _send_signal(runtime, {
         "epoch_ms": 1700000000000,
         "price": 50000.0,
         "symbol": "BTCUSDT",
@@ -469,7 +515,7 @@ def test_11_executor_rejection_persisted():
 
     # Second conflicting signal while order pending produces executor rejection (POSITION_OPEN reason)
     clock.advance(100)
-    res2 = runtime.on_signal({
+    res2 = _send_signal(runtime, {
         "epoch_ms": 1700000000100,
         "price": 50000.0,
         "symbol": "BTCUSDT",
@@ -492,7 +538,7 @@ def test_12_fill_persisted():
     runtime = ShadowPaperRuntime(config=config, ledger=ledger, clock_ms=clock)
     runtime.start()
 
-    runtime.on_signal({
+    _send_signal(runtime, {
         "epoch_ms": 1700000000000,
         "price": 50000.0,
         "symbol": "BTCUSDT",
@@ -526,7 +572,7 @@ def test_13_position_persisted():
     runtime = ShadowPaperRuntime(config=config, ledger=ledger, clock_ms=clock)
     runtime.start()
 
-    runtime.on_signal({
+    _send_signal(runtime, {
         "epoch_ms": 1700000000000,
         "price": 50000.0,
         "symbol": "BTCUSDT",
@@ -561,7 +607,7 @@ def test_14_closed_trade_persisted():
     runtime = ShadowPaperRuntime(config=config, ledger=ledger, clock_ms=clock)
     runtime.start()
 
-    runtime.on_signal({
+    _send_signal(runtime, {
         "epoch_ms": 1700000000000,
         "price": 50000.0,
         "symbol": "BTCUSDT",
@@ -607,7 +653,7 @@ def test_15_funding_none_roundtrip():
         runtime = ShadowPaperRuntime(config=config, ledger=ledger, clock_ms=clock)
         runtime.start()
 
-        runtime.on_signal({
+        _send_signal(runtime, {
             "epoch_ms": 1700000000000,
             "price": 50000.0,
             "symbol": "BTCUSDT",
@@ -648,7 +694,7 @@ def test_16_graceful_shutdown_event():
     runtime.start()
 
     # Leave one order pending
-    runtime.on_signal({
+    _send_signal(runtime, {
         "epoch_ms": 1700000000000,
         "price": 50000.0,
         "symbol": "BTCUSDT",
@@ -674,7 +720,7 @@ def test_17_open_position_remains_open():
     runtime = ShadowPaperRuntime(config=config, ledger=ledger, clock_ms=clock)
     runtime.start()
 
-    runtime.on_signal({"epoch_ms": 1700000000000, "price": 50000.0, "symbol": "BTCUSDT"})
+    _send_signal(runtime, {"epoch_ms": 1700000000000, "price": 50000.0, "symbol": "BTCUSDT"})
     runtime.on_market_trade(make_norm_trade(50000.0, 1.0, 1700000000100, 107))
 
     runtime.shutdown()
@@ -696,7 +742,7 @@ def test_18_no_synthetic_closed_trade_shutdown():
     runtime = ShadowPaperRuntime(config=config, ledger=ledger, clock_ms=clock)
     runtime.start()
 
-    runtime.on_signal({"epoch_ms": 1700000000000, "price": 50000.0, "symbol": "BTCUSDT"})
+    _send_signal(runtime, {"epoch_ms": 1700000000000, "price": 50000.0, "symbol": "BTCUSDT"})
     runtime.on_market_trade(make_norm_trade(50000.0, 1.0, 1700000000100, 108))
 
     runtime.shutdown()
@@ -715,7 +761,7 @@ def test_19_incomplete_cohort():
     runtime = ShadowPaperRuntime(config=config, ledger=ledger, clock_ms=clock)
     runtime.start()
 
-    runtime.on_signal({"epoch_ms": 1700000000000, "price": 50000.0, "symbol": "BTCUSDT"})
+    _send_signal(runtime, {"epoch_ms": 1700000000000, "price": 50000.0, "symbol": "BTCUSDT"})
     runtime.on_market_trade(make_norm_trade(50000.0, 1.0, 1700000000100, 109))
 
     # Flush but do NOT call runtime.shutdown()
@@ -742,7 +788,7 @@ def test_20_duplicate_startup_blocked():
     assert runtime_2.start() is False
     assert runtime_2.get_status()["active"] is False
 
-    res = runtime_2.on_signal({"epoch_ms": 1700000000000, "price": 50000.0, "symbol": "BTCUSDT"})
+    res = _send_signal(runtime_2, {"epoch_ms": 1700000000000, "price": 50000.0, "symbol": "BTCUSDT"})
     assert res.status == "INACTIVE"
 
     ledger.close()
@@ -762,7 +808,7 @@ def test_21_ledger_unhealthy_blocks_exposure():
         ledger._error_count += 1
         ledger._last_error_type = "InjectedPersistenceError"
 
-    res = runtime.on_signal({
+    res = _send_signal(runtime, {
         "epoch_ms": 1700000000000,
         "price": 50000.0,
         "symbol": "BTCUSDT",
@@ -783,7 +829,7 @@ def test_22_ledger_unhealthy_still_processes_ticks():
     runtime = ShadowPaperRuntime(config=config, ledger=ledger, clock_ms=clock)
     runtime.start()
 
-    runtime.on_signal({"epoch_ms": 1700000000000, "price": 50000.0, "symbol": "BTCUSDT"})
+    _send_signal(runtime, {"epoch_ms": 1700000000000, "price": 50000.0, "symbol": "BTCUSDT"})
     runtime.on_market_trade(make_norm_trade(50000.0, 1.0, 1700000000100, 110))
 
     # Mark ledger unhealthy
@@ -792,7 +838,7 @@ def test_22_ledger_unhealthy_still_processes_ticks():
         ledger._error_count += 1
 
     # Runtime blocks new signals
-    sig_res = runtime.on_signal({"epoch_ms": 1700000000200, "price": 50000.0, "symbol": "BTCUSDT"})
+    sig_res = _send_signal(runtime, {"epoch_ms": 1700000000200, "price": 50000.0, "symbol": "BTCUSDT"})
     assert sig_res.status == "ERROR"
 
     # But market ticks for horizon exit continue being processed by sink
@@ -812,7 +858,7 @@ def test_23_writer_failure_after_fill():
     runtime = ShadowPaperRuntime(config=config, ledger=ledger, clock_ms=clock)
     runtime.start()
 
-    runtime.on_signal({"epoch_ms": 1700000000000, "price": 50000.0, "symbol": "BTCUSDT"})
+    _send_signal(runtime, {"epoch_ms": 1700000000000, "price": 50000.0, "symbol": "BTCUSDT"})
 
     # Break record_fill in ledger to return False
     ledger.record_fill = lambda fill: False  # type: ignore[assignment]
@@ -849,7 +895,7 @@ def test_24_signal_conservation_persisted():
     runtime.start()
 
     # 1. Directional signal
-    res1 = runtime.on_signal({
+    res1 = _send_signal(runtime, {
         "epoch_ms": 1700000000000,
         "price": 50000.0,
         "symbol": "BTCUSDT",
@@ -867,7 +913,7 @@ def test_24_signal_conservation_persisted():
     # 2. Neutral signal
     clock.advance(5000)
     t2 = clock()
-    res2 = runtime.on_signal({
+    res2 = _send_signal(runtime, {
         "epoch_ms": t2,
         "price": 50010.0,
         "symbol": "BTCUSDT",
@@ -880,7 +926,7 @@ def test_24_signal_conservation_persisted():
     # 3. Invalid signal
     clock.advance(5000)
     t3 = clock()
-    res3 = runtime.on_signal({
+    res3 = _send_signal(runtime, {
         "epoch_ms": t3,
         "price": float("nan"),
         "symbol": "BTCUSDT",
@@ -933,7 +979,7 @@ def test_25_economic_conservation_persisted():
     runtime.start()
 
     # Decision A: 1000 USDT notional exceeds 500 limit -> REJECTED
-    res_a = runtime.on_signal({
+    res_a = _send_signal(runtime, {
         "epoch_ms": 1700000000000,
         "price": 50000.0,
         "symbol": "BTCUSDT",
@@ -950,7 +996,7 @@ def test_25_economic_conservation_persisted():
     clock.advance(1000)
 
     # Decision B: Approved -> Order -> Fill -> Close
-    res_b = runtime.on_signal({
+    res_b = _send_signal(runtime, {
         "epoch_ms": 1700000001000,
         "price": 50000.0,
         "symbol": "BTCUSDT",
@@ -1064,7 +1110,7 @@ def test_28_flush_success_confirms_durability():
     runtime = ShadowPaperRuntime(config=config, ledger=ledger, clock_ms=clock)
     runtime.start()
 
-    runtime.on_signal({
+    _send_signal(runtime, {
         "epoch_ms": 1700000000000,
         "price": 50000.0,
         "symbol": "BTCUSDT",
@@ -1099,7 +1145,7 @@ def test_29_no_network():
         runtime = ShadowPaperRuntime(config=config, ledger=ledger, clock_ms=clock)
         runtime.start()
 
-        runtime.on_signal({"epoch_ms": 1700000000000, "price": 50000.0, "symbol": "BTCUSDT"})
+        _send_signal(runtime, {"epoch_ms": 1700000000000, "price": 50000.0, "symbol": "BTCUSDT"})
         runtime.on_market_trade(make_norm_trade(50000.0, 1.0, 1700000000100, 117))
         runtime.shutdown()
         ledger.close()
@@ -1132,7 +1178,7 @@ def test_31_no_real_orders():
     runtime = ShadowPaperRuntime(config=config, ledger=ledger, clock_ms=clock)
     runtime.start()
 
-    res = runtime.on_signal({"epoch_ms": 1700000000000, "price": 50000.0, "symbol": "BTCUSDT"})
+    res = _send_signal(runtime, {"epoch_ms": 1700000000000, "price": 50000.0, "symbol": "BTCUSDT"})
     assert res.status == "ORDER_SUBMITTED"
 
     # Verify execution_sink does not contain Binance client or network endpoint

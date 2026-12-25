@@ -34,6 +34,7 @@ Decisoes de arquitetura registradas:
 """
 import json
 import logging
+import os
 import threading
 import time
 from datetime import datetime, timezone
@@ -111,6 +112,9 @@ else:
 _lock = threading.Lock()
 _health_monitor = None
 _stop_event = threading.Event()
+_health_thread: Optional[threading.Thread] = None
+_http_server: Optional[ThreadingHTTPServer] = None
+_http_thread: Optional[threading.Thread] = None
 
 _ws_connected_provider: Callable[[], bool] = lambda: False
 _message_age_provider: Optional[Callable[[], Optional[float]]] = None
@@ -458,15 +462,29 @@ def _refresh_loop(monitor, interval: int):
 
 def start_pipeline_health(health_monitor, interval: int = HEALTH_CHECK_INTERVAL):
     """Inicia o loop que publica o estado do HealthMonitor nas gauges."""
+    global _health_thread
     attach_health_monitor(health_monitor)
+    _stop_event.clear()
     thread = threading.Thread(
         target=_refresh_loop,
         args=(health_monitor, max(1, interval)),
         daemon=True,
         name="pipeline-health",
     )
+    _health_thread = thread
     thread.start()
     return thread
+
+
+def stop_pipeline_health(timeout: float = 2.0) -> None:
+    """Para de forma idempotente a thread pipeline-health."""
+    global _health_thread
+    _stop_event.set()
+    with _lock:
+        thr = _health_thread
+        _health_thread = None
+    if thr is not None and thr.is_alive():
+        thr.join(timeout=timeout)
 
 
 class _HealthHandler(BaseHTTPRequestHandler):
@@ -507,16 +525,58 @@ class _HealthHandler(BaseHTTPRequestHandler):
         logging.debug("health http: " + fmt % args)
 
 
-def serve_metrics_and_health(port: int = 8000):
+def resolve_metrics_bind_host(host: Optional[str] = None) -> str:
+    """Resolve host de bind do health-http: loopback em OBSERVATION_MODE=1."""
+    if host is not None and str(host).strip():
+        return str(host).strip()
+    env_host = os.getenv("PROMETHEUS_HOST")
+    if env_host is not None and env_host.strip():
+        return env_host.strip()
+    if os.getenv("OBSERVATION_MODE") == "1":
+        return "127.0.0.1"
+    return "0.0.0.0"
+
+
+def serve_metrics_and_health(port: int = 8000, host: Optional[str] = None):
     """Servidor HTTP unico: /metrics (Prometheus) + /health (200/200-degraded/503)."""
+    global _http_server, _http_thread
     if not _PROMETHEUS_AVAILABLE:
         raise ImportError("prometheus_client nao disponivel")
-    server = ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
+    bind_host = resolve_metrics_bind_host(host)
+    server = ThreadingHTTPServer((bind_host, port), _HealthHandler)
     server.daemon_threads = True
     thread = threading.Thread(
         target=server.serve_forever,
         daemon=True,
         name="health-http",
     )
+    with _lock:
+        _http_server = server
+        _http_thread = thread
     thread.start()
     return server
+
+
+def stop_metrics_and_health(
+    server: Optional[ThreadingHTTPServer] = None,
+    timeout: float = 2.0,
+) -> None:
+    """Para e fecha de forma idempotente o servidor health-http."""
+    global _http_server, _http_thread
+    with _lock:
+        srv = server if server is not None else _http_server
+        thr = _http_thread
+        if srv is _http_server:
+            _http_server = None
+            _http_thread = None
+    if srv is not None:
+        try:
+            srv.shutdown()
+        except Exception:
+            pass
+        try:
+            srv.server_close()
+        except Exception:
+            pass
+    if thr is not None and thr.is_alive():
+        thr.join(timeout=timeout)

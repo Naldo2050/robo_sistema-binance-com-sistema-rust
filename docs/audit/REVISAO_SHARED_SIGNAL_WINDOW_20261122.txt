@@ -1,0 +1,123 @@
+REVISÃO SHARED SIGNAL WINDOW — 22/11/2026
+
+Decisão proposta
+Há evidência para incorporar o código com a opção desligada após autorização do usuário. A ativação por padrão deve aguardar validação operacional e investigação adicional da cauda. Nenhum merge, push, deploy ou nova migração Rust foi realizado nesta rodada.
+
+Estado e escopo
+A pasta principal foi consultada em rust-main, HEAD 0c30ddd, com as mesmas oito exclusões de auditoria/manifestos e desktop.ini não rastreado. A pasta principal e sua extensão não foram alteradas.
+A branch original perf/shared-window-signals está limpa em 90bd4d8, cuja base é 0c30ddd. O diff possui seis arquivos, 479 linhas adicionadas e 72 removidas. A mudança de produção abrange data_processing/data_handler.py, data_pipeline/pipeline.py e market_orchestrator/windows/window_processor.py. README, relatório anterior e testes completam o commit.
+Esta revisão utiliza branch review/shared-signals-independent em worktree separado, baseada no mesmo 90bd4d8. As únicas edições adicionais são testes e este relatório. A extensão usada pelos replays é 0.1.1, CPython 3.12.8, NumPy 2.5.3 e pandas 3.0.6. Rust atende ao agrupamento de trades e à microestrutura do livro.
+WINDOW_SHARE_SIGNAL_DATA ativa somente com valor exato "1"; ausência, "0" e outros valores seguem o caminho de referência. A condição permanece desligada por padrão.
+
+Achados da revisão do diff
+- SharedSignalWindow é criado por chamada de process_window_snapshot. records, validação e arrays são preparados sob demanda. Os erros de validação são tratados individualmente; somente os dados válidos são reaproveitados.
+- Após detect_signals, signal_options.clear libera o contexto. O teste de ciclo de vida confirma a liberação após duas janelas. Exceções que encerram o processamento liberam as variáveis do escopo ao retornar. Nenhum cache é mantido entre janelas.
+- Arrays e records são mutáveis e a chave usa identidade. O contrato depende de o par de detectores controlado pelo orquestrador não modificar os dados preparados. A revisão dos consumidores confirmou que derivam novos arrays e não escrevem nas entradas. Essa propriedade precisa ser mantida por alterações futuras.
+- Callbacks genéricos sem a opção recebem records independentes e o teste com um callback que altera a quantidade confirma isolamento. Não se recomenda fornecer explicitamente um contexto compartilhado a callbacks arbitrários que mutem as entradas.
+- O perfil dinâmico é igual nas duas chamadas de produção quando símbolo, arrays ordenados, ATR, CVD e volumes de whales são iguais. Os detectores têm guards e decisões próprios; estes continuam separados.
+- Cache de perfil aceita somente status success, exige parâmetros finitos e igualdade exata com representação hexadecimal dos floats e copia dados mutáveis para cada evento. warning, error e exceção são tentados novamente pelo detector seguinte e preservam os fallbacks. Os testes cobrem sucesso, mudança de CVD, avisos, erros, exceções e independência dos parâmetros.
+- O guard OHLC da absorção, validação/identidade de delta, saneamento do histórico da exaustão, sort estável de timestamps, caso de um sobrevivente após filtro e tratamento fail-closed foram preservados.
+- A preparação comum refatora também o caminho desligado. A comparação tipada original da rodada anterior e os testes desta rodada sustentam equivalência; o diff deve ser revisto com esse alcance em mente.
+- Não foi encontrada necessidade de corrigir código de produção nesta revisão.
+
+Dados e seleção
+Foram usados ZIPs públicos BTCUSDT Futures aggTrades dos dias 15, 17 e 19/11/2026, verificados por SHA256. Domingo, terça e quinta trazem populações distintas. Cada dia foi dividido em blocos fixos de oito minutos, escolhendo os mais próximos dos percentis 10, 50 e 95 da quantidade diária de trades por bloco. As etiquetas baixa, típica e pico são relativas à atividade do respectivo dia.
+São 72 minutos de mercado distintos em nove blocos, com 137.308 trades ao todo, mais a fixture leve de 120 trades. As seis repetições de cada bloco medem variação computacional. Elas não criam novos minutos ou novos dias de mercado.
+
+2026-11-15.low — início UTC 2026-11-15T22:40:00+00:00, 4897 trades, 8 minutos.
+2026-11-15.typical — início UTC 2026-11-15T16:08:00+00:00, 9692 trades, 8 minutos.
+2026-11-15.peak — início UTC 2026-11-15T01:44:00+00:00, 47660 trades, 8 minutos.
+2026-11-17.low — início UTC 2026-11-17T14:08:00+00:00, 3932 trades, 8 minutos.
+2026-11-17.typical — início UTC 2026-11-17T00:56:00+00:00, 6452 trades, 8 minutos.
+2026-11-17.peak — início UTC 2026-11-17T16:08:00+00:00, 24617 trades, 8 minutos.
+2026-11-19.low — início UTC 2026-11-19T05:52:00+00:00, 4485 trades, 8 minutos.
+2026-11-19.typical — início UTC 2026-11-19T04:08:00+00:00, 8904 trades, 8 minutos.
+2026-11-19.peak — início UTC 2026-11-19T15:20:00+00:00, 26669 trades, 8 minutos.
+
+2026-11-15 SHA256 19da1b5824d2162cf1db5ddac8ed12e5f45a665c222d923110b26aa2be549bf2
+Origem https://data.binance.vision/data/futures/um/daily/aggTrades/BTCUSDT/BTCUSDT-aggTrades-2026-11-15.zip
+
+2026-11-17 SHA256 d12f31bbfe14689f4cca5c347944f9bbed1b2771a5e763b8fbbf43846b9421d4
+Origem https://data.binance.vision/data/futures/um/daily/aggTrades/BTCUSDT/BTCUSDT-aggTrades-2026-11-17.zip
+
+2026-11-19 SHA256 55c07892b7c00d81b29fcb744a9f391ffa052aebce3d19c3b4a1d4c0e235770c
+Origem https://data.binance.vision/data/futures/um/daily/aggTrades/BTCUSDT/BTCUSDT-aggTrades-2026-11-19.zip
+
+
+Método e limitações
+Dois processos persistentes com opção 0/1, ordem alternada em cada repetição e ordem dos blocos alternada. Threads BLAS/OMP limitadas a uma e PYTHONHASHSEED=0. Aquecimento com fixture leve, típico de domingo e pico de terça. Estado de aplicação reinicializado por replay.
+p50 é mediana, p95 usa posto ceil(0,95*N); máximo preservado. Cada bloco histórico possui 48 fechamentos observados por variante, correspondentes a oito minutos distintos repetidos seis vezes. O intervalo bootstrap reamostra as seis repetições completas e estima somente variabilidade computacional daquele bloco. A fixture leve possui seis fechamentos por versão nesta rodada, com p95 igual ao máximo, insuficiente para inferência de cauda de mercado.
+O replay é síncrono, com inferência fixa, livro simulado em torno do fechamento, relógio de mercado controlado, armazenamento de features simulado e conectividade externa bloqueada. Não reproduz rede, filas concorrentes, pressão de serviços, persistência real ou operação prolongada.
+A instrumentação por etapa, o RSS e o cProfile são execuções separadas. Valores cProfile são inclusivos e têm overhead. Não devem ser usados como tempos absolutos de operação nem somados a suas subfunções. Pausas de GC e CPU foram preservadas nos logs.
+Variáveis de credenciais foram removidas nos filhos antes dos imports. Nenhuma credencial real foi utilizada.
+
+Resultados por bloco
+Em cada linha abaixo, os valores são referência -> opção ativa, em milissegundos. O intervalo estima a diferença p95 ativa menos referência.
+2026-11-15.low        N=48  p50 52.16->41.67  p95 72.94->58.50  max 76.38->59.81  deltaCI [-18.07,-10.65]
+2026-11-15.typical    N=48  p50 70.55->59.10  p95 112.63->93.63  max 114.03->95.86  deltaCI [-24.47,-17.71]
+2026-11-15.peak       N=48  p50 296.40->259.17  p95 405.75->407.24  max 510.95->451.72  deltaCI [-171.04,45.97]
+2026-11-17.low        N=48  p50 48.50->38.97  p95 57.93->49.57  max 63.10->246.66  deltaCI [-15.90,188.97]
+2026-11-17.typical    N=48  p50 60.90->52.83  p95 82.35->68.08  max 87.93->77.29  deltaCI [-19.68,-10.64]
+2026-11-17.peak       N=48  p50 159.53->131.17  p95 199.42->173.85  max 212.79->175.72  deltaCI [-37.32,-22.14]
+2026-11-19.low        N=48  p50 50.51->42.82  p95 61.92->51.70  max 64.14->63.88  deltaCI [-12.07,-0.26]
+2026-11-19.typical    N=48  p50 75.14->61.24  p95 83.45->70.75  max 83.70->71.62  deltaCI [-16.55,-7.81]
+2026-11-19.peak       N=48  p50 176.54->144.82  p95 271.06->324.57  max 1214.73->988.74  deltaCI [-827.73,763.72]
+light                 N= 6  p50 32.52->27.57  p95 57.09->28.50  max 57.09->28.50  deltaCI [-28.59,-5.57]
+
+Todos os 438 pares medidos coincidiram no conteúdo tipado, incluindo sinais, floats, ordem e chaves dos eventos. São 432 pares históricos (72 minutos repetidos seis vezes) mais seis da fixture leve. Os diagnósticos de perfil, memória e extremos também conservaram seus hashes de eventos.
+A comparação preserva tipos de dicionários/listas/tuplas, ordem, hexadecimal dos floats e bytes dos escalares NumPy.
+Exclusões explícitas por relógio de execução incluem data_quality.processing_time_ms, observability.processing_times_ms, observability.circuit_breaker.time_in_state_ms, price_targets.timestamp (hora de geração), health_stats.cache_age_seconds e health_stats.stale_age_seconds, inclusive cópias aninhadas. Horários de mercado, volumes, CVD, delta, precisão, limites temporais e decisões financeiras permanecem comparados.
+A mediana melhorou em todos os nove blocos. O p95 aumentou de 405,75 para 407,24 ms no pico de domingo e de 271,06 para 324,57 ms no pico de quinta, com intervalos amplos que incluem melhora e piora. No bloco baixo de terça, o máximo ativo foi 246,66 contra 63,10 ms. Esses extremos foram mantidos. A variabilidade e as regressões pontuais impedem aprovar ativação por padrão.
+
+Memória
+RSS/working set Windows foi amostrado a cada 10 ms em replays separados, incluindo interpretador, bibliotecas e dados. Pode perder picos curtos e depende do estado do alocador e do aquecimento. Os picos amostrados por bloco foram
+  2026-11-15.low — 477.95 -> 473.87 MiB.
+  2026-11-15.typical — 477.96 -> 473.87 MiB.
+  2026-11-15.peak — 474.52 -> 473.83 MiB.
+  2026-11-17.low — 474.45 -> 471.25 MiB.
+  2026-11-17.typical — 474.61 -> 471.22 MiB.
+  2026-11-17.peak — 475.12 -> 471.99 MiB.
+  2026-11-19.low — 477.24 -> 472.51 MiB.
+  2026-11-19.typical — 476.21 -> 472.84 MiB.
+  2026-11-19.peak — 476.24 -> 472.28 MiB.
+
+Esses resultados não estabelecem redução universal de memória. O JSON preserva também o valor anterior, posterior e pico acumulado do processo.
+
+Investigação do extremo de ingestão
+O log anterior identifica a observação ativa na repetição 10, índice 107 do pico de 19/11, trade ID 3532915966, T=1795101603521, preço 63244.8 e quantidade 0.004. A ingestão levou 221,3878 ms, com pausa máxima de GC de 221,0261 ms na mesma reprodução, GC total de 234,1921 ms. O tempo total do replay foi 5,9442 s e CPU 5,8125 s; RSS anterior 482.816.000 bytes e posterior 457.101.312.
+A proximidade dos tempos sustenta uma hipótese de GC, mas o registro antigo não tem timestamps de GC por trade. Não é possível concluir que aquela pausa corresponde exatamente ao trade nem atribuir sua origem ao cache.
+Na nova rodada medida, houve um extremo de aproximadamente 507,19 ms no caminho de referência no pico de quinta, com pausa máxima de GC de aproximadamente 507,02 ms na mesma reprodução. A presença também no caminho de referência mostra que a ocorrência não é exclusiva da opção ativa. Não elimina possíveis efeitos cumulativos de alocação.
+O replay adicional com registro direto por trade mediu wall time descontando fechamento, CPU de processo/thread, duração de GC durante a chamada, RSS e identificação do trade para eventos acima de 20 ms. Nenhum evento ultrapassou esse limite nessa execução diagnóstica dos três picos.
+A instrumentação muda alocações e a programação do coletor. Portanto a causa precisa do extremo anterior permanece inconclusiva. Não foi considerado irrelevante nem removido das amostras. A validação operacional deve registrar coleta de geração, CPU, page faults e filas em torno da ocorrência real.
+
+Próximo candidato, somente medido
+Os nove blocos foram perfilados com get_flow_metrics ativo, sem alterar suas proteções de tempo. A saída tipada dos diagnósticos coincidiu com a referência.
+O custo cresce com a população retida. No pico de domingo, em oito fechamentos sob cProfile, get_flow_metrics somou 2.116,38 ms; _compute_order_flow 1.499,87 ms; _sum_window_sides 855,68 ms em 24 chamadas; _calc_from_trades 464,10 ms em 24 chamadas; _get_flow_window_integrity 358,36 ms; _compute_detailed_window 170,45 ms. No baixo do mesmo dia get_flow_metrics somou 174,10 ms, _sum_window_sides 70,69 ms e _calc_from_trades 30,98 ms.
+No pico de terça, get_flow_metrics somou 1.184,82 ms; _sum_window_sides 462,06 ms e _calc_from_trades 277,57 ms. No pico de quinta foram 1.356,77; 517,01 e 317,65 ms, respectivamente. Todos são valores instrumentados.
+Há filtragens repetidas por [start_ms,end_ms] para as janelas de 1, 5 e 15 minutos, mais a população detalhada da menor janela. Um próximo teste Python pode reutilizar a seleção por janela preservando a ordem e a sequência das somas.
+_compute_detailed_window conserva conversões Decimal a partir dos valores serializados. O agregador rolling é ancorado na chegada e não pode substituir a população filtrada por horário do evento. Nada disso foi modificado.
+_sum_window_sides é um possível núcleo futuro para avaliação, porém extrair timestamps, sides e delta_usd dos dicionários também custa. Esta rodada não mediu uma nova interface Rust nem demonstrou ganho líquido de conversão mais cálculo. Recomenda-se primeiro testar a redução das varreduras Python. Nenhuma migração foi implementada.
+
+Validação desta rodada
+- Bateria com opção desligada, 1.163 aprovados, um ignorado, quatro avisos.
+- Primeira bateria ligada, 1.160 aprovados, três falhas e um ignorado. Uma falha veio do FakePipeline sem df e sem novo argumento opcional; duas vieram do gravador global de sleep dos golden após os testes de HealthMonitor iniciarem threads. Os logs dessa tentativa foram preservados.
+- A revisão adequou somente o fake de teste à interface da DataPipeline e adicionou dois testes de ciclo de vida/isolações. O código de produção continua idêntico ao commit 90bd4d8.
+- Bateria ligada sem golden no mesmo processo, 1.139 aprovados e um ignorado. Golden, testes diferenciais e integração do orquestrador em processo separado, 43 aprovados com a opção ligada e 43 com ela desligada.
+- Fallbacks Rust ausente, exportações ausentes e erro de importação da DLL passaram. Golden system com Rust ausente e compartilhamento ativo, três aprovados.
+- O teste ignorado requer banco D0-C preservado ausente no checkout. Os quatro avisos incluem overflow intencional da rejeição de delta não finito e testes antigos que retornam bool. Avisos de heartbeat de monitores de teste permanecem nos logs.
+- Wheel Rust 0.1.1 Windows recompilado offline com release/locked, instalado em diretório isolado e validado por chamadas reais. rustfmt passou.
+- Docker/Podman não estão instalados; WSL não possui distribuição. Linux e Docker ficaram pendentes. CI do novo diff não foi executado, conforme a restrição de push. Resultados antigos não foram usados como aprovação.
+
+Recomendações separadas
+a) Incorporar com flag desligada — recomendável submeter a decisão do usuário. O diff preservou os resultados nas populações examinadas e o caminho padrão passou nos testes. A incorporação também leva a extração dos helpers no caminho desligado, que deve fazer parte da revisão.
+b) Ativar por padrão — manter pendente. A cauda ainda piorou em alguns blocos e o extremo histórico está inconclusivo; falta validação operacional com filas, concorrência e persistência reais.
+c) Próximo Rust — adiar. Primeiro medir o reaproveitamento de seleções temporais em Python dentro de get_flow_metrics, conservando Decimal, ordem de soma, CVD, deltas e trades fora de ordem. Uma eventual proposta para _sum_window_sides precisará ganho líquido que inclua conversão dos dados.
+
+Ativação/reversão para revisão
+No checkout de teste, WINDOW_SHARE_SIGNAL_DATA=1 ativa o experimento; ausência ou "0" segue a referência. Cada janela possui contexto novo. O ambiente principal permaneceu com o código e a extensão originais desta rodada.
+O usuário deve decidir antes de merge ou ativação padrão. Nenhuma das duas ações foi executada.
+
+Auditoria e reprodução
+Os scripts e registros estão em scratch/review deste worktree. independent.py usa worker.py, cases.pkl e manifest.json. A fonte do harness base é o checkout local 759f3a7 em TEMP, preservado na revisão.
+independent.jsonl guarda todos os tempos de cada observação, CPU, GC, hashes e memória. results.json e table.txt consolidam estatísticas por bloco. run.log registra a ordem da execução. Os logs tests-off.log, tests-on.log (tentativa inicial), tests-on-isolated.log, golden-off.log, golden-on.log, fallback.log e package.log permitem conferir a validação.
+Para reproduzir, use o Python da .venv principal com a extensão 0.1.1 disponível e execute scratch/review/independent.py a partir deste checkout. O driver remove credenciais dos filhos, bloqueia rede externa e alterna as flags. Os ZIPs verificados permanecem em TEMP/robo-binance-rust-replay.

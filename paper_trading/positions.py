@@ -73,6 +73,7 @@ class PositionManager:
         q: float,
         m: bool,
         trade_id: int | str = 0,
+        continuity_tick: Optional[Dict[str, Any]] = None,
     ) -> List[ClosedTrade]:
         """
         Process a single market tick against all active positions.
@@ -84,43 +85,129 @@ class PositionManager:
         if not self.open_positions:
             return closed_trades
 
-        # First evaluate grace period timeouts before processing tick
-        expired = self.check_expired_positions(T)
-        closed_trades.extend(expired)
+        # Extrai metadados de continuidade do tick (lacuna, época, segmento).
+        has_stream_gap = False
+        tick_epoch: Optional[int] = None
+        tick_seg: Optional[str] = None
+        tick_win_uid: Optional[str] = None
+        incident_ids: List[str] = []
+        if isinstance(continuity_tick, dict):
+            has_stream_gap = bool(continuity_tick.get("stream_gap"))
+            raw_ep = continuity_tick.get("connection_epoch")
+            if isinstance(raw_ep, int) and not isinstance(raw_ep, bool):
+                tick_epoch = raw_ep
+            raw_seg = continuity_tick.get("segment_id")
+            if isinstance(raw_seg, str) and raw_seg:
+                tick_seg = raw_seg
+            raw_wuid = continuity_tick.get("window_uid")
+            if isinstance(raw_wuid, str) and raw_wuid:
+                tick_win_uid = raw_wuid
+            gap = continuity_tick.get("gap") if isinstance(continuity_tick.get("gap"), dict) else {}
+            raw_inc = (
+                continuity_tick.get("incident_ids")
+                or continuity_tick.get("active_incident_ids")
+                or continuity_tick.get("crossed_incident_ids")
+                or continuity_tick.get("new_incident_ids")
+            )
+            if isinstance(raw_inc, (list, tuple, set)):
+                incident_ids.extend(str(i) for i in raw_inc if i)
+            elif isinstance(raw_inc, str) and raw_inc:
+                incident_ids.append(raw_inc)
+            if gap.get("incident_id"):
+                gid = str(gap["incident_id"])
+                if gid not in incident_ids:
+                    incident_ids.append(gid)
+
+        # First evaluate grace period timeouts before processing tick (when no continuity gap)
+        if not has_stream_gap:
+            expired = self.check_expired_positions(T)
+            closed_trades.extend(expired)
 
         # Check remaining positions against incoming tick
         pos_to_remove: List[str] = []
 
         for pos_id, pos in list(self.open_positions.items()):
-            # Position exit evaluation only starts on subsequent ticks (T > opened_ts_ms)
-            if T <= pos.opened_ts_ms:
+            epoch_changed = (
+                pos.entry_connection_epoch is not None
+                and tick_epoch is not None
+                and tick_epoch != pos.entry_connection_epoch
+            )
+            seg_changed = (
+                pos.entry_segment_id is not None
+                and tick_seg is not None
+                and tick_seg != pos.entry_segment_id
+            )
+            pos_crossed_continuity = has_stream_gap or epoch_changed or seg_changed
+
+            # Position exit evaluation only starts on subsequent ticks (T > opened_ts_ms),
+            # exceto se já houve corte de continuidade/época/segmento!
+            if T <= pos.opened_ts_ms and not pos_crossed_continuity:
                 continue
 
             pos.ticks_processed += 1
 
             # Detect data gap between consecutive ticks (or since position opened)
             reference_ts = pos.last_tick_ts_ms if pos.last_tick_ts_ms > 0 else pos.opened_ts_ms
-            if (T - reference_ts) > self.config.gap_tolerance_ms:
+            delta_gap = (T - reference_ts) > self.config.gap_tolerance_ms
+            if delta_gap or pos_crossed_continuity:
                 pos.data_gap = True
+                pos.quality_cohort = "CONTAMINATED"
+                if has_stream_gap or delta_gap:
+                    if "STREAM_GAP" not in pos.contamination_class:
+                        pos.contamination_class.append("STREAM_GAP")
+                    reason_tag = "STREAM_GAP" if has_stream_gap else "TICK_DELTA_GAP"
+                    if reason_tag not in pos.data_gap_reasons:
+                        pos.data_gap_reasons.append(reason_tag)
+                if epoch_changed or seg_changed:
+                    if not has_stream_gap and "PARTIAL_RECONNECT" not in pos.contamination_class:
+                        pos.contamination_class.append("PARTIAL_RECONNECT")
+                    if "SEGMENT_CHANGED" not in pos.data_gap_reasons:
+                        pos.data_gap_reasons.append("SEGMENT_CHANGED")
+                for inc in incident_ids:
+                    if inc not in pos.crossed_incident_ids:
+                        pos.crossed_incident_ids.append(inc)
+
             pos.last_tick_ts_ms = T
 
             # Update MAE / MFE in bps
             self._update_mae_mfe(pos, p)
 
-            # Check for kill switch
+            # Precedência 1: kill switch (se ativo) -> KILL_SWITCH, contaminado se gap
             if self._kill_switch_active:
                 closed = self._close_trade_at_market(
                     pos=pos,
                     exit_reason="KILL_SWITCH",
                     raw_exit_price=p,
                     exit_ts_ms=T,
+                    exit_epoch=tick_epoch,
+                    exit_window_uid=tick_win_uid,
                 )
                 closed_trades.append(closed)
                 pos_to_remove.append(pos_id)
                 continue
 
-            # Check exit conditions chronologically
-            closed_trade = self._evaluate_tick_exit(pos, T, p)
+            # Precedência 2: incidente/lacuna/epoch/segment diferente -> DATA_GAP, CONTAMINATED
+            if pos_crossed_continuity or delta_gap:
+                closed = self._close_trade_at_market(
+                    pos=pos,
+                    exit_reason="DATA_GAP",
+                    raw_exit_price=p,
+                    exit_ts_ms=T,
+                    exit_epoch=tick_epoch,
+                    exit_window_uid=tick_win_uid,
+                )
+                closed_trades.append(closed)
+                pos_to_remove.append(pos_id)
+                continue
+
+            # Precedência 3/4/5: Check exit conditions chronologically
+            closed_trade = self._evaluate_tick_exit(
+                pos,
+                T,
+                p,
+                exit_epoch=tick_epoch,
+                exit_window_uid=tick_win_uid,
+            )
             if closed_trade is not None:
                 closed_trades.append(closed_trade)
                 pos_to_remove.append(pos_id)
@@ -183,6 +270,21 @@ class PositionManager:
                     mfe_bps=pos.mfe_bps,
                     ticks_count=pos.ticks_processed,
                     direction_correct=None,
+                    quality_cohort="CONTAMINATED",
+                    contamination_class=tuple(
+                        dict.fromkeys(
+                            list(pos.contamination_class)
+                            + (["STREAM_GAP"] if "STREAM_GAP" not in pos.contamination_class else [])
+                        )
+                    ),
+                    crossed_incident_ids=tuple(pos.crossed_incident_ids),
+                    data_gap_reasons=tuple(
+                        dict.fromkeys(list(pos.data_gap_reasons) + ["UNKNOWN_DATA_GAP"])
+                    ),
+                    entry_connection_epoch=pos.entry_connection_epoch,
+                    exit_connection_epoch=None,
+                    entry_window_uid=pos.entry_window_uid,
+                    exit_window_uid=None,
                     context=pos.context,
                 )
                 expired_trades.append(closed)
@@ -221,6 +323,9 @@ class PositionManager:
         pos: PaperPosition,
         T: int,
         p: float,
+        *,
+        exit_epoch: Optional[int] = None,
+        exit_window_uid: Optional[str] = None,
     ) -> Optional[ClosedTrade]:
         """
         Evaluate SL, TP, Horizon chronologically against trade tick (T, p).
@@ -259,12 +364,16 @@ class PositionManager:
 
             if is_gap:
                 pos.data_gap = True
+                if "PRICE_GAP_JUMP_SL" not in pos.data_gap_reasons:
+                    pos.data_gap_reasons.append("PRICE_GAP_JUMP_SL")
 
             return self._close_trade_at_market(
                 pos=pos,
                 exit_reason="STOP_LOSS",
                 raw_exit_price=p,
                 exit_ts_ms=T,
+                exit_epoch=exit_epoch,
+                exit_window_uid=exit_window_uid,
             )
 
         if tp_hit:
@@ -277,6 +386,8 @@ class PositionManager:
 
             if is_gap:
                 pos.data_gap = True
+                if "PRICE_GAP_JUMP_TP" not in pos.data_gap_reasons:
+                    pos.data_gap_reasons.append("PRICE_GAP_JUMP_TP")
 
             return self._close_trade_at_market(
                 pos=pos,
@@ -284,6 +395,8 @@ class PositionManager:
                 raw_exit_price=p,  # Executed at observable tick price p
                 exit_ts_ms=T,
                 is_maker=self.config.tp_is_maker if not is_gap else False,
+                exit_epoch=exit_epoch,
+                exit_window_uid=exit_window_uid,
             )
 
         # Horizon expiry check: first tick where T >= deadline
@@ -293,6 +406,8 @@ class PositionManager:
                 exit_reason="HORIZON_EXPIRY",
                 raw_exit_price=p,
                 exit_ts_ms=T,
+                exit_epoch=exit_epoch,
+                exit_window_uid=exit_window_uid,
             )
 
         return None
@@ -304,6 +419,9 @@ class PositionManager:
         raw_exit_price: float,
         exit_ts_ms: int,
         is_maker: bool = False,
+        *,
+        exit_epoch: Optional[int] = None,
+        exit_window_uid: Optional[str] = None,
     ) -> ClosedTrade:
         """Close trade with adverse slippage at observable market price."""
         (
@@ -369,5 +487,28 @@ class PositionManager:
             mfe_bps=pos.mfe_bps,
             ticks_count=pos.ticks_processed,
             direction_correct=pnl.trade_direction_profitable,
+            quality_cohort=(
+                "CONTAMINATED"
+                if pos.quality_cohort == "CONTAMINATED"
+                or pos.contamination_class
+                or pos.data_gap
+                else "CLEAN"
+            ),
+            contamination_class=tuple(
+                dict.fromkeys(
+                    list(pos.contamination_class)
+                    + (
+                        ["STREAM_GAP"]
+                        if pos.data_gap and not pos.contamination_class
+                        else []
+                    )
+                )
+            ),
+            crossed_incident_ids=tuple(pos.crossed_incident_ids),
+            data_gap_reasons=tuple(dict.fromkeys(pos.data_gap_reasons)),
+            entry_connection_epoch=pos.entry_connection_epoch,
+            exit_connection_epoch=exit_epoch,
+            entry_window_uid=pos.entry_window_uid,
+            exit_window_uid=exit_window_uid,
             context=pos.context,
         )

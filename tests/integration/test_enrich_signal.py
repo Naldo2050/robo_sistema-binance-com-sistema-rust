@@ -17,7 +17,31 @@ from datetime import datetime, timezone
 import pytest
 
 import market_orchestrator.market_orchestrator as mo
+from common.continuity_quality import ContinuityQuality
 from data_processing.data_handler import NY_TZ
+
+
+def _eligible_continuity(close_ms: int) -> Dict[str, Any]:
+    """Carimbo FULL/elegível válido para exercitar o caminho de publicação."""
+    segment_id = f"BTCUSDT:fut_agg:e000001:{close_ms - 60_000}"
+    full = {"status": "FULL", "effective_coverage_pct": 100.0, "is_temporal_coverage_valid": True}
+    return ContinuityQuality.build(
+        connection_epoch=1,
+        segment_id=segment_id,
+        window_uid=f"{segment_id}:w{close_ms}",
+        window_start_ms=close_ms - 60_000,
+        window_end_ms=close_ms,
+        closed_at_ms=close_ms,
+        status="FULL",
+        quality_known=True,
+        quality_reasons=(),
+        flow_checkpoint={
+            "checkpoint_ms": close_ms,
+            "cvd_segment_crosses_gap": False,
+            "cvd_reset_in_segment": False,
+            "flow_window_integrity": {"1m": full, "5m": full, "15m": full},
+        },
+    ).to_dict()
 
 
 # =======================
@@ -187,6 +211,7 @@ def test_enrich_signal_happy_path(monkeypatch, fake_ob_event, base_signal):
     valid_window_data = [{"p": 100.0, "q": 1.0, "T": 1234567890}]
 
     close_ms = 1_700_000_000_000
+    base_signal["continuity"] = _eligible_continuity(close_ms)
 
     # chama o método de instância com FakeBot como self
     mo.EnhancedMarketBot._enrich_signal(
@@ -255,6 +280,7 @@ def test_enrich_signal_discarded_when_validator_returns_empty(monkeypatch, fake_
     contextual_snapshot = {}
     valid_window_data = [{"p": 100.0, "q": 1.0, "T": 1234567890}]
     close_ms = 1_700_000_000_000
+    base_signal["continuity"] = _eligible_continuity(close_ms)
 
     mo.EnhancedMarketBot._enrich_signal(
         bot,

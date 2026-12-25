@@ -125,6 +125,8 @@ def _build_event():
 def bot(monkeypatch, tmp_path):
     """Bot REAL (inclui os subscribes do fix 6ed63cc), com IA/persistencia mockadas."""
     monkeypatch.chdir(tmp_path)
+    # Este teste exercita o fluxo de IA com analyzer fake: opt-in explícito.
+    monkeypatch.setattr("config.AI_ENABLED", True)
     monkeypatch.setattr(
         "market_orchestrator.ai.ai_runner.initialize_ai_async",
         _fast_ai_init,

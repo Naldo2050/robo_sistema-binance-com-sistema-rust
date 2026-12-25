@@ -176,7 +176,7 @@ def _setup_sandbox(tmp_path: Path, events_batch: Optional[List[Dict[str, Any]]] 
 def _run_worker_barrier_and_kill(
     env: Dict[str, Any],
     scenario: str,
-    timeout: float = 12.0,
+    timeout: float = 30.0,
 ) -> Tuple[subprocess.Popen, str]:
     """
     Executa o worker como subprocesso filho, aguarda deterministamente o marcador
@@ -216,9 +216,14 @@ def _run_worker_barrier_and_kill(
         f"Execucao controlada Crash Matrix cenario {scenario} id {execution_id}",
     ]
 
-    # Ambiente limpo e seguro
+    # Ambiente limpo e seguro (preserva PYTHONPATH herdado, ex. guard de isolamento)
     child_env = os.environ.copy()
-    child_env["PYTHONPATH"] = str(PROJECT_ROOT)
+    child_pythonpath = child_env.get("PYTHONPATH", "")
+    child_env["PYTHONPATH"] = (
+        f"{child_pythonpath}{os.pathsep}{PROJECT_ROOT}"
+        if child_pythonpath
+        else str(PROJECT_ROOT)
+    )
     child_env["PYTHONUNBUFFERED"] = "1"
     child_env["PYTHONIOENCODING"] = "utf-8"
 

@@ -54,6 +54,16 @@ def bot():
         )
         yield b
     finally:
+        try:
+            b._cleanup_handler()
+        except Exception:
+            pass
+        try:
+            import atexit
+
+            atexit.unregister(b._cleanup_handler)
+        except Exception:
+            pass
         for p in patches:
             p.stop()
 
