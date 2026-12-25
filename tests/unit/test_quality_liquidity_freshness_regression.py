@@ -558,11 +558,11 @@ def test_caso_m_live_source_no_freshness_issue():
 # explicito ORDERBOOK_DECISION_MAX_AGE_SEC; idade desconhecida => fail-closed;
 # book stale/ausente/invalido nunca alimenta features nem gera sinal/ordem.
 # ---------------------------------------------------------------------------
-import time as _time
-from unittest.mock import MagicMock
+import time as _time  # noqa: E402  # import após testes e sys.path.insert na linha 50
+from unittest.mock import MagicMock  # noqa: E402  # import após testes e sys.path.insert na linha 50
 
-import market_orchestrator.orderbook.orderbook_wrapper as obw
-from market_orchestrator.signals.signal_processor import process_signals
+import market_orchestrator.orderbook.orderbook_wrapper as obw  # noqa: E402  # import após testes e sys.path.insert na linha 50
+from market_orchestrator.signals.signal_processor import process_signals  # noqa: E402  # import após testes e sys.path.insert na linha 50
 
 
 @dataclass

@@ -1374,7 +1374,7 @@ async def test_33_item4_batch_sizes_1_19_20_21_251_burst_3200_and_100x_interleav
 
         assert len(h.envelopes) == len(window_sizes)
         for idx, (env, exp_count, exp_cvd) in enumerate(
-            zip(h.envelopes, window_sizes, expected_cum_cvd)
+            zip(h.envelopes, window_sizes, expected_cum_cvd, strict=False)
         ):
             assert env.trade_count == exp_count, f"janela {idx} count={env.trade_count} != {exp_count}"
             assert env.quality.flow_checkpoint["cvd_total"] == pytest.approx(exp_cvd, rel=1e-6)
@@ -1395,7 +1395,7 @@ async def test_33_item4_batch_sizes_1_19_20_21_251_burst_3200_and_100x_interleav
         processed_seq: list[int] = []
         global_id = 0
 
-        for rep in range(100):
+        for _rep in range(100):
             in_batch_evt = asyncio.Event()
             release_evt = asyncio.Event()
             first_id_of_rep = global_id + 1

@@ -22,20 +22,20 @@ import pandas as pd
 from datetime import datetime, timezone
 
 from collections import deque
-import inspect
+import inspect  # noqa: E402  # sys.path.insert no topo
 import signal
 import atexit
 import asyncio
-from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, List, Sequence, Union
+from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, List, Sequence, Union  # noqa: E402  # sys.path.insert no topo
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 
 import config
-from trading.trade_buffer import (
+from trading.trade_buffer import (  # noqa: E402  # sys.path.insert no topo
     AsyncTradeBuffer,
     AsyncTradeBuffer as _RealAsyncTradeBuffer,
     BufferStatus,
 )
-from .trade_dedup import (
+from .trade_dedup import (  # noqa: E402  # sys.path.insert no topo
     DEFAULT_MAX_IDS_PER_STREAM,
     TradeDeduplicator,
 )
@@ -157,18 +157,17 @@ except Exception as _ie_err:
 from .utils.logging_utils import configure_dedup_logs
 from .connection.robust_connection import RobustConnectionManager, RateLimiter
 from .flow.trade_flow_analyzer import TradeFlowAnalyzer
-from .windows import WindowProcessor, process_window, process_window_snapshot
+from .windows import WindowProcessor, process_window_snapshot  # noqa: E402  # sys.path.insert no topo
 from .signals.signal_processor import process_signals
-from .continuity import (
+from .continuity import (  # noqa: E402  # sys.path.insert no topo
     ContinuityTracker,
     WindowEnvelope,
     FLUSH_RECONNECT,
     FLUSH_SHUTDOWN,
 )
-from common.continuity_quality import (
+from common.continuity_quality import (  # noqa: E402  # sys.path.insert no topo
     REASON_CVD_RESET,
     REASON_FLOW_INTEGRITY_PARTIAL,
-    REASON_QUEUE_DROP,
     STATUS_FULL,
     STATUS_PARTIAL,
     STATUS_UNKNOWN,

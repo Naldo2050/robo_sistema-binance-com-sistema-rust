@@ -278,7 +278,7 @@ class LiquidityHeatmap:
         _log_rust_fallback_once()
 
         # Validação fail-closed também no caminho Python (paridade com Rust).
-        for p, v in zip(prices, volumes):
+        for p, v in zip(prices, volumes, strict=False):
             fp = float(p)
             fv = float(v)
             if not (math.isfinite(fp) and math.isfinite(fv)):
