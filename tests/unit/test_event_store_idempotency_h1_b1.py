@@ -625,6 +625,8 @@ def test_b1_26_fin_01_a_05_aprovados():
         "tests/events/test_fallback_reconciliation_financial_stress.py",
         "-q",
         "--no-cov",
+        "-p",
+        "no:cacheprovider",
     ])
     assert ret == pytest.ExitCode.OK
 
@@ -950,6 +952,8 @@ def test_h1_19_regressao_testes_fin_01_a_05():
         "tests/events/test_fallback_reconciliation_financial_stress.py",
         "-q",
         "--no-cov",
+        "-p",
+        "no:cacheprovider",
     ])
     assert ret == pytest.ExitCode.OK
 
