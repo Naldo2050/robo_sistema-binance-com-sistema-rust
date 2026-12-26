@@ -1585,6 +1585,8 @@ async def test_34_item5_heartbeat_watchdog_advances_and_max_loop_block_bounded(c
                         aid += 1
                         ts = w_open + int(j * (59_800 / 599))
                         bot.on_message(None, _agg_json(aid, ts, qty=0.1))
+                        if (j + 1) % 32 == 0:
+                            await asyncio.sleep(0)
                     await asyncio.sleep(0)
 
                 aid += 1

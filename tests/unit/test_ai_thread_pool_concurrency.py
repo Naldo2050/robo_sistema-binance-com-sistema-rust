@@ -453,13 +453,24 @@ def test_thread_start_failure_removes_reservation(fake_bot, fake_event_data):
         assert len(fake_bot.ai_thread_pool) == 0, "Slot vazou após falha no start()"
 
     # Prova que após o erro, novas chamadas normais conseguem usar o slot
-    fake_bot.ai_analyzer.analyze = lambda *a, **k: {"action": "wait", "confidence": 0.5}
-    run_ai_analysis_threaded(fake_bot, fake_event_data)
+    worker_started = threading.Event()
+    worker_release = threading.Event()
 
-    with fake_bot._ai_pool_lock:
-        assert len(fake_bot.ai_thread_pool) == 1
+    def controlled_analyze(*args, **kwargs):
+        worker_started.set()
+        worker_release.wait(timeout=2.0)
+        return {"action": "wait", "confidence": 0.5}
 
-    fake_bot._wait_for_ai_threads(timeout_per_thread=1.0)
+    fake_bot.ai_analyzer.analyze = controlled_analyze
+    try:
+        run_ai_analysis_threaded(fake_bot, fake_event_data)
+        assert worker_started.wait(timeout=5.0), "Worker não iniciou após falha no start()"
+
+        with fake_bot._ai_pool_lock:
+            assert len(fake_bot.ai_thread_pool) == 1
+    finally:
+        worker_release.set()
+        fake_bot._wait_for_ai_threads(timeout_per_thread=1.0)
 
 
 # ===================================================================
