@@ -363,21 +363,25 @@ class TestE2EFlow:
         periodic_sync pega o flag _sync_needed e executa sync.
         """
         synced = {"done": False}
+        called = asyncio.Event()
 
         async def mock_sync():
             synced["done"] = True
             tm._sync_needed = False
+            called.set()
 
         tm._sync_needed = True
 
         with patch.object(tm, "sync_async", side_effect=mock_sync):
             task = asyncio.create_task(tm.periodic_sync(interval=0.05))
-            await asyncio.sleep(0.1)
-            task.cancel()
             try:
-                await task
-            except asyncio.CancelledError:
-                pass
+                await asyncio.wait_for(called.wait(), timeout=1.0)
+            finally:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
 
         assert synced["done"] is True
 
