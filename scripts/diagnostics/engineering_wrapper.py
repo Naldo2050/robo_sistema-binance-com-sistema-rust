@@ -625,6 +625,13 @@ class SameLoopObserver:
         self.checkpoints: List[Dict[str, Any]] = []
         self.sync_events: List[Dict[str, Any]] = []
         self.drain_events: List[Dict[str, Any]] = []
+        self.raw_orderbook_snapshots: List[Dict[str, Any]] = []
+        self.raw_derivatives_fetches: List[Dict[str, Any]] = []
+        self.raw_capture_errors: int = 0
+        self.raw_capture_error_samples: List[str] = []
+        self._active_ob_close_ms: Optional[int] = None
+        self._last_derivatives_fetch_id: Optional[int] = None
+        self._next_derivatives_fetch_id: int = 0
 
         self._fences_by_key: Dict[Tuple[int, int], Dict[str, Any]] = {}
         self.fences_opened: int = 0
@@ -657,6 +664,80 @@ class SameLoopObserver:
         self._drain_checks: int = 0
         self._buffer_drain_timeout_count: int = 0
         self._queue_block_timeouts: Optional[int] = None
+
+    def record_raw_capture_error(self, source: str, exc: Exception) -> None:
+        with self.lock:
+            self.raw_capture_errors += 1
+            if len(self.raw_capture_error_samples) < 20:
+                self.raw_capture_error_samples.append(f"{source}:{type(exc).__name__}:{exc}")
+
+    def record_raw_orderbook_snapshot(
+        self,
+        *,
+        symbol: Optional[str],
+        raw_data: Any,
+        close_ms: Optional[int] = None,
+    ) -> None:
+        """Captura cópia somente-leitura do snapshot L2 bruto já recebido pelo robô."""
+        try:
+            if not isinstance(raw_data, dict):
+                return
+            bids = raw_data.get("bids")
+            asks = raw_data.get("asks")
+            if not isinstance(bids, list) or not isinstance(asks, list):
+                return
+            with self.lock:
+                effective_close_ms = close_ms if close_ms is not None else self._active_ob_close_ms
+                self.raw_orderbook_snapshots.append({
+                    "wall_ms": int(time.time() * 1000),
+                    "mono_ms": round(time.monotonic() * 1000.0, 3),
+                    "close_ms": int(effective_close_ms) if _is_strict_int(effective_close_ms) else None,
+                    "symbol": str(symbol) if symbol is not None else None,
+                    "lastUpdateId": raw_data.get("lastUpdateId"),
+                    "E": raw_data.get("E"),
+                    "T": raw_data.get("T"),
+                    "bids": [[lvl[0], lvl[1]] for lvl in bids if isinstance(lvl, (list, tuple)) and len(lvl) >= 2],
+                    "asks": [[lvl[0], lvl[1]] for lvl in asks if isinstance(lvl, (list, tuple)) and len(lvl) >= 2],
+                })
+        except Exception as exc:
+            self.record_raw_capture_error("orderbook_snapshot", exc)
+
+    def record_raw_derivatives_fetch(
+        self,
+        *,
+        raw_responses: Dict[str, Any],
+        derived: Any = None,
+        close_ms: Optional[int] = None,
+    ) -> None:
+        """Captura respostas brutas de funding, OI e long/short já recebidas pelo robô."""
+        try:
+            now_wall = int(time.time() * 1000)
+            now_mono = round(time.monotonic() * 1000.0, 3)
+            with self.lock:
+                self._next_derivatives_fetch_id += 1
+                fetch_id = self._next_derivatives_fetch_id
+                self._last_derivatives_fetch_id = fetch_id
+                effective_close_ms = close_ms if close_ms is not None else self._active_ob_close_ms
+                self.raw_derivatives_fetches.append({
+                    "fetch_id": fetch_id,
+                    "fetched_at_ms": now_wall,
+                    "mono_ms": now_mono,
+                    "window_close_ms": int(effective_close_ms) if _is_strict_int(effective_close_ms) else None,
+                    "raw_responses": raw_responses,
+                    "derived": derived if isinstance(derived, dict) else None,
+                })
+        except Exception as exc:
+            self.record_raw_capture_error("derivatives_fetch", exc)
+
+    def build_raw_capture_summary(self) -> Dict[str, Any]:
+        with self.lock:
+            return {
+                "orderbook_snapshots_count": len(self.raw_orderbook_snapshots),
+                "derivatives_fetches_count": len(self.raw_derivatives_fetches),
+                "errors_count": self.raw_capture_errors,
+                "error_samples": list(self.raw_capture_error_samples),
+                "status": "OK_WITH_ERRORS" if self.raw_capture_errors > 0 else "OK",
+            }
 
     def record_trace(self, event: str, close_ms: Optional[int], extra: Optional[Dict[str, Any]] = None) -> None:
         rec: Dict[str, Any] = {
@@ -1342,11 +1423,14 @@ def install_hooks(observer: SameLoopObserver):
     import fetchers.context_collector as cc_mod
     import market_orchestrator.market_orchestrator as mo_mod
     import market_orchestrator.windows.window_processor as wp_mod
+    import orderbook_analyzer.core as ob_mod
     import trading.trade_buffer as tb_mod
 
     orig_fetch_ob = wp_mod.fetch_orderbook_with_retry
     orig_stamp = wp_mod.stamp_orderbook_freshness
+    orig_validate_snap = ob_mod.OrderBookAnalyzer._validate_snapshot
     orig_get_ctx = cc_mod.ContextCollector.get_context
+    orig_fetch_deriv = cc_mod.ContextCollector._fetch_derivatives_data
     orig_bot_init = mo_mod.EnhancedMarketBot.__init__
     orig_process_window = mo_mod.EnhancedMarketBot._process_window
     orig_capture_cp = mo_mod.EnhancedMarketBot._capture_flow_checkpoint_at_cutoff
@@ -1357,15 +1441,106 @@ def install_hooks(observer: SameLoopObserver):
     orig_wp_start = wp_mod.WindowProcessor.start
 
     def _traced_fetch_ob(bot, close_ms, *args, **kwargs):
-        observer.record_trace("fetch_ob_start", int(close_ms))
-        res = orig_fetch_ob(bot, close_ms, *args, **kwargs)
+        cms = int(close_ms)
+        with observer.lock:
+            observer._active_ob_close_ms = cms
+        observer.record_trace("fetch_ob_start", cms)
+        try:
+            res = orig_fetch_ob(bot, close_ms, *args, **kwargs)
+        finally:
+            with observer.lock:
+                observer._active_ob_close_ms = None
         f = (res.get("orderbook_freshness") if isinstance(res, dict) else None) or {}
-        observer.record_trace("fetch_ob_end", int(close_ms), {
+        observer.record_trace("fetch_ob_end", cms, {
             "source": f.get("source"),
             "fresh_for_decision": f.get("fresh_for_decision"),
             "stale_reason": f.get("stale_reason"),
         })
         return res
+
+    def _traced_validate_snap(self, data, *args, **kwargs):
+        res = orig_validate_snap(self, data, *args, **kwargs)
+        observer.record_raw_orderbook_snapshot(
+            symbol=getattr(self, "symbol", None),
+            raw_data=data,
+        )
+        return res
+
+    def _classify_deriv_url(cc_obj: Any, url: str) -> Optional[str]:
+        u = str(url)
+        for attr, label in (
+            ("funding_api_url", "funding_rate"),
+            ("open_interest_api_url", "open_interest"),
+            ("long_short_ratio_api_url", "long_short_ratio"),
+            ("mark_price_api_url", "mark_price"),
+        ):
+            base = getattr(cc_obj, attr, None)
+            if base and u == str(base):
+                return label
+        return None
+
+    class _TeeResponseCM:
+        def __init__(self, inner_cm: Any, kind: str, symbol: Optional[str], bucket: Dict[str, Any]):
+            self._inner_cm = inner_cm
+            self._kind = kind
+            self._symbol = symbol
+            self._bucket = bucket
+
+        async def __aenter__(self):
+            resp = await self._inner_cm.__aenter__()
+            orig_json = resp.json
+
+            async def _tee_json(*args, **kwargs):
+                payload = await orig_json(*args, **kwargs)
+                try:
+                    sym_key = self._symbol or "unknown"
+                    self._bucket.setdefault(sym_key, {})[self._kind] = {
+                        "fetched_at_ms": int(time.time() * 1000),
+                        "payload": payload,
+                    }
+                except Exception as exc:
+                    observer.record_raw_capture_error(f"deriv_json:{self._kind}", exc)
+                return payload
+
+            try:
+                resp.json = _tee_json
+            except Exception as exc:
+                observer.record_raw_capture_error(f"deriv_wrap:{self._kind}", exc)
+            return resp
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return await self._inner_cm.__aexit__(exc_type, exc, tb)
+
+    class _TeeSession:
+        def __init__(self, inner_session: Any, cc_obj: Any, bucket: Dict[str, Any]):
+            self._inner_session = inner_session
+            self._cc_obj = cc_obj
+            self._bucket = bucket
+
+        def get(self, url, *args, **kwargs):
+            cm = self._inner_session.get(url, *args, **kwargs)
+            try:
+                kind = _classify_deriv_url(self._cc_obj, url)
+                if kind is not None:
+                    params = kwargs.get("params") if isinstance(kwargs.get("params"), dict) else {}
+                    sym = params.get("symbol")
+                    return _TeeResponseCM(cm, kind, str(sym) if sym is not None else None, self._bucket)
+            except Exception as exc:
+                observer.record_raw_capture_error("deriv_session_get", exc)
+            return cm
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner_session, name)
+
+    async def _traced_fetch_deriv(self, session, *args, **kwargs):
+        bucket: Dict[str, Any] = {}
+        tee_session = _TeeSession(session, self, bucket)
+        result = await orig_fetch_deriv(self, tee_session, *args, **kwargs)
+        observer.record_raw_derivatives_fetch(
+            raw_responses=bucket,
+            derived=result,
+        )
+        return result
 
     def _traced_stamp(ob_event, *args, **kwargs):
         close_ms = kwargs.get("close_ms")
@@ -1508,7 +1683,9 @@ def install_hooks(observer: SameLoopObserver):
 
     wp_mod.fetch_orderbook_with_retry = _traced_fetch_ob  # type: ignore[assignment]
     wp_mod.stamp_orderbook_freshness = _traced_stamp  # type: ignore[assignment]
+    ob_mod.OrderBookAnalyzer._validate_snapshot = _traced_validate_snap  # type: ignore[method-assign]
     cc_mod.ContextCollector.get_context = _traced_get_ctx  # type: ignore[method-assign]
+    cc_mod.ContextCollector._fetch_derivatives_data = _traced_fetch_deriv  # type: ignore[method-assign]
     mo_mod.EnhancedMarketBot.__init__ = _traced_bot_init  # type: ignore[method-assign]
     mo_mod.EnhancedMarketBot._process_window = _traced_process_window  # type: ignore[method-assign]
     mo_mod.EnhancedMarketBot._capture_flow_checkpoint_at_cutoff = _traced_capture_cp  # type: ignore[method-assign]
@@ -1523,7 +1700,9 @@ def install_hooks(observer: SameLoopObserver):
     def _uninstall() -> None:
         wp_mod.fetch_orderbook_with_retry = orig_fetch_ob  # type: ignore[assignment]
         wp_mod.stamp_orderbook_freshness = orig_stamp  # type: ignore[assignment]
+        ob_mod.OrderBookAnalyzer._validate_snapshot = orig_validate_snap  # type: ignore[method-assign]
         cc_mod.ContextCollector.get_context = orig_get_ctx  # type: ignore[method-assign]
+        cc_mod.ContextCollector._fetch_derivatives_data = orig_fetch_deriv  # type: ignore[method-assign]
         mo_mod.EnhancedMarketBot.__init__ = orig_bot_init  # type: ignore[method-assign]
         mo_mod.EnhancedMarketBot._process_window = orig_process_window  # type: ignore[method-assign]
         mo_mod.EnhancedMarketBot._capture_flow_checkpoint_at_cutoff = orig_capture_cp  # type: ignore[method-assign]
@@ -1868,18 +2047,22 @@ def main() -> int:
     rss_end = round(proc.memory_info().rss / (1024 * 1024), 3)
     threads_end = [{"name": t.name, "daemon": t.daemon, "alive": t.is_alive()} for t in threading.enumerate()]
 
+    raw_capture_summary: Optional[Dict[str, Any]] = None
     if observer is not None:
         for name, rows in (
             ("orderbook_schedule_trace.jsonl", observer.schedule_trace),
             ("same_loop_checkpoints.jsonl", observer.checkpoints),
             ("sync_checkpoint_events.jsonl", observer.sync_events),
             ("drain_events.jsonl", observer.drain_events),
+            ("raw_orderbook_snapshots.jsonl", observer.raw_orderbook_snapshots),
+            ("raw_derivatives_fetches.jsonl", observer.raw_derivatives_fetches),
         ):
             (out_dir / name).write_text(
                 "\n".join(json.dumps(r) for r in rows) + ("\n" if rows else ""),
                 encoding="utf-8",
             )
         same_loop_summary: Dict[str, Any] = observer.build_summary()
+        raw_capture_summary = observer.build_raw_capture_summary()
     else:
         same_loop_summary = {
             "gate_status": "NOT_INSTRUMENTED",
@@ -1901,6 +2084,7 @@ def main() -> int:
         "loopback_guard_self_test": loopback_guard_self_test,
         "offline_tripwire_self_test": offline_tripwire_self_test,
         "same_loop": same_loop_summary,
+        "raw_capture_summary": raw_capture_summary,
         "fake_trades_written": fake_trades_written,
         "rss_start_mb": rss_start,
         "rss_end_mb": rss_end,
