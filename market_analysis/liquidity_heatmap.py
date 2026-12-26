@@ -144,6 +144,8 @@ class LiquidityHeatmap:
         volumes: List[float],
         sides: List[str],
         timestamps: List[int],
+        *,
+        _already_normalized: bool = False,
     ) -> List[Dict[str, Any]]:
         """Calcula clusters sem mutar o estado da instância."""
         if len(prices) < self.min_trades_per_cluster:
@@ -151,7 +153,13 @@ class LiquidityHeatmap:
         if not prices:
             return []
 
-        clusters = self._cluster_trades(prices, volumes, sides, timestamps)
+        clusters = self._cluster_trades(
+            prices,
+            volumes,
+            sides,
+            timestamps,
+            _already_normalized=_already_normalized,
+        )
         clusters.sort(
             key=lambda c: (c["total_volume"], c["last_seen_ms"]),
             reverse=True,
@@ -228,7 +236,13 @@ class LiquidityHeatmap:
         prev_ts_corrections = self._timestamp_corrections
         prev_invalid_ts = self._invalid_timestamps
         try:
-            clusters = self._compute_clusters(prices, volumes, sides, timestamps)
+            clusters = self._compute_clusters(
+                prices,
+                volumes,
+                sides,
+                timestamps,
+                _already_normalized=(pending is not None),
+            )
         except Exception:
             self._timestamp_corrections = prev_ts_corrections
             self._invalid_timestamps = prev_invalid_ts
@@ -244,6 +258,8 @@ class LiquidityHeatmap:
         volumes: List[float],
         sides: List[str],
         timestamps: List[int],
+        *,
+        _already_normalized: bool = False,
     ) -> List[Dict[str, Any]]:
         if not math.isfinite(self.cluster_threshold_pct) or self.cluster_threshold_pct < 0:
             raise ValueError("cluster_threshold_pct inválido (não finito/negativo)")
@@ -251,10 +267,18 @@ class LiquidityHeatmap:
         if _rust_heatmap_groups is not None:
             # Normaliza antes do backend nativo para manter contrato único
             # sem `except TypeError:` que possa mascarar erro de programação.
-            normalized_prices = [float(p) for p in prices]
-            normalized_volumes = [float(v) for v in volumes]
-            normalized_sides = [_norm_side(s) for s in sides]
-            normalized_timestamps = [int(t) for t in timestamps]
+            # No caminho vindo de add_trade (_already_normalized=True), os 4
+            # buffers já foram validados e normalizados na ingestão.
+            if _already_normalized:
+                normalized_prices = prices
+                normalized_volumes = volumes
+                normalized_sides = sides
+                normalized_timestamps = timestamps
+            else:
+                normalized_prices = [float(p) for p in prices]
+                normalized_volumes = [float(v) for v in volumes]
+                normalized_sides = [_norm_side(s) for s in sides]
+                normalized_timestamps = [int(t) for t in timestamps]
             groups = _rust_heatmap_groups(
                 normalized_prices,
                 normalized_volumes,
