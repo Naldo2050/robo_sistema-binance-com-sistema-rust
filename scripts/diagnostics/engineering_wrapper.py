@@ -440,22 +440,220 @@ class SelfContainedTripwire:
             }
 
 
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _snapshot_buffer_for_fence(
+    tb: Any,
+    fence: Any,
+    *,
+    check_already_released: bool = False,
+) -> Dict[str, Any]:
+    """Lê atomicamente o estado do AsyncTradeBuffer separado em seq <= cutoff e seq > cutoff.
+
+    Respeita a ordem de locks do AsyncTradeBuffer (_buffer_lock seguido de _processing_lock,
+    nunca aninhados) e não altera ordem, filas nem estado do processamento.
+    """
+    cutoff_seq = getattr(fence, "cutoff_seq", None)
+    cutoff_valid = _is_strict_int(cutoff_seq) and int(cutoff_seq) >= 0
+    buf_lock = getattr(tb, "_buffer_lock", None)
+    proc_lock = getattr(tb, "_processing_lock", None)
+
+    if buf_lock is None:
+        return {
+            "already_released": False,
+            "seq_inspection_valid": False,
+            "in_flight_pre_cutoff": 0,
+            "in_flight_post_cutoff": 0,
+            "queued_pre_cutoff": 0,
+            "queued_post_cutoff": 0,
+            "pre_cutoff_seqs_sample": [],
+            "post_cutoff_seq_range": None,
+            "shutdown_drops_since_open": 0,
+            "in_flight_total": 0,
+            "queued_total": 0,
+            "accepted_total": None,
+            "processed_total": None,
+            "active_fences_in_deque": None,
+        }
+
+    seq_valid = bool(cutoff_valid)
+    in_flight_pre = 0
+    in_flight_post = 0
+    queued_pre = 0
+    queued_post = 0
+    pre_seqs_sample: List[int] = []
+    post_min_seq: Optional[int] = None
+    post_max_seq: Optional[int] = None
+    accepted_total: Optional[int] = None
+    shutdown_drops_since_open = 0
+    in_flight_total = 0
+    queued_total = 0
+    active_fences_in_deque: Optional[int] = None
+
+    with buf_lock:
+        if check_already_released and bool(getattr(fence, "released", False)):
+            return {"already_released": True}
+
+        raw_if_count = getattr(tb, "_in_flight_count", None)
+        raw_if_items = getattr(tb, "_current_in_flight_trades", None)
+        raw_buf = getattr(tb, "_buffer", None)
+
+        if not (
+            _is_strict_int(raw_if_count)
+            and int(raw_if_count) >= 0
+            and isinstance(raw_if_items, list)
+            and len(raw_if_items) == int(raw_if_count)
+            and raw_buf is not None
+            and hasattr(raw_buf, "__len__")
+            and hasattr(raw_buf, "__iter__")
+        ):
+            seq_valid = False
+
+        if isinstance(raw_if_items, list):
+            in_flight_total = len(raw_if_items)
+            for item in raw_if_items:
+                if (
+                    isinstance(item, tuple)
+                    and len(item) >= 3
+                    and _is_strict_int(item[2])
+                    and int(item[2]) > 0
+                    and cutoff_valid
+                ):
+                    seq = int(item[2])
+                    if seq <= int(cutoff_seq):
+                        in_flight_pre += 1
+                        if len(pre_seqs_sample) < 16:
+                            pre_seqs_sample.append(seq)
+                    else:
+                        in_flight_post += 1
+                        post_min_seq = seq if post_min_seq is None else min(post_min_seq, seq)
+                        post_max_seq = seq if post_max_seq is None else max(post_max_seq, seq)
+                else:
+                    seq_valid = False
+
+        if raw_buf is not None and hasattr(raw_buf, "__iter__"):
+            buf_snapshot = list(raw_buf)
+            queued_total = len(buf_snapshot)
+            for item in buf_snapshot:
+                if (
+                    isinstance(item, tuple)
+                    and len(item) >= 3
+                    and _is_strict_int(item[2])
+                    and int(item[2]) > 0
+                    and cutoff_valid
+                ):
+                    seq = int(item[2])
+                    if seq <= int(cutoff_seq):
+                        queued_pre += 1
+                        if len(pre_seqs_sample) < 16:
+                            pre_seqs_sample.append(seq)
+                    else:
+                        queued_post += 1
+                        post_min_seq = seq if post_min_seq is None else min(post_min_seq, seq)
+                        post_max_seq = seq if post_max_seq is None else max(post_max_seq, seq)
+                else:
+                    seq_valid = False
+
+        raw_acc = getattr(tb, "_total_accepted_trades", None)
+        if _is_strict_int(raw_acc) and int(raw_acc) >= 0:
+            accepted_total = int(raw_acc)
+        else:
+            seq_valid = False
+
+        raw_drop_sd = getattr(tb, "_dropped_shutdown_trades", None)
+        raw_base_sd = getattr(fence, "baseline_shutdown_drops", 0)
+        if _is_strict_int(raw_drop_sd) and _is_strict_int(raw_base_sd):
+            diff_sd = int(raw_drop_sd) - int(raw_base_sd)
+            if diff_sd < 0:
+                seq_valid = False
+            else:
+                shutdown_drops_since_open = diff_sd
+        else:
+            seq_valid = False
+
+        raw_fences = getattr(tb, "_fences", None)
+        if raw_fences is not None and hasattr(raw_fences, "__len__"):
+            active_fences_in_deque = sum(
+                1 for f in raw_fences if not bool(getattr(f, "released", False))
+            )
+        else:
+            seq_valid = False
+
+    processed_total: Optional[int] = None
+    if proc_lock is not None:
+        with proc_lock:
+            raw_proc = getattr(tb, "_total_trades_processed", None)
+            if _is_strict_int(raw_proc) and int(raw_proc) >= 0:
+                processed_total = int(raw_proc)
+            else:
+                seq_valid = False
+    else:
+        seq_valid = False
+
+    return {
+        "already_released": False,
+        "seq_inspection_valid": seq_valid,
+        "in_flight_pre_cutoff": in_flight_pre,
+        "in_flight_post_cutoff": in_flight_post,
+        "queued_pre_cutoff": queued_pre,
+        "queued_post_cutoff": queued_post,
+        "pre_cutoff_seqs_sample": pre_seqs_sample,
+        "post_cutoff_seq_range": (
+            [post_min_seq, post_max_seq]
+            if (post_min_seq is not None and post_max_seq is not None)
+            else None
+        ),
+        "shutdown_drops_since_open": shutdown_drops_since_open,
+        "in_flight_total": in_flight_total,
+        "queued_total": queued_total,
+        "accepted_total": accepted_total,
+        "processed_total": processed_total,
+        "active_fences_in_deque": active_fences_in_deque,
+    }
+
+
 class SameLoopObserver:
-    """Coletor read-only idêntico ao contrato do wrapper v3."""
+    """Coletor read-only por BufferCutoffFence real (pré vs pós-cutoff)."""
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
+        self._tls = threading.local()
+        self.hooks_installed: bool = False
         self.schedule_trace: List[Dict[str, Any]] = []
         self.checkpoints: List[Dict[str, Any]] = []
         self.sync_events: List[Dict[str, Any]] = []
         self.drain_events: List[Dict[str, Any]] = []
+
+        self._fences_by_key: Dict[Tuple[int, int], Dict[str, Any]] = {}
         self.fences_opened: int = 0
         self.fences_released: int = 0
+        self.untracked_fence_releases: int = 0
+        self.unassociated_fences_count: int = 0
+        self.invalid_seq_inspections: int = 0
+
+        self.pre_cutoff_in_flight_max: int = 0
+        self.pre_cutoff_queued_max: int = 0
+        self.pre_cutoff_pending_max: int = 0
+        self.pre_cutoff_pending_fences_count: int = 0
+        self.pre_cutoff_shutdown_drops_total: int = 0
+
+        self.post_cutoff_in_flight_max: int = 0
+        self.post_cutoff_queued_max: int = 0
+        self.post_cutoff_pending_max: int = 0
+        self.in_flight_total_at_release_max: int = 0
         self.in_flight_max: int = 0
+
+        self.window_snapshots_observed: int = 0
+        self.in_flight_post_window_snapshot_max: int = 0
+
         self.bot_ref: Optional[Any] = None
+        self.tb_ref: Optional[Any] = None
         self.wp_ref: Optional[Any] = None
         self._sync_checks: int = 0
         self._sync_incomplete_count: int = 0
+        self._unmatched_sync_checks: int = 0
         self._drain_checks: int = 0
         self._buffer_drain_timeout_count: int = 0
         self._queue_block_timeouts: Optional[int] = None
@@ -473,16 +671,318 @@ class SameLoopObserver:
         with self.lock:
             self.schedule_trace.append(rec)
 
-    def observe_flow_checkpoint(self, *, close_ms: int, coherent: Any, checkpoint: Any) -> None:
-        coherent_bool = bool(coherent) if isinstance(coherent, bool) else None
+    def _find_fence_record_unlocked(
+        self,
+        fence: Any,
+        buffer: Any = None,
+    ) -> Optional[Dict[str, Any]]:
+        fence_id = getattr(fence, "fence_id", None)
+        if buffer is not None and _is_strict_int(fence_id):
+            rec = self._fences_by_key.get((id(buffer), int(fence_id)))
+            if rec is not None:
+                return rec
+        for rec in self._fences_by_key.values():
+            if rec.get("fence_obj") is fence:
+                return rec
+        return None
+
+    def observe_fence_open(
+        self,
+        *,
+        tb: Any,
+        fence: Any,
+        bot: Any = None,
+        explicit_close_ms: Optional[int] = None,
+        tentative_close_ms: Optional[int] = None,
+    ) -> None:
+        if fence is None:
+            return
+        open_snap = _snapshot_buffer_for_fence(tb, fence)
+        fence_id = getattr(fence, "fence_id", None)
+        cutoff_seq = getattr(fence, "cutoff_seq", None)
+        valid_ids = (
+            _is_strict_int(fence_id)
+            and int(fence_id) > 0
+            and _is_strict_int(cutoff_seq)
+            and int(cutoff_seq) >= 0
+        )
+        now_wall = int(time.time() * 1000)
+        now_mono = time.monotonic() * 1000.0
+
+        with self.lock:
+            self.tb_ref = tb
+            if bot is not None and self.bot_ref is None:
+                self.bot_ref = bot
+            self.fences_opened += 1
+            key = (
+                (id(tb), int(fence_id))
+                if _is_strict_int(fence_id)
+                else (id(tb), -self.fences_opened)
+            )
+            duplicate_key = key in self._fences_by_key
+            self._fences_by_key[key] = {
+                "key": key,
+                "fence_obj": fence,
+                "tb_ref": tb,
+                "fence_id": int(fence_id) if _is_strict_int(fence_id) else None,
+                "cutoff_seq": int(cutoff_seq) if _is_strict_int(cutoff_seq) else None,
+                "close_ms": None,
+                "tentative_close_ms": None,
+                "close_ms_confirmed": False,
+                "association_ambiguous": (not valid_ids) or duplicate_key,
+                "opened_wall_ms": now_wall,
+                "opened_mono_ms": now_mono,
+                "open_snapshot": open_snap,
+                "sync_events_count": 0,
+                "sync_coherent": None,
+                "sync_is_incomplete": None,
+                "released": False,
+            }
+
+        if tentative_close_ms is not None:
+            self.associate_fence_close_ms(
+                fence, tentative_close_ms, buffer=tb, tentative=True
+            )
+        if explicit_close_ms is not None:
+            self.associate_fence_close_ms(
+                fence, explicit_close_ms, buffer=tb, tentative=False
+            )
+
+    def associate_fence_close_ms(
+        self,
+        fence: Any,
+        close_ms: Optional[int],
+        *,
+        buffer: Any = None,
+        tentative: bool = False,
+    ) -> None:
+        if fence is None:
+            return
+        with self.lock:
+            rec = self._find_fence_record_unlocked(fence, buffer=buffer)
+            if rec is None:
+                return
+            if not _is_strict_int(close_ms) or int(close_ms) <= 0:
+                if not tentative:
+                    rec["association_ambiguous"] = True
+                    rec["close_ms_confirmed"] = False
+                return
+            cms = int(close_ms)
+            if tentative:
+                if rec["tentative_close_ms"] is None:
+                    rec["tentative_close_ms"] = cms
+                elif rec["tentative_close_ms"] != cms:
+                    rec["association_ambiguous"] = True
+                    rec["close_ms_confirmed"] = False
+                return
+
+            if (
+                rec["tentative_close_ms"] is not None
+                and rec["tentative_close_ms"] != cms
+            ):
+                rec["association_ambiguous"] = True
+                rec["close_ms_confirmed"] = False
+            elif rec["close_ms_confirmed"] and rec["close_ms"] != cms:
+                rec["association_ambiguous"] = True
+                rec["close_ms_confirmed"] = False
+            elif not rec["association_ambiguous"]:
+                rec["close_ms"] = cms
+                rec["close_ms_confirmed"] = True
+
+    def record_fence_release(
+        self,
+        *,
+        tb: Any,
+        fence: Any,
+        pre_release_snap: Dict[str, Any],
+        released_confirmed: bool,
+        buf_stats: Dict[str, Any],
+    ) -> None:
+        now_wall = int(time.time() * 1000)
+        now_mono = time.monotonic() * 1000.0
+        if_pre = int(pre_release_snap.get("in_flight_pre_cutoff", 0))
+        if_post = int(pre_release_snap.get("in_flight_post_cutoff", 0))
+        q_pre = int(pre_release_snap.get("queued_pre_cutoff", 0))
+        q_post = int(pre_release_snap.get("queued_post_cutoff", 0))
+        pend_pre = if_pre + q_pre
+        pend_post = if_post + q_post
+        drops_since_open = int(pre_release_snap.get("shutdown_drops_since_open", 0))
+
+        with self.lock:
+            self.tb_ref = tb
+            q_timeouts: Optional[int] = None
+            target_wp = self.wp_ref or (
+                getattr(self.bot_ref, "window_processor", None)
+                if self.bot_ref is not None
+                else None
+            )
+            if target_wp is not None:
+                raw_q = getattr(target_wp, "queue_block_timeouts_total", None)
+                if _is_strict_int(raw_q):
+                    q_timeouts = int(raw_q)
+                    self._queue_block_timeouts = q_timeouts
+
+            self.pre_cutoff_in_flight_max = max(self.pre_cutoff_in_flight_max, if_pre)
+            self.pre_cutoff_queued_max = max(self.pre_cutoff_queued_max, q_pre)
+            self.pre_cutoff_pending_max = max(self.pre_cutoff_pending_max, pend_pre)
+            if pend_pre > 0:
+                self.pre_cutoff_pending_fences_count += 1
+            if drops_since_open > 0:
+                self.pre_cutoff_shutdown_drops_total += drops_since_open
+
+            self.post_cutoff_in_flight_max = max(self.post_cutoff_in_flight_max, if_post)
+            self.post_cutoff_queued_max = max(self.post_cutoff_queued_max, q_post)
+            self.post_cutoff_pending_max = max(self.post_cutoff_pending_max, pend_post)
+            self.in_flight_total_at_release_max = max(
+                self.in_flight_total_at_release_max, if_pre + if_post
+            )
+            self.in_flight_max = self.pre_cutoff_in_flight_max
+
+            rec = self._find_fence_record_unlocked(fence, buffer=tb)
+            if rec is None or rec.get("released") is True:
+                self.untracked_fence_releases += 1
+                if not (pre_release_snap.get("seq_inspection_valid") and released_confirmed):
+                    self.invalid_seq_inspections += 1
+                self.checkpoints.append({
+                    "idx": len(self.checkpoints),
+                    "fence_id": getattr(fence, "fence_id", None),
+                    "cutoff_seq": getattr(fence, "cutoff_seq", None),
+                    "close_ms": None,
+                    "close_ms_associated": False,
+                    "association_ambiguous": True,
+                    "untracked_release": True,
+                    "opened_wall_ms": None,
+                    "wall_ms": now_wall,
+                    "hold_duration_ms": None,
+                    "seq_inspection_valid": bool(pre_release_snap.get("seq_inspection_valid")),
+                    "released_confirmed": released_confirmed,
+                    "in_flight": if_pre,
+                    "in_flight_pre_cutoff": if_pre,
+                    "in_flight_post_cutoff": if_post,
+                    "queued_pre_cutoff": q_pre,
+                    "queued_post_cutoff": q_post,
+                    "pending_pre_cutoff": pend_pre,
+                    "pending_post_cutoff": pend_post,
+                    "pre_cutoff_seqs_sample": pre_release_snap.get("pre_cutoff_seqs_sample", []),
+                    "post_cutoff_seq_range": pre_release_snap.get("post_cutoff_seq_range"),
+                    "shutdown_drops_since_open": drops_since_open,
+                    "in_flight_total_at_release": if_pre + if_post,
+                    "queued_total_at_release": q_pre + q_post,
+                    "sync_events_count": 0,
+                    "sync_is_incomplete": None,
+                    "queue_block_timeouts_total": q_timeouts,
+                    "buffer_stats": buf_stats.get("buffer") or {},
+                    "processing_stats": buf_stats.get("processing") or {},
+                })
+                return
+
+            rec["released"] = True
+            self.fences_released += 1
+
+            open_snap = rec.get("open_snapshot") or {}
+            seq_ok = bool(
+                open_snap.get("seq_inspection_valid")
+                and pre_release_snap.get("seq_inspection_valid")
+                and released_confirmed
+            )
+            if not seq_ok:
+                self.invalid_seq_inspections += 1
+
+            close_ms_associated = bool(
+                rec.get("close_ms_confirmed")
+                and (not rec.get("association_ambiguous"))
+                and _is_strict_int(rec.get("close_ms"))
+                and int(rec["close_ms"]) > 0
+            )
+            if not close_ms_associated:
+                self.unassociated_fences_count += 1
+
+            hold_ms: Optional[float] = None
+            if isinstance(rec.get("opened_mono_ms"), (int, float)):
+                hold_ms = round(max(0.0, now_mono - float(rec["opened_mono_ms"])), 3)
+
+            self.checkpoints.append({
+                "idx": len(self.checkpoints),
+                "fence_id": rec.get("fence_id"),
+                "cutoff_seq": rec.get("cutoff_seq"),
+                "close_ms": rec.get("close_ms") if close_ms_associated else None,
+                "close_ms_associated": close_ms_associated,
+                "association_ambiguous": bool(rec.get("association_ambiguous")),
+                "untracked_release": False,
+                "opened_wall_ms": rec.get("opened_wall_ms"),
+                "wall_ms": now_wall,
+                "hold_duration_ms": hold_ms,
+                "seq_inspection_valid": seq_ok,
+                "released_confirmed": released_confirmed,
+                "in_flight": if_pre,
+                "in_flight_pre_cutoff": if_pre,
+                "in_flight_post_cutoff": if_post,
+                "queued_pre_cutoff": q_pre,
+                "queued_post_cutoff": q_post,
+                "pending_pre_cutoff": pend_pre,
+                "pending_post_cutoff": pend_post,
+                "pre_cutoff_seqs_sample": pre_release_snap.get("pre_cutoff_seqs_sample", []),
+                "post_cutoff_seq_range": pre_release_snap.get("post_cutoff_seq_range"),
+                "shutdown_drops_since_open": drops_since_open,
+                "in_flight_total_at_release": if_pre + if_post,
+                "queued_total_at_release": q_pre + q_post,
+                "accepted_at_open": open_snap.get("accepted_total"),
+                "accepted_at_release": pre_release_snap.get("accepted_total"),
+                "processed_at_release": pre_release_snap.get("processed_total"),
+                "sync_events_count": rec.get("sync_events_count", 0),
+                "sync_is_incomplete": rec.get("sync_is_incomplete"),
+                "queue_block_timeouts_total": q_timeouts,
+                "buffer_stats": buf_stats.get("buffer") or {},
+                "processing_stats": buf_stats.get("processing") or {},
+            })
+
+    def observe_flow_checkpoint(self, *, close_ms: Any, coherent: Any, checkpoint: Any) -> None:
+        close_ms_valid = _is_strict_int(close_ms) and int(close_ms) > 0
+        coherent_bool = coherent if isinstance(coherent, bool) else None
         cp_coherent = checkpoint.get("checkpoint_coherent") if isinstance(checkpoint, dict) else None
-        is_incomplete = coherent_bool is False or cp_coherent is False or checkpoint is None
+        is_incomplete = (
+            (not close_ms_valid)
+            or (coherent_bool is not True)
+            or (cp_coherent is False)
+            or (not isinstance(checkpoint, dict))
+        )
+        matched_fence_id: Optional[int] = None
         with self.lock:
             self._sync_checks += 1
             if is_incomplete:
                 self._sync_incomplete_count += 1
+
+            if close_ms_valid:
+                cms = int(close_ms)
+                candidates = [
+                    r
+                    for r in self._fences_by_key.values()
+                    if (not r.get("released"))
+                    and r.get("close_ms_confirmed")
+                    and (not r.get("association_ambiguous"))
+                    and r.get("close_ms") == cms
+                ]
+                if len(candidates) == 1:
+                    target = candidates[0]
+                    target["sync_events_count"] = int(target.get("sync_events_count", 0)) + 1
+                    if target["sync_events_count"] > 1:
+                        target["association_ambiguous"] = True
+                    else:
+                        target["sync_coherent"] = coherent_bool
+                        target["sync_is_incomplete"] = is_incomplete
+                        matched_fence_id = target.get("fence_id")
+                elif len(candidates) > 1:
+                    self._unmatched_sync_checks += 1
+                    for cand in candidates:
+                        cand["association_ambiguous"] = True
+                else:
+                    self._unmatched_sync_checks += 1
+            else:
+                self._unmatched_sync_checks += 1
+
             self.sync_events.append({
-                "close_ms": int(close_ms),
+                "close_ms": int(close_ms) if close_ms_valid else None,
+                "fence_id": matched_fence_id,
                 "coherent_arg": coherent_bool,
                 "checkpoint_coherent": cp_coherent,
                 "is_incomplete": is_incomplete,
@@ -512,36 +1012,47 @@ class SameLoopObserver:
                 "wall_ms": int(time.time() * 1000),
             })
 
-    def observe_window_checkpoint(self, *, bot: Any, close_ms: Optional[int], wp_obj: Any = None) -> None:
-        if self.bot_ref is None:
+    def observe_window_snapshot_complete(
+        self,
+        *,
+        bot: Any,
+        close_ms: Optional[int],
+        wp_obj: Any = None,
+    ) -> None:
+        """Telemetria informativa pós-snapshot (não conta como fence nem reprova pós-cutoff)."""
+        if self.bot_ref is None and bot is not None:
             self.bot_ref = bot
         if wp_obj is not None:
             self.wp_ref = wp_obj
-        tb = getattr(bot, "trades_buffer", None)
+        tb = getattr(bot, "trades_buffer", None) if bot is not None else None
+        if tb is not None and self.tb_ref is None:
+            self.tb_ref = tb
         buf_stats = tb.get_stats() if tb is not None and hasattr(tb, "get_stats") else {}
         in_flight = int((buf_stats.get("buffer") or {}).get("in_flight_count", 0))
         q_timeouts = None
-        target_wp = self.wp_ref or getattr(bot, "window_processor", None)
-        if target_wp is not None and hasattr(target_wp, "queue_block_timeouts_total"):
-            raw_q = getattr(target_wp, "queue_block_timeouts_total")
-            if isinstance(raw_q, int) and not isinstance(raw_q, bool):
-                q_timeouts = raw_q
+        target_wp = self.wp_ref or (getattr(bot, "window_processor", None) if bot is not None else None)
+        if target_wp is not None:
+            raw_q = getattr(target_wp, "queue_block_timeouts_total", None)
+            if _is_strict_int(raw_q):
+                q_timeouts = int(raw_q)
         with self.lock:
-            self.fences_released += 1
-            self.in_flight_max = max(self.in_flight_max, in_flight)
+            self.window_snapshots_observed += 1
+            self.in_flight_post_window_snapshot_max = max(
+                self.in_flight_post_window_snapshot_max, in_flight
+            )
             if q_timeouts is not None:
                 self._queue_block_timeouts = q_timeouts
-            self.checkpoints.append({
-                "close_ms": int(close_ms) if close_ms is not None else None,
-                "wall_ms": int(time.time() * 1000),
-                "in_flight": in_flight,
-                "queue_block_timeouts_total": q_timeouts,
-                "buffer_stats": buf_stats.get("buffer") or {},
-                "processing_stats": buf_stats.get("processing") or {},
-            })
 
     def build_summary(self) -> Dict[str, Any]:
         with self.lock:
+            bot = self.bot_ref
+            tb = self.tb_ref or (getattr(bot, "trades_buffer", None) if bot is not None else None)
+            target_wp = self.wp_ref or (getattr(bot, "window_processor", None) if bot is not None else None)
+            if self._queue_block_timeouts is None and target_wp is not None:
+                raw_q = getattr(target_wp, "queue_block_timeouts_total", None)
+                if _is_strict_int(raw_q):
+                    self._queue_block_timeouts = int(raw_q)
+
             sync_val: Optional[int] = self._sync_incomplete_count if self._sync_checks > 0 else None
             if self._drain_checks > 0 or self._queue_block_timeouts is not None:
                 drain_val: Optional[int] = (
@@ -550,73 +1061,300 @@ class SameLoopObserver:
                 )
             else:
                 drain_val = None
+
+            unreleased_tracked = sum(
+                1
+                for r in self._fences_by_key.values()
+                if (not r.get("released"))
+                or (not bool(getattr(r.get("fence_obj"), "released", False)))
+            )
+            remaining_fences = max(self.fences_opened - self.fences_released, unreleased_tracked)
+            fences_without_sync = sum(
+                1
+                for r in self._fences_by_key.values()
+                if r.get("released") and int(r.get("sync_events_count", 0)) != 1
+            )
+
             out: Dict[str, Any] = {
+                "hooks_installed": self.hooks_installed,
                 "accepted": None,
                 "processed": None,
                 "duplicates": None,
                 "drops": None,
+                "processor_errors": None,
+                "remaining_buffer_at_end": None,
+                "remaining_in_flight_at_end": None,
                 "mass_balance_ok": None,
                 "fences_opened": self.fences_opened,
                 "fences_released": self.fences_released,
-                "remaining_fences": self.fences_opened - self.fences_released,
-                "in_flight_max": self.in_flight_max,
+                "remaining_fences": remaining_fences,
+                "active_fences_at_end": None,
+                "unassociated_fences_count": self.unassociated_fences_count,
+                "untracked_fence_releases": self.untracked_fence_releases,
+                "invalid_seq_inspections": self.invalid_seq_inspections,
+                "fences_without_sync_check": fences_without_sync,
+                "pre_cutoff_in_flight_max": self.pre_cutoff_in_flight_max,
+                "pre_cutoff_queued_max": self.pre_cutoff_queued_max,
+                "pre_cutoff_pending_max": self.pre_cutoff_pending_max,
+                "pre_cutoff_pending_fences_count": self.pre_cutoff_pending_fences_count,
+                "pre_cutoff_shutdown_drops_total": self.pre_cutoff_shutdown_drops_total,
+                "post_cutoff_in_flight_max": self.post_cutoff_in_flight_max,
+                "post_cutoff_queued_max": self.post_cutoff_queued_max,
+                "post_cutoff_pending_max": self.post_cutoff_pending_max,
+                "in_flight_total_at_release_max": self.in_flight_total_at_release_max,
+                "in_flight_max": self.pre_cutoff_in_flight_max,
+                "window_snapshots_observed": self.window_snapshots_observed,
+                "in_flight_post_window_snapshot_max": self.in_flight_post_window_snapshot_max,
                 "checkpoints_count": len(self.checkpoints),
                 "sync_checks_observed": self._sync_checks,
                 "sync_incomplete": sync_val,
+                "unmatched_sync_checks": self._unmatched_sync_checks,
                 "drain_checks_observed": self._drain_checks,
                 "queue_block_timeouts_total": self._queue_block_timeouts,
                 "drain_timeout": drain_val,
             }
-            bot = self.bot_ref
-        if bot is not None:
-            tb = getattr(bot, "trades_buffer", None)
-            if tb is not None and hasattr(tb, "get_stats"):
+
+        if tb is not None:
+            buf_lock = getattr(tb, "_buffer_lock", None)
+            raw_fences = getattr(tb, "_fences", None)
+            if buf_lock is not None and raw_fences is not None and hasattr(raw_fences, "__iter__"):
+                with buf_lock:
+                    out["active_fences_at_end"] = sum(
+                        1 for f in raw_fences if not bool(getattr(f, "released", False))
+                    )
+            if hasattr(tb, "get_stats"):
                 st = tb.get_stats()
                 buf = st.get("buffer") or {}
                 proc_s = st.get("processing") or {}
-                if "total_accepted_trades" in buf and "total_trades" in proc_s and "dropped_trades_count" in buf:
+                req_buf = (
+                    "total_accepted_trades",
+                    "dropped_trades_count",
+                    "processor_error_trades",
+                    "current_size",
+                    "in_flight_count",
+                )
+                if all(k in buf for k in req_buf) and "total_trades" in proc_s:
                     out["accepted"] = int(buf["total_accepted_trades"])
                     out["processed"] = int(proc_s["total_trades"])
                     out["drops"] = int(buf["dropped_trades_count"])
-                    out["mass_balance_ok"] = (out["accepted"] == out["processed"]) and (out["drops"] == 0)
+                    out["processor_errors"] = int(buf["processor_error_trades"])
+                    out["remaining_buffer_at_end"] = int(buf["current_size"])
+                    out["remaining_in_flight_at_end"] = int(buf["in_flight_count"])
+                    out["mass_balance_ok"] = (
+                        out["accepted"] == out["processed"]
+                        and out["drops"] == 0
+                        and out["processor_errors"] == 0
+                        and out["remaining_buffer_at_end"] == 0
+                        and out["remaining_in_flight_at_end"] == 0
+                    )
+
+        if bot is not None:
             dedup = getattr(bot, "trade_dedup", None)
             if dedup is not None and hasattr(dedup, "get_stats"):
                 d_st = dedup.get_stats()
                 if "duplicates" in d_st:
                     out["duplicates"] = int(d_st["duplicates"])
-        out["gate_status"] = evaluate_same_loop_gate(out)
+
+        status, reasons = evaluate_same_loop_gate_details(out)
+        out["gate_status"] = status
+        out["gate_reasons"] = reasons
         return out
 
 
-def evaluate_same_loop_gate(summary: Dict[str, Any]) -> str:
-    """Gate fail-closed: ausência nunca vira PASS."""
+def evaluate_same_loop_gate_details(summary: Dict[str, Any]) -> Tuple[str, List[str]]:
+    """Avalia o gate same_loop_integrity de forma fail-closed.
+
+    - Reprova (FAIL): pendência pré-cutoff (em voo ou na fila), drops desde abertura
+      da fence, fence não liberada, sync_incomplete, drain_timeout ou quebra do
+      balanço global no encerramento.
+    - Não reprova trades pós-cutoff (seq > cutoff_seq).
+    - Qualquer métrica obrigatória ausente, associação incerta de close_ms/fence
+      ou inspeção incompleta produz NOT_INSTRUMENTED (nunca PASS).
+    """
+    if not isinstance(summary, dict):
+        return "NOT_INSTRUMENTED", ["invalid_summary_type"]
+
+    fail_reasons: List[str] = []
+
+    pre_if = summary.get("pre_cutoff_in_flight_max")
+    pre_q = summary.get("pre_cutoff_queued_max")
+    pre_pend = summary.get("pre_cutoff_pending_max")
+    pre_fences = summary.get("pre_cutoff_pending_fences_count")
+    pre_drops = summary.get("pre_cutoff_shutdown_drops_total")
+    if _is_strict_int(pre_if) and pre_if > 0:
+        fail_reasons.append("pre_cutoff_in_flight_nonzero")
+    if _is_strict_int(pre_q) and pre_q > 0:
+        fail_reasons.append("pre_cutoff_queued_nonzero")
+    if _is_strict_int(pre_pend) and pre_pend > 0:
+        fail_reasons.append("pre_cutoff_pending_nonzero")
+    if _is_strict_int(pre_fences) and pre_fences > 0:
+        fail_reasons.append("pre_cutoff_pending_fences_nonzero")
+    if _is_strict_int(pre_drops) and pre_drops > 0:
+        fail_reasons.append("pre_cutoff_shutdown_drops_nonzero")
+
+    rem_fences = summary.get("remaining_fences")
+    f_open = summary.get("fences_opened")
+    f_rel = summary.get("fences_released")
+    act_end = summary.get("active_fences_at_end")
+    if _is_strict_int(rem_fences) and rem_fences != 0:
+        fail_reasons.append("remaining_fences_nonzero")
+    if _is_strict_int(f_open) and _is_strict_int(f_rel) and f_open != f_rel:
+        fail_reasons.append("fences_opened_released_mismatch")
+    if _is_strict_int(act_end) and act_end != 0:
+        fail_reasons.append("active_fences_at_end_nonzero")
+
     sync_val = summary.get("sync_incomplete")
     drain_val = summary.get("drain_timeout")
-    if sync_val is None or drain_val is None:
-        return "NOT_INSTRUMENTED"
-    if sync_val != 0 or drain_val != 0:
-        return "FAIL"
+    if _is_strict_int(sync_val) and sync_val != 0:
+        fail_reasons.append("sync_incomplete_nonzero")
+    if _is_strict_int(drain_val) and drain_val != 0:
+        fail_reasons.append("drain_timeout_nonzero")
+
+    if summary.get("mass_balance_ok") is False:
+        fail_reasons.append("mass_balance_failed")
+    acc = summary.get("accepted")
+    proc = summary.get("processed")
+    drops = summary.get("drops")
+    perr = summary.get("processor_errors")
+    if _is_strict_int(acc) and _is_strict_int(proc) and acc != proc:
+        fail_reasons.append("accepted_processed_mismatch")
+    if _is_strict_int(drops) and drops != 0:
+        fail_reasons.append("drops_nonzero")
+    if _is_strict_int(perr) and perr != 0:
+        fail_reasons.append("processor_errors_nonzero")
+
+    if fail_reasons:
+        return "FAIL", fail_reasons
+
+    indeterminate_reasons: List[str] = []
+    if summary.get("hooks_installed") is not True:
+        indeterminate_reasons.append("hooks_not_installed")
+
+    required_int_fields = (
+        "accepted",
+        "processed",
+        "drops",
+        "processor_errors",
+        "remaining_buffer_at_end",
+        "remaining_in_flight_at_end",
+        "fences_opened",
+        "fences_released",
+        "remaining_fences",
+        "active_fences_at_end",
+        "unassociated_fences_count",
+        "untracked_fence_releases",
+        "invalid_seq_inspections",
+        "fences_without_sync_check",
+        "unmatched_sync_checks",
+        "pre_cutoff_in_flight_max",
+        "pre_cutoff_queued_max",
+        "pre_cutoff_pending_max",
+        "pre_cutoff_pending_fences_count",
+        "pre_cutoff_shutdown_drops_total",
+        "post_cutoff_in_flight_max",
+        "post_cutoff_queued_max",
+        "post_cutoff_pending_max",
+        "checkpoints_count",
+        "sync_checks_observed",
+        "sync_incomplete",
+        "drain_checks_observed",
+        "drain_timeout",
+    )
+    for field in required_int_fields:
+        if not _is_strict_int(summary.get(field)):
+            indeterminate_reasons.append(f"missing_or_invalid:{field}")
+
     if summary.get("mass_balance_ok") is not True:
-        return "FAIL"
-    if summary.get("remaining_fences") != 0:
-        return "FAIL"
-    if summary.get("in_flight_max") != 0:
-        return "FAIL"
-    if summary.get("sync_checks_observed", 0) <= 0:
-        return "NOT_INSTRUMENTED"
-    if summary.get("drain_checks_observed", 0) <= 0 and summary.get("queue_block_timeouts_total") is None:
-        return "NOT_INSTRUMENTED"
-    return "PASS"
+        indeterminate_reasons.append("missing_or_invalid:mass_balance_ok")
+
+    if _is_strict_int(f_open) and f_open <= 0:
+        indeterminate_reasons.append("no_fences_observed")
+    if (
+        _is_strict_int(summary.get("checkpoints_count"))
+        and _is_strict_int(f_rel)
+        and summary["checkpoints_count"] != f_rel
+    ):
+        indeterminate_reasons.append("checkpoints_count_mismatch")
+    if _is_strict_int(summary.get("unassociated_fences_count")) and summary["unassociated_fences_count"] != 0:
+        indeterminate_reasons.append("unassociated_or_ambiguous_fence_close_ms")
+    if _is_strict_int(summary.get("untracked_fence_releases")) and summary["untracked_fence_releases"] != 0:
+        indeterminate_reasons.append("untracked_fence_release")
+    if _is_strict_int(summary.get("invalid_seq_inspections")) and summary["invalid_seq_inspections"] != 0:
+        indeterminate_reasons.append("invalid_seq_inspection")
+    if _is_strict_int(summary.get("fences_without_sync_check")) and summary["fences_without_sync_check"] != 0:
+        indeterminate_reasons.append("fence_without_sync_checkpoint")
+    if _is_strict_int(summary.get("unmatched_sync_checks")) and summary["unmatched_sync_checks"] != 0:
+        indeterminate_reasons.append("unmatched_sync_checkpoint")
+    if _is_strict_int(summary.get("sync_checks_observed")) and summary["sync_checks_observed"] <= 0:
+        indeterminate_reasons.append("no_sync_checks_observed")
+    if (
+        _is_strict_int(summary.get("drain_checks_observed"))
+        and summary["drain_checks_observed"] <= 0
+        and not _is_strict_int(summary.get("queue_block_timeouts_total"))
+    ):
+        indeterminate_reasons.append("no_drain_or_queue_timeout_observed")
+    if _is_strict_int(summary.get("post_cutoff_in_flight_max")) and summary["post_cutoff_in_flight_max"] < 0:
+        indeterminate_reasons.append("negative_post_cutoff_in_flight")
+    if _is_strict_int(summary.get("post_cutoff_queued_max")) and summary["post_cutoff_queued_max"] < 0:
+        indeterminate_reasons.append("negative_post_cutoff_queued")
+
+    if indeterminate_reasons:
+        return "NOT_INSTRUMENTED", indeterminate_reasons
+
+    return "PASS", []
 
 
-def install_hooks(observer: SameLoopObserver) -> None:
-    """Instala hooks read-only em módulos de produção sem alterar comportamento."""
+def evaluate_same_loop_gate(summary: Dict[str, Any]) -> str:
+    """Gate fail-closed: ausência ou incerteza nunca vira PASS."""
+    status, _reasons = evaluate_same_loop_gate_details(summary)
+    return status
+
+
+def _compute_expected_window_close_ms(bot: Any) -> Optional[int]:
+    """Calcula close_ms da janela prestes a fechar em EnhancedMarketBot._process_window (somente leitura)."""
+    window_data = getattr(bot, "window_data", None)
+    if not window_data:
+        return None
+    end_ms = getattr(bot, "window_end_ms", None)
+    if _is_strict_int(end_ms) and int(end_ms) > 0:
+        return int(end_ms)
+    last_ts = max(
+        (
+            int(t.get("T", 0))
+            for t in window_data
+            if isinstance(t, dict) and _is_strict_int(t.get("T")) and int(t.get("T", 0)) > 0
+        ),
+        default=0,
+    )
+    next_boundary = getattr(bot, "_next_boundary_ms", None)
+    if last_ts > 0 and callable(next_boundary):
+        computed = next_boundary(last_ts)
+        if _is_strict_int(computed) and int(computed) > 0:
+            return int(computed)
+    return None
+
+
+def install_hooks(observer: SameLoopObserver):
+    """Instala hooks read-only em módulos de produção sem alterar comportamento.
+
+    Retorna função ``uninstall()`` para restauração limpa em testes offline.
+    """
     import fetchers.context_collector as cc_mod
     import market_orchestrator.market_orchestrator as mo_mod
     import market_orchestrator.windows.window_processor as wp_mod
     import trading.trade_buffer as tb_mod
 
     orig_fetch_ob = wp_mod.fetch_orderbook_with_retry
+    orig_stamp = wp_mod.stamp_orderbook_freshness
+    orig_get_ctx = cc_mod.ContextCollector.get_context
+    orig_bot_init = mo_mod.EnhancedMarketBot.__init__
+    orig_process_window = mo_mod.EnhancedMarketBot._process_window
+    orig_capture_cp = mo_mod.EnhancedMarketBot._capture_flow_checkpoint_at_cutoff
+    orig_open_fence = tb_mod.AsyncTradeBuffer.open_cutoff_fence
+    orig_release_fence = tb_mod.AsyncTradeBuffer.release_cutoff_fence
+    orig_stop_and_drain = tb_mod.AsyncTradeBuffer.stop
+    orig_process_snap = wp_mod.process_window_snapshot
+    orig_wp_start = wp_mod.WindowProcessor.start
 
     def _traced_fetch_ob(bot, close_ms, *args, **kwargs):
         observer.record_trace("fetch_ob_start", int(close_ms))
@@ -629,10 +1367,6 @@ def install_hooks(observer: SameLoopObserver) -> None:
         })
         return res
 
-    wp_mod.fetch_orderbook_with_retry = _traced_fetch_ob  # type: ignore[assignment]
-
-    orig_stamp = wp_mod.stamp_orderbook_freshness
-
     def _traced_stamp(ob_event, *args, **kwargs):
         close_ms = kwargs.get("close_ms")
         res = orig_stamp(ob_event, *args, **kwargs)
@@ -644,10 +1378,6 @@ def install_hooks(observer: SameLoopObserver) -> None:
         })
         return res
 
-    wp_mod.stamp_orderbook_freshness = _traced_stamp  # type: ignore[assignment]
-
-    orig_get_ctx = cc_mod.ContextCollector.get_context
-
     def _traced_get_ctx(self, *args, **kwargs):
         observer.record_trace("get_context_start", None)
         try:
@@ -655,24 +1385,110 @@ def install_hooks(observer: SameLoopObserver) -> None:
         finally:
             observer.record_trace("get_context_end", None)
 
-    cc_mod.ContextCollector.get_context = _traced_get_ctx  # type: ignore[method-assign]
+    def _traced_bot_init(self, *args, **kwargs):
+        orig_bot_init(self, *args, **kwargs)
+        with observer.lock:
+            observer.bot_ref = self
+            tb = getattr(self, "trades_buffer", None)
+            if tb is not None:
+                observer.tb_ref = tb
 
-    orig_capture_cp = mo_mod.EnhancedMarketBot._capture_flow_checkpoint_at_cutoff
+    def _traced_open_fence(self, *args, **kwargs):
+        fence = orig_open_fence(self, *args, **kwargs)
+        active_pw_close_ms = getattr(observer._tls, "active_process_window_close_ms", None)
+        bot = observer.bot_ref
+        tentative_cms: Optional[int] = None
+        if active_pw_close_ms is None and bot is not None and getattr(bot, "trades_buffer", None) is self:
+            raw_end = getattr(bot, "window_end_ms", None)
+            if _is_strict_int(raw_end) and int(raw_end) > 0 and bool(getattr(bot, "window_data", None)):
+                tentative_cms = int(raw_end)
+        observer.observe_fence_open(
+            tb=self,
+            fence=fence,
+            bot=bot,
+            explicit_close_ms=active_pw_close_ms,
+            tentative_close_ms=tentative_cms,
+        )
+        return fence
+
+    def _traced_release_fence(self, fence, *args, **kwargs):
+        if fence is None:
+            return orig_release_fence(self, fence, *args, **kwargs)
+        pre_snap = _snapshot_buffer_for_fence(
+            self, fence, check_already_released=True
+        )
+        res = orig_release_fence(self, fence, *args, **kwargs)
+        if pre_snap.get("already_released") is True:
+            return res
+        released_ok = bool(getattr(fence, "released", False))
+        buf_stats = self.get_stats() if hasattr(self, "get_stats") else {}
+        observer.record_fence_release(
+            tb=self,
+            fence=fence,
+            pre_release_snap=pre_snap,
+            released_confirmed=released_ok,
+            buf_stats=buf_stats,
+        )
+        return res
+
+    def _traced_process_window(self, *args, **kwargs):
+        with observer.lock:
+            observer.bot_ref = self
+            tb = getattr(self, "trades_buffer", None)
+            if tb is not None:
+                observer.tb_ref = tb
+        expected_close_ms = _compute_expected_window_close_ms(self)
+        pending_fence = getattr(self, "_pending_boundary_fence", None)
+        tb_obj = getattr(self, "trades_buffer", None)
+        if pending_fence is not None and expected_close_ms is not None:
+            observer.associate_fence_close_ms(
+                pending_fence,
+                expected_close_ms,
+                buffer=tb_obj,
+                tentative=False,
+            )
+        prev_cms = getattr(observer._tls, "active_process_window_close_ms", None)
+        observer._tls.active_process_window_close_ms = expected_close_ms
+        try:
+            res = orig_process_window(self, *args, **kwargs)
+        finally:
+            observer._tls.active_process_window_close_ms = prev_cms
+
+        async_q = getattr(self, "_async_close_queue", None)
+        if async_q is not None and hasattr(async_q, "__iter__"):
+            for entry in list(async_q):
+                if (
+                    isinstance(entry, tuple)
+                    and len(entry) == 2
+                    and entry[0] == "WINDOW_CLOSE"
+                    and isinstance(entry[1], dict)
+                ):
+                    job = entry[1]
+                    if job.get("fence") is not None:
+                        observer.associate_fence_close_ms(
+                            job.get("fence"),
+                            job.get("close_ms"),
+                            buffer=tb_obj,
+                            tentative=False,
+                        )
+        return res
 
     def _traced_capture_cp(self, *args, **kwargs):
+        with observer.lock:
+            if observer.bot_ref is None:
+                observer.bot_ref = self
         cp = orig_capture_cp(self, *args, **kwargs)
+        raw_close_ms = kwargs.get("close_ms", args[0] if args else None)
         observer.observe_flow_checkpoint(
-            close_ms=int(kwargs.get("close_ms", 0)),
+            close_ms=raw_close_ms,
             coherent=kwargs.get("coherent"),
             checkpoint=cp,
         )
         return cp
 
-    mo_mod.EnhancedMarketBot._capture_flow_checkpoint_at_cutoff = _traced_capture_cp  # type: ignore[method-assign]
-
-    orig_stop_and_drain = tb_mod.AsyncTradeBuffer.stop
-
     async def _traced_stop_and_drain(self, *args, **kwargs):
+        with observer.lock:
+            observer.tb_ref = self
         before = self.get_stats() if hasattr(self, "get_stats") else {}
         try:
             return await orig_stop_and_drain(self, *args, **kwargs)
@@ -680,27 +1496,44 @@ def install_hooks(observer: SameLoopObserver) -> None:
             after = self.get_stats() if hasattr(self, "get_stats") else {}
             observer.observe_buffer_drain(before_stats=before, after_stats=after)
 
-    tb_mod.AsyncTradeBuffer.stop = _traced_stop_and_drain  # type: ignore[method-assign]
-
-    orig_process_snap = wp_mod.process_window_snapshot
-
     def _traced_process_snap(bot, window_data, close_ms=None, cancel_event=None):
-        with observer.lock:
-            observer.fences_opened += 1
         try:
             return orig_process_snap(bot, window_data, close_ms=close_ms, cancel_event=cancel_event)
         finally:
-            observer.observe_window_checkpoint(bot=bot, close_ms=close_ms)
-
-    wp_mod.process_window_snapshot = _traced_process_snap  # type: ignore[assignment]
-
-    orig_wp_start = wp_mod.WindowProcessor.start
+            observer.observe_window_snapshot_complete(bot=bot, close_ms=close_ms)
 
     def _traced_wp_start(self, *args, **kwargs):
         observer.wp_ref = self
         return orig_wp_start(self, *args, **kwargs)
 
+    wp_mod.fetch_orderbook_with_retry = _traced_fetch_ob  # type: ignore[assignment]
+    wp_mod.stamp_orderbook_freshness = _traced_stamp  # type: ignore[assignment]
+    cc_mod.ContextCollector.get_context = _traced_get_ctx  # type: ignore[method-assign]
+    mo_mod.EnhancedMarketBot.__init__ = _traced_bot_init  # type: ignore[method-assign]
+    mo_mod.EnhancedMarketBot._process_window = _traced_process_window  # type: ignore[method-assign]
+    mo_mod.EnhancedMarketBot._capture_flow_checkpoint_at_cutoff = _traced_capture_cp  # type: ignore[method-assign]
+    tb_mod.AsyncTradeBuffer.open_cutoff_fence = _traced_open_fence  # type: ignore[method-assign]
+    tb_mod.AsyncTradeBuffer.release_cutoff_fence = _traced_release_fence  # type: ignore[method-assign]
+    tb_mod.AsyncTradeBuffer.stop = _traced_stop_and_drain  # type: ignore[method-assign]
+    wp_mod.process_window_snapshot = _traced_process_snap  # type: ignore[assignment]
     wp_mod.WindowProcessor.start = _traced_wp_start  # type: ignore[method-assign]
+    with observer.lock:
+        observer.hooks_installed = True
+
+    def _uninstall() -> None:
+        wp_mod.fetch_orderbook_with_retry = orig_fetch_ob  # type: ignore[assignment]
+        wp_mod.stamp_orderbook_freshness = orig_stamp  # type: ignore[assignment]
+        cc_mod.ContextCollector.get_context = orig_get_ctx  # type: ignore[method-assign]
+        mo_mod.EnhancedMarketBot.__init__ = orig_bot_init  # type: ignore[method-assign]
+        mo_mod.EnhancedMarketBot._process_window = orig_process_window  # type: ignore[method-assign]
+        mo_mod.EnhancedMarketBot._capture_flow_checkpoint_at_cutoff = orig_capture_cp  # type: ignore[method-assign]
+        tb_mod.AsyncTradeBuffer.open_cutoff_fence = orig_open_fence  # type: ignore[method-assign]
+        tb_mod.AsyncTradeBuffer.release_cutoff_fence = orig_release_fence  # type: ignore[method-assign]
+        tb_mod.AsyncTradeBuffer.stop = orig_stop_and_drain  # type: ignore[method-assign]
+        wp_mod.process_window_snapshot = orig_process_snap  # type: ignore[assignment]
+        wp_mod.WindowProcessor.start = orig_wp_start  # type: ignore[method-assign]
+
+    return _uninstall
 
 
 def configure_safe_env(*, run_id: str, isolated: Dict[str, str], git_sha: str) -> Dict[str, str]:
