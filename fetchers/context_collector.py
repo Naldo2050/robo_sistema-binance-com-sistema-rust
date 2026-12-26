@@ -15,6 +15,7 @@ import aiohttp
 import yfinance as yf
 import pandas as pd
 import logging
+import math
 import threading
 import os
 import random
@@ -1018,41 +1019,80 @@ class ContextCollector:
         return {str(k): v for k, v in sorted(heatmap.items())}
 
     async def _fetch_derivatives_data(self, session: aiohttp.ClientSession):
+        def _parse_finite_float(raw_value: Any) -> Optional[float]:
+            if raw_value is None or isinstance(raw_value, bool):
+                return None
+            try:
+                val = float(raw_value)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            return val if math.isfinite(val) else None
+
         derivatives_data = {}
         for sym in self.derivatives_symbols:
             try:
                 async with session.get(self.funding_api_url, params={'symbol': sym, 'limit': 1}, timeout=aiohttp.ClientTimeout(total=5)) as fr:
                     fr.raise_for_status()
                     fr_data = await fr.json()
-                    funding_rate = float(fr_data[-1]["fundingRate"]) * 100 if fr_data else 0.0
+                    raw_fr = (
+                        fr_data[-1].get("fundingRate")
+                        if isinstance(fr_data, list) and fr_data and isinstance(fr_data[-1], dict)
+                        else None
+                    )
+                    fr_parsed = _parse_finite_float(raw_fr)
+                    funding_rate = fr_parsed * 100.0 if fr_parsed is not None else None
                 async with session.get(self.open_interest_api_url, params={'symbol': sym}, timeout=aiohttp.ClientTimeout(total=5)) as oi:
                     oi.raise_for_status()
                     oi_data = await oi.json()
-                    open_interest = float(oi_data.get("openInterest", 0))
+                    raw_oi = oi_data.get("openInterest") if isinstance(oi_data, dict) else None
+                    open_interest = _parse_finite_float(raw_oi)
                 async with session.get(
                     self.long_short_ratio_api_url,
                     params={'symbol': sym, 'period': '5m', 'limit': 1}, timeout=aiohttp.ClientTimeout(total=5)
                 ) as ls:
                     ls.raise_for_status()
                     ls_data = await ls.json()
-                    long_short_ratio = float(ls_data[0]["longShortRatio"]) if ls_data else 0.0
+                    raw_ls = (
+                        ls_data[0].get("longShortRatio")
+                        if isinstance(ls_data, list) and ls_data and isinstance(ls_data[0], dict)
+                        else None
+                    )
+                    long_short_ratio = _parse_finite_float(raw_ls)
                 liq = await self._fetch_liquidations_data(session, sym, lookback_minutes=int(self.update_interval / 60))
                 heatmap = self._build_liquidation_heatmap(liq)
                 # Deriva longs/shorts_usd de OI + long_short_ratio (dados públicos disponíveis).
                 # A heatmap de liquidações só tem eventos recentes → sempre zero em janelas quietas.
-                price = await self._fetch_symbol_price(session, sym)
-                if open_interest > 0 and long_short_ratio > 0 and price > 0:
+                raw_price = await self._fetch_symbol_price(session, sym)
+                price = _parse_finite_float(raw_price)
+                if (
+                    open_interest is not None
+                    and price is not None
+                    and open_interest >= 0
+                    and price > 0
+                ):
                     _total_oi_usd = open_interest * price
-                    _longs_usd = round((_total_oi_usd * long_short_ratio) / (1 + long_short_ratio), 2)
+                    open_interest_usd = round(_total_oi_usd, 2) if math.isfinite(_total_oi_usd) else None
+                else:
+                    _total_oi_usd = None
+                    open_interest_usd = None
+
+                if (
+                    _total_oi_usd is not None
+                    and math.isfinite(_total_oi_usd)
+                    and long_short_ratio is not None
+                    and long_short_ratio >= 0
+                    and (1.0 + long_short_ratio) > 0
+                ):
+                    _longs_usd = round((_total_oi_usd * long_short_ratio) / (1.0 + long_short_ratio), 2)
                     _shorts_usd = round(_total_oi_usd - _longs_usd, 2)
                     totals = {"longs_usd": _longs_usd, "shorts_usd": _shorts_usd}
                 else:
-                    totals = {"longs_usd": 0, "shorts_usd": 0}
-                open_interest_usd = open_interest * price if price else open_interest
+                    totals = {"longs_usd": None, "shorts_usd": None}
+
                 derivatives_data[sym] = {
-                    "funding_rate_percent": round(funding_rate, 4),
+                    "funding_rate_percent": round(funding_rate, 4) if funding_rate is not None else None,
                     "open_interest": open_interest,
-                    "open_interest_usd": round(open_interest_usd, 2) if open_interest_usd else 0.0,
+                    "open_interest_usd": open_interest_usd,
                     "long_short_ratio": long_short_ratio,
                     "liquidation_heatmap": heatmap,
                     **totals
