@@ -2,9 +2,9 @@
 """
 clock_sync.py - v1.0.0
 ----------------------------------------
-Sincronização de relógio com servidor Binance.
+Sincronização de relógio com servidor Binance USD-M Futures.
 
-Fornece offset entre o relógio local e o horário do servidor Binance,
+Fornece offset entre o relógio local e o horário do servidor Binance USD-M Futures,
 com atualização periódica e compensação automática de drift.
 
 Interface compatível com:
@@ -22,7 +22,7 @@ import requests
 import logging
 from datetime import datetime, timedelta, timezone
 
-_BINANCE_TIME_URL = "https://api.binance.com/api/v3/time"
+_BINANCE_TIME_URL = "https://fapi.binance.com/fapi/v1/time"  # USD-M Futures
 _SYNC_INTERVAL = 60.0  # segundos
 _TIMEOUT = 5.0
 
@@ -62,10 +62,10 @@ class ClockSync:
         self._max_offset_warning = 0.6
         self._last_warning_offset = None
         
-        self.logger.info("🕐 ClockSync iniciado (sincronizando com Binance)")
+        self.logger.info("🕐 ClockSync iniciado (sincronizando com Binance USD-M Futures)")
 
     def _fetch_server_time(self):
-        """Obtém o horário do servidor Binance (em ms)."""
+        """Obtém o horário do servidor Binance USD-M Futures (em ms)."""
         if os.getenv("BOT_TEST_MODE") == "1":
             return 0.0
 
