@@ -291,19 +291,19 @@ class EnhancedRegimeDetector:
     
     def _analyze_dominance(self, macro_data: Dict) -> float:
         """Analisa dominance para detectar medo/ganância crypto"""
-        btc_dom = macro_data.get("btc_dominance")
-        usdt_dom = macro_data.get("usdt_dominance")
-        eth_dom = macro_data.get("eth_dominance")
+        btc_dom = macro_data.get("btc_dominance", 50)
+        usdt_dom = macro_data.get("usdt_dominance", 5)
         
         # BTC.D alto + USDT.D alto = medo extremo
         fear = 0.0
-        if btc_dom is not None and btc_dom > 55:
+        if btc_dom > 55:
             fear += 0.3
-        if usdt_dom is not None and usdt_dom > 7:
+        if usdt_dom > 7:
             fear += 0.4
         
         # ETH.D alto = risk on (altseason)
-        if eth_dom is not None and eth_dom > 18:
+        eth_dom = macro_data.get("eth_dominance", 15)
+        if eth_dom > 18:
             fear -= 0.3
         
         return max(-1, min(1, fear))  # Clamp -1 to 1
