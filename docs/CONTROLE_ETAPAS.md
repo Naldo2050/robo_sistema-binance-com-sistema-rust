@@ -150,3 +150,13 @@
   - offset antigo sem expiracao em `ClockSync` (falhas apos a primeira sync mantem `_offset_sec` e `_is_synced=True`);
   - uso silencioso de horario local (`offset=0.0`) em `get_server_time_ms()` quando nao sincronizado.
 - **E14.3 e demais subetapas continuam `PENDENTES` / nao iniciadas.**
+
+## Registro E14.2 / E14.3
+
+- **E14.2:** ENCERRADA COM LIMITAÇÃO — commits locais `8472be3` e `9a87d2b` (endpoint não testado em rede real).
+- **E14.3:** CONCLUÍDA LOCALMENTE — fallback Binance Spot de dominância removido em `fetchers/macro_data_provider.py` (substituído por chamada única CoinGecko `/global` com lock por loop e rate limit) e `TypeError` corrigido em `market_analysis/regime_detector.py` (`_analyze_dominance`).
+- **Pendências registradas no backlog:**
+  - regime descartado silenciosamente por `TypeError` em `market_orchestrator/ai/ai_payload_builder.py:847-849` (causa raiz corrigida em `regime_detector.py`);
+  - `0.0` fabricado em `fetchers/macro_data_fetcher.py:134-136`;
+  - exemplo `"45.0%"` em `common/ai_payload_integrator.py:81`;
+  - dominâncias fixas em `None` em `market_orchestrator/ai/ai_payload_builder.py:805-807`.

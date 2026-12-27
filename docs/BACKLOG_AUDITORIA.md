@@ -150,3 +150,18 @@ Contagem exata verificada: **68 entradas** com marcador `- ` sob as seções `##
 - **Novas pendências registradas para `E16` (identificadas na revisão de `monitoring/clock_sync.py`):**
   - **Offset antigo sem expiração:** em falhas de sincronização subsequentes, `ClockSync` mantém indefinidamente o último `_offset_sec` e `_is_synced = True` sem checar idade de `_last_sync` (`ABERTO`, etapa `E16`).
   - **Uso de horário local sem sincronização:** enquanto `_is_synced` é `False` (falha inicial), `get_server_time_ms()` retorna `int(time.time() * 1000)` usando offset `0.0` silenciosamente (`ABERTO`, etapa `E16`).
+
+---
+
+## 9. Registro E14.2 / E14.3
+
+- **E14.2 (ENCERRADA COM LIMITAÇÃO):** Endpoint de `monitoring/clock_sync.py` alterado para `https://fapi.binance.com/fapi/v1/time` (commit `8472be3`) e inicialização de thread / `stop()` em `BOT_TEST_MODE` corrigidos (commit `9a87d2b`). Limitação: endpoint não testado em rede real.
+- **E14.3 (CONCLUÍDA LOCALMENTE):**
+  - Removido todo uso de `api.binance.com/api/v3/ticker/24hr` para dominância em `fetchers/macro_data_provider.py`, incluindo `_calculate_dominance_async` e `_calculate_dominance_sync` (sem chamadores externos).
+  - BTC e ETH passam a vir de uma única chamada `https://api.coingecko.com/api/v3/global` protegida por `asyncio.Lock` por event loop, timeout e rate limit (`coingecko: 2.0s`). Falha, chave ausente ou valor inválido retornam `None` (nunca `0.0`, `51.5` ou `17.2`), sem gravar no cache de dominância, com motivo registrado em `_last_dominance_error` e log `WARNING` (sem novas chaves em `macro_data`).
+  - Corrigido `TypeError` em `market_analysis/regime_detector.py` (`_analyze_dominance`): valores `None` não usam defaults (`50`/`5`/`15`), não somam pontuação e não geram sinal.
+- **Pendências registradas / preservadas no backlog (E14.3):**
+  - Regime descartado silenciosamente (`regime_analysis = {}`) em `market_orchestrator/ai/ai_payload_builder.py:847-849` devido ao `TypeError` em `_analyze_dominance()` (causa raiz corrigida em `regime_detector.py`).
+  - `0.0` fabricado em `fetchers/macro_data_fetcher.py:134-136` (`.get("btc", 0)` / `"eth"` / `"usdt"`; módulo não importado em runtime).
+  - Exemplo `"45.0%"` em `common/ai_payload_integrator.py:81` (somente `example_usage()`).
+  - Dominâncias fixas em `None` em `market_orchestrator/ai/ai_payload_builder.py:805-807`.
