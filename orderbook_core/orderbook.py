@@ -460,6 +460,79 @@ class OrderBook:
 
         return True
 
+    def apply_validated_delta(
+        self,
+        bids_delta: List[Tuple[float, float]],
+        asks_delta: List[Tuple[float, float]],
+        final_update_id: int,
+        event_time_ms: Optional[int] = None,
+    ) -> Tuple[List[Tuple[float, float]], List[Tuple[float, float]]]:
+        """Aplica delta já validado pelo sincronizador L2 (Binance USD-M Futures).
+
+        Atualiza os dicionários internos e reconstrói listas ordenadas sob lock.
+        Retorna ``(prev_top_bids, prev_top_asks)`` antes da alteração? Não —
+        para máxima eficiência em OFI, o chamador deve ler ``snapshot_top_levels``
+        antes ou usar o retorno ``(new_bids, new_asks)`` após aplicar.
+        """
+        with self._lock:
+            bids_changed = False
+            for p, q in bids_delta:
+                if q == 0.0:
+                    if p in self._bids_dict:
+                        del self._bids_dict[p]
+                        bids_changed = True
+                else:
+                    if self._bids_dict.get(p) != q:
+                        self._bids_dict[p] = q
+                        bids_changed = True
+
+            asks_changed = False
+            for p, q in asks_delta:
+                if q == 0.0:
+                    if p in self._asks_dict:
+                        del self._asks_dict[p]
+                        asks_changed = True
+                else:
+                    if self._asks_dict.get(p) != q:
+                        self._asks_dict[p] = q
+                        asks_changed = True
+
+            if bids_changed:
+                sorted_bids = sorted(self._bids_dict.items(), key=lambda x: x[0], reverse=True)
+                if len(sorted_bids) > self.max_depth:
+                    sorted_bids = sorted_bids[: self.max_depth]
+                self.bids = [Order(price=p, quantity=q) for p, q in sorted_bids]
+
+            if asks_changed:
+                sorted_asks = sorted(self._asks_dict.items(), key=lambda x: x[0])
+                if len(sorted_asks) > self.max_depth:
+                    sorted_asks = sorted_asks[: self.max_depth]
+                self.asks = [Order(price=p, quantity=q) for p, q in sorted_asks]
+
+            self.last_update_id = int(final_update_id)
+            if event_time_ms is not None and event_time_ms > 0:
+                self.last_update_time = datetime.fromtimestamp(event_time_ms / 1000.0)
+            else:
+                self.last_update_time = datetime.now()
+            self._update_count += 1
+            depth = max(len(self.bids), len(self.asks))
+            if depth > self._max_depth_reached:
+                self._max_depth_reached = depth
+
+            return (
+                [(o.price, o.quantity) for o in self.bids],
+                [(o.price, o.quantity) for o in self.asks],
+            )
+
+    def get_top_levels(self, depth: int = 20) -> Tuple[List[Tuple[float, float]], List[Tuple[float, float]]]:
+        """Snapshot thread-safe dos top N níveis (bids desc, asks asc)."""
+        n = max(1, int(depth))
+        with self._lock:
+            return (
+                [(o.price, o.quantity) for o in self.bids[:n]],
+                [(o.price, o.quantity) for o in self.asks[:n]],
+            )
+
     # --- Basic accessors ---
 
     def get_best_bid(self) -> Optional[float]:
@@ -839,16 +912,20 @@ class OrderBook:
 
     def is_valid(self) -> bool:
         if self.bids:
-            if any(self.bids[i].price < self.bids[i-1].price for i in range(1, len(self.bids))):
+            # Bids devem estar ordenados de forma decrescente (melhor bid primeiro)
+            if any(self.bids[i].price > self.bids[i-1].price for i in range(1, len(self.bids))):
                 return False
         if self.asks:
-            if any(self.asks[i].price > self.asks[i-1].price for i in range(1, len(self.asks))):
+            # Asks devem estar ordenados de forma crescente (melhor ask primeiro)
+            if any(self.asks[i].price < self.asks[i-1].price for i in range(1, len(self.asks))):
                 return False
         best_bid = self.get_best_bid()
         best_ask = self.get_best_ask()
         if best_bid is not None and best_ask is not None and best_ask <= best_bid:
             return False
         for order in self.bids + self.asks:
+            if not (math.isfinite(order.price) and math.isfinite(order.quantity)):
+                return False
             if order.price <= 0 or order.quantity < 0:
                 return False
         return True
