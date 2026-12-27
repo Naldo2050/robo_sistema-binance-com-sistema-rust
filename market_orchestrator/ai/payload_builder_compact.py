@@ -762,6 +762,31 @@ def _build_orderbook(event_data: dict) -> dict:
         if s_val is not None:
             ob["slip_s"] = round(s_val * 100, 2)
 
+    # Métricas L2 contínuas (somente quando realmente presentes; nunca fabricar 0.0)
+    l2_sync = event_data.get("l2_microstructure") or ob_data.get("l2_microstructure")
+    if isinstance(l2_sync, dict):
+        sync_info = l2_sync.get("l2_sync") if isinstance(l2_sync.get("l2_sync"), dict) else {}
+        state = sync_info.get("state") or ("SYNCHRONIZED" if l2_sync.get("is_synchronized") else None)
+        if state:
+            ob["l2_sync_state"] = state
+        if l2_sync.get("is_synchronized") is True and l2_sync.get("fresh_for_decision", True):
+            mp_val = l2_sync.get("microprice")
+            mp_bps = l2_sync.get("microprice_dev_bps")
+            if mp_val is not None:
+                ob["microprice"] = round(float(mp_val), 4)
+            if mp_bps is not None:
+                ob["microprice_dev_bps"] = round(float(mp_bps), 4)
+            ofi_l2 = l2_sync.get("ofi_l2")
+            if isinstance(ofi_l2, dict):
+                for depth_key, out_key in (("top_5", "ofi_l2_t5"), ("top_10", "ofi_l2_t10"), ("top_20", "ofi_l2_t20")):
+                    node = ofi_l2.get(depth_key)
+                    if not isinstance(node, dict):
+                        continue
+                    wins = node.get("windows") if isinstance(node.get("windows"), dict) else {}
+                    w5 = wins.get("5s") or node.get("last_delta")
+                    if isinstance(w5, dict) and w5.get("ofi_weighted_normalized") is not None:
+                        ob[out_key] = round(float(w5["ofi_weighted_normalized"]), 4)
+
     return ob
 
 

@@ -1,10 +1,15 @@
 # institutional/order_flow_imbalance.py
 """
-Order Flow Imbalance (OFI)
+Trade Flow Imbalance (Barras de Agressão Executada — 30s)
 
-Calcula desequilíbrio entre volume comprador e vendedor
-em cada barra de preço. Quando um lado domina 300%+,
-sinaliza movimento iminente.
+NOTA ARQUITETURAL:
+Este módulo calcula desequilíbrio de volume entre trades executados
+(buy_volume / sell_volume em barras de 30s). Ele NÃO implementa o OFI L2
+clássico de alterações de fila do Order Book (Cont, Kukanov & Stoikov, 2014).
+
+Para OFI L2 multinível verdadeiro (Top 5/10/20), use:
+    ``orderbook_core.microstructure.L2MicrostructureTracker``
+    ``orderbook_core.microstructure.compute_level_ofi_delta``
 
 Método #5 do Arsenal Institucional.
 """

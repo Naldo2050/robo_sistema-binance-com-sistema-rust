@@ -10,8 +10,16 @@ from .circuit_breaker import CircuitBreaker, CircuitBreakerConfig  # noqa: F401
 from .constants import THRESHOLDS  # noqa: F401
 from .event_factory import build_emergency_orderbook_event, build_invalid_orderbook_event  # noqa: F401
 from .exceptions import InvalidUpdateError, OrderBookError  # noqa: F401
+from .l2_runtime import L2MicrostructureService  # noqa: F401
+from .l2_stream import BinanceFuturesL2Stream  # noqa: F401
+from .l2_sync import OrderBookSyncManager, SyncState  # noqa: F401
 from .metrics import MetricsTracker, OrderBookMetrics  # noqa: F401
-from .orderbook import OrderBookSnapshot  # noqa: F401
+from .microstructure import (  # noqa: F401
+    L2MicrostructureTracker,
+    compute_level_ofi_delta,
+    compute_microprice,
+)
+from .orderbook import OrderBook, OrderBookSnapshot  # noqa: F401
 from .orderbook_config import OrderBookConfig  # noqa: F401
 from .orderbook_fallback import (  # noqa: F401
     FallbackConfig,
