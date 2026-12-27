@@ -48,6 +48,13 @@ class SweepType(str, Enum):
     BOTH = "both"            # Varredura simultânea de topo e fundo no mesmo candle largo
 
 
+class SweepConfirmationStatus(str, Enum):
+    """Classificação de evidência do Liquidity Sweep (sem superafirmar)."""
+    PRICE_ACTION_ONLY = "PRICE_ACTION_ONLY"
+    FLOW_CONFIRMED = "FLOW_CONFIRMED"
+    INSUFFICIENT_EVIDENCE = "INSUFFICIENT_EVIDENCE"
+
+
 @dataclass
 class SwingLevel:
     """Ponto de inflexão estrutural confirmado."""
@@ -93,7 +100,7 @@ class BOSEvent:
 
 @dataclass
 class LiquiditySweepEvent:
-    """Evento de Liquidity Sweep (excursão + rejeição/reclaim)."""
+    """Evento de Liquidity Sweep (excursão + rejeição/reclaim + evidências de fluxo)."""
     type: SweepType
     level: float
     wick_price: float
@@ -105,6 +112,17 @@ class LiquiditySweepEvent:
     timeframe: str = "1m"
     symbol: str = "BTCUSDT"
     schema_version: str = MARKET_STRUCTURE_SCHEMA_VERSION
+    # Evidências de fluxo / microestrutura (opcionais, sem inventar zeros)
+    volume: Optional[float] = None
+    buy_volume: Optional[float] = None
+    sell_volume: Optional[float] = None
+    cvd_delta: Optional[float] = None
+    ofi_normalized: Optional[float] = None
+    rejection_ratio: Optional[float] = None
+    follow_through_confirmed: Optional[bool] = None
+    cascade_levels_swept: int = 1
+    confirmation_status: str = SweepConfirmationStatus.PRICE_ACTION_ONLY.value
+    confirmation_reasons: List[str] = field(default_factory=list)
 
     @property
     def event_id(self) -> str:
@@ -201,6 +219,23 @@ class MarketStructureDetector:
         highs: List[float] = []
         lows: List[float] = []
         closes: List[float] = []
+        volumes: List[Optional[float]] = []
+        buy_vols: List[Optional[float]] = []
+        sell_vols: List[Optional[float]] = []
+        cvd_deltas: List[Optional[float]] = []
+        ofi_norms: List[Optional[float]] = []
+
+        def _opt_float(src: Dict[str, Any], *keys: str) -> Optional[float]:
+            for k in keys:
+                val = src.get(k)
+                if val is not None and not isinstance(val, bool):
+                    try:
+                        fv = float(val)
+                        if math.isfinite(fv):
+                            return fv
+                    except (TypeError, ValueError):
+                        pass
+            return None
 
         last_ts = -1
         is_monotonic = True
@@ -211,11 +246,24 @@ class MarketStructureDetector:
                 h = float(c.get("high") or c.get("h", 0))
                 l = float(c.get("low") or c.get("l", 0))
                 close = float(c.get("close") or c.get("c", 0))
+                vol = _opt_float(c, "volume", "v")
+                bvol = _opt_float(c, "buy_volume", "taker_buy_volume", "aggressive_buy_vol")
+                svol = _opt_float(c, "sell_volume", "taker_sell_volume", "aggressive_sell_vol")
+                if bvol is not None and svol is None and vol is not None and vol >= bvol:
+                    svol = vol - bvol
+                cvd_d = _opt_float(c, "cvd_delta", "delta")
+                if cvd_d is None and bvol is not None and svol is not None:
+                    cvd_d = bvol - svol
+                ofi_n = _opt_float(c, "ofi_normalized", "l2_ofi_normalized")
             elif isinstance(c, (list, tuple)) and len(c) >= 5:
                 ts = int(c[0])
                 h = float(c[2])
                 l = float(c[3])
                 close = float(c[4])
+                vol = float(c[5]) if len(c) >= 6 else None
+                if vol is not None and not math.isfinite(vol):
+                    vol = None
+                bvol = svol = cvd_d = ofi_n = None
             else:
                 continue
 
@@ -234,6 +282,11 @@ class MarketStructureDetector:
             highs.append(h)
             lows.append(l)
             closes.append(close)
+            volumes.append(vol)
+            buy_vols.append(bvol)
+            sell_vols.append(svol)
+            cvd_deltas.append(cvd_d)
+            ofi_norms.append(ofi_n)
 
         valid_n = len(closes)
         if valid_n < min_required:
@@ -321,6 +374,68 @@ class MarketStructureDetector:
 
             curr_buy_sweep: Optional[LiquiditySweepEvent] = None
             curr_sell_sweep: Optional[LiquiditySweepEvent] = None
+            buy_swept_count = 0
+            sell_swept_count = 0
+
+            curr_range = max(curr_h - curr_l, 0.0)
+            curr_vol = volumes[curr_idx]
+            curr_bvol = buy_vols[curr_idx]
+            curr_svol = sell_vols[curr_idx]
+            curr_cvd = cvd_deltas[curr_idx]
+            curr_ofi = ofi_norms[curr_idx]
+
+            def _classify_sweep(
+                sweep_type: SweepType,
+                rejection: Optional[float],
+                levels_count: int,
+            ) -> Tuple[str, List[str]]:
+                reasons: List[str] = []
+                has_flow_inputs = any(v is not None for v in (curr_vol, curr_bvol, curr_svol, curr_cvd, curr_ofi))
+                if not has_flow_inputs:
+                    return SweepConfirmationStatus.PRICE_ACTION_ONLY.value, ["no_flow_or_l2_data"]
+
+                if curr_vol is not None and curr_vol <= 0:
+                    return SweepConfirmationStatus.INSUFFICIENT_EVIDENCE.value, ["zero_volume"]
+
+                # Rejeição estrutural do candle
+                strong_rejection = rejection is not None and rejection >= 0.4
+                if strong_rejection:
+                    reasons.append("strong_wick_rejection")
+
+                flow_score = 0
+                if curr_bvol is not None and curr_svol is not None:
+                    if sweep_type == SweepType.BUY_SIDE and curr_bvol > 0:
+                        reasons.append("buy_side_aggression_present")
+                        flow_score += 1
+                    elif sweep_type == SweepType.SELL_SIDE and curr_svol > 0:
+                        reasons.append("sell_side_aggression_present")
+                        flow_score += 1
+
+                if curr_cvd is not None:
+                    # Após varrer topo, rejeição com CVD negativo/fraco confirma absorção/venda
+                    if sweep_type == SweepType.BUY_SIDE and curr_cvd <= 0:
+                        reasons.append("cvd_rejection_alignment")
+                        flow_score += 1
+                    elif sweep_type == SweepType.SELL_SIDE and curr_cvd >= 0:
+                        reasons.append("cvd_rejection_alignment")
+                        flow_score += 1
+
+                if curr_ofi is not None:
+                    if sweep_type == SweepType.BUY_SIDE and curr_ofi <= -0.15:
+                        reasons.append("l2_ofi_reversal_confirmed")
+                        flow_score += 1
+                    elif sweep_type == SweepType.SELL_SIDE and curr_ofi >= 0.15:
+                        reasons.append("l2_ofi_reversal_confirmed")
+                        flow_score += 1
+
+                if levels_count >= 2:
+                    reasons.append("liquidity_cascade_multi_level")
+
+                if strong_rejection and flow_score >= 2:
+                    return SweepConfirmationStatus.FLOW_CONFIRMED.value, reasons
+                if rejection is not None and rejection < 0.2 and flow_score == 0:
+                    return SweepConfirmationStatus.INSUFFICIENT_EVIDENCE.value, reasons or ["weak_rejection_no_flow"]
+                return SweepConfirmationStatus.PRICE_ACTION_ONLY.value, reasons or ["partial_flow_evidence"]
 
             # Verificar interações com Swing Highs
             for sw in [s for s in eligible_swings if s.point_type == StructurePointType.HIGH]:
@@ -343,7 +458,10 @@ class MarketStructureDetector:
                 elif curr_h > sw.price and curr_c <= sw.price:
                     # 2. Buy-Side Liquidity Sweep: wick violou o topo, mas candle fechou abaixo
                     sw.is_swept = True
+                    buy_swept_count += 1
                     excursion = round((curr_h - sw.price) / sw.price, 4)
+                    rej = round((curr_h - curr_c) / curr_range, 4) if curr_range > 0 else None
+                    conf_status, conf_reasons = _classify_sweep(SweepType.BUY_SIDE, rej, buy_swept_count)
                     curr_buy_sweep = LiquiditySweepEvent(
                         type=SweepType.BUY_SIDE,
                         level=round(sw.price, 2),
@@ -356,6 +474,15 @@ class MarketStructureDetector:
                         timeframe=self.timeframe,
                         symbol=self.symbol,
                         schema_version=MARKET_STRUCTURE_SCHEMA_VERSION,
+                        volume=curr_vol,
+                        buy_volume=curr_bvol,
+                        sell_volume=curr_svol,
+                        cvd_delta=curr_cvd,
+                        ofi_normalized=curr_ofi,
+                        rejection_ratio=rej,
+                        cascade_levels_swept=buy_swept_count,
+                        confirmation_status=conf_status,
+                        confirmation_reasons=conf_reasons,
                     )
 
             # Verificar interações com Swing Lows
@@ -379,7 +506,10 @@ class MarketStructureDetector:
                 elif curr_l < sw.price and curr_c >= sw.price:
                     # 2. Sell-Side Liquidity Sweep: wick violou o fundo, mas candle fechou acima
                     sw.is_swept = True
+                    sell_swept_count += 1
                     excursion = round((sw.price - curr_l) / sw.price, 4)
+                    rej = round((curr_c - curr_l) / curr_range, 4) if curr_range > 0 else None
+                    conf_status, conf_reasons = _classify_sweep(SweepType.SELL_SIDE, rej, sell_swept_count)
                     curr_sell_sweep = LiquiditySweepEvent(
                         type=SweepType.SELL_SIDE,
                         level=round(sw.price, 2),
@@ -392,7 +522,23 @@ class MarketStructureDetector:
                         timeframe=self.timeframe,
                         symbol=self.symbol,
                         schema_version=MARKET_STRUCTURE_SCHEMA_VERSION,
+                        volume=curr_vol,
+                        buy_volume=curr_bvol,
+                        sell_volume=curr_svol,
+                        cvd_delta=curr_cvd,
+                        ofi_normalized=curr_ofi,
+                        rejection_ratio=rej,
+                        cascade_levels_swept=sell_swept_count,
+                        confirmation_status=conf_status,
+                        confirmation_reasons=conf_reasons,
                     )
+
+            # Follow-through estritamente causal (apenas candles já fechados após o sweep)
+            if last_sweep is not None and last_sweep.follow_through_confirmed is None and curr_idx == last_sweep.candle_index + 1:
+                if last_sweep.type == SweepType.BUY_SIDE:
+                    last_sweep.follow_through_confirmed = curr_c < last_sweep.close_price
+                elif last_sweep.type == SweepType.SELL_SIDE:
+                    last_sweep.follow_through_confirmed = curr_c > last_sweep.close_price
 
             # Resolução Não-Viesada de Double Sweep (Candle Largo)
             if curr_buy_sweep and curr_sell_sweep:
@@ -409,6 +555,15 @@ class MarketStructureDetector:
                     timeframe=self.timeframe,
                     symbol=self.symbol,
                     schema_version=MARKET_STRUCTURE_SCHEMA_VERSION,
+                    volume=curr_vol,
+                    buy_volume=curr_bvol,
+                    sell_volume=curr_svol,
+                    cvd_delta=curr_cvd,
+                    ofi_normalized=curr_ofi,
+                    rejection_ratio=max(curr_buy_sweep.rejection_ratio or 0.0, curr_sell_sweep.rejection_ratio or 0.0) if (curr_buy_sweep.rejection_ratio is not None or curr_sell_sweep.rejection_ratio is not None) else None,
+                    cascade_levels_swept=buy_swept_count + sell_swept_count,
+                    confirmation_status=SweepConfirmationStatus.PRICE_ACTION_ONLY.value,
+                    confirmation_reasons=["double_sweep_wide_candle"],
                 )
             elif curr_buy_sweep:
                 last_sweep = curr_buy_sweep
