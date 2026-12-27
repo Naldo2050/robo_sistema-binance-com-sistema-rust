@@ -121,12 +121,15 @@ class MacroDataProvider:
             "yahoo": 0.2,      # Yahoo: 5 calls/segundo
             "binance": 0.1,    # Binance: 10 calls/segundo
             "twelve": 7.5,     # Twelve Data: 8 calls/minuto = 1 call/7.5s
+            "coingecko": 2.0,  # CoinGecko /global: limite conservador
         }
         
         # ═══════════════════════════════════════════════════════════════════════
         # HTTP SESSIONS POR LOOP (evita "attached to different loop")
         # ═══════════════════════════════════════════════════════════════════════
         self._sessions: dict = {}  # {loop_id: session}
+        self._dominance_locks: dict = {}  # {loop_id: asyncio.Lock}
+        self._last_dominance_error: Dict[str, str] = {}
         
         # ═══════════════════════════════════════════════════════════════════════
         # LOCKS PARA THREAD-SAFETY
@@ -409,68 +412,94 @@ class MacroDataProvider:
         await self._close_session_for_loop()
         logger.info("🔌 MacroDataProvider session fechada")
     
-    # ══════════════════════════════════════════════════════════════════════════
-    # FALLBACK SÍNCRONO PARA DOMINANCE (evita problemas de event loop)
-    # ══════════════════════════════════════════════════════════════════════════
-    
-    # ════════════════════════════════════════════════════════════════════════════
-    # FALLBACK ASSÍNCRONO PARA DOMINANCE (versão async com aiohttp)
-    # ════════════════════════════════════════════════════════════════════════════
-    
-    async def _calculate_dominance_async(self, coin: str = "BTC") -> Optional[float]:
-        """
-        Calcula dominância de forma ASSÍNCRONA usando aiohttp.
-        Versão principal agora é async.
-        """
-        if os.getenv("BOT_TEST_MODE") == "1":
-            return 51.5 if coin == "BTC" else 17.2
+    def _get_dominance_lock(self) -> asyncio.Lock:
+        """Retorna asyncio.Lock isolado por event loop para fetch /global."""
+        loop_id = id(asyncio.get_running_loop())
+        with self._cache_lock:
+            lock = self._dominance_locks.get(loop_id)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._dominance_locks[loop_id] = lock
+            return lock
 
-        try:
-            await self._wait_for_rate_limit("binance")
-            session = await self._get_session()
-            async with session.get(
-                "https://api.binance.com/api/v3/ticker/24hr",
-                timeout=aiohttp.ClientTimeout(total=10)
-            ) as response:
-                if response.status != 200:
-                    return None
-                
-                data = await response.json()
-                
-                coin_volume = 0
-                total_volume = 0
-                
-                for ticker in data:
-                    symbol = ticker.get("symbol", "")
-                    quote_volume = float(ticker.get("quoteVolume", 0))
-                    
-                    if symbol.endswith("USDT"):
-                        total_volume += quote_volume
-                        if symbol.startswith(coin):
-                            coin_volume += quote_volume
-                
-                if total_volume > 0:
-                    dominance = (coin_volume / total_volume) * 100
-                    logger.info(f"✅ {coin} Dominance (async): {dominance:.2f}%")
-                    return dominance
-                
-                return None
-                
-        except Exception as e:
-            logger.warning(f"⚠️ Erro calculando {coin} dominance (async): {e}")
-            return None
+    def _record_dominance_error(self, key: str, reason: str) -> None:
+        """Registra motivo interno de indisponibilidade sem alterar macro_data."""
+        self._last_dominance_error[key] = reason
+        logger.warning(f"⚠️ Dominância {key} indisponível: {reason}")
 
-    def _calculate_dominance_sync(self, coin: str = "BTC") -> Optional[float]:
-        """
-        Calcula dominância de forma SÍNCRONA (fallback).
-        Usa asyncio.run para chamar a versão async com aiohttp.
-        """
-        try:
-            # Usar a versão async via asyncio.run para evitar requests síncrono
-            return asyncio.run(self._calculate_dominance_async(coin))
-        except Exception as e:
-            logger.warning(f"⚠️ Erro calculando {coin} dominance (sync): {e}")
+    @staticmethod
+    def _parse_dominance_value(raw: Any) -> Optional[float]:
+        """Valida valor percentual de dominância (rejeita ausente/bool/NaN/Inf/<=0)."""
+        if raw is None or isinstance(raw, bool):
             return None
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return None
+        if val != val or val in (float("inf"), float("-inf")) or val <= 0.0:
+            return None
+        return val
+
+    async def _fetch_coingecko_global_dominance(self) -> Dict[str, Optional[float]]:
+        """Busca BTC e ETH dominance em uma única chamada CoinGecko /global."""
+        lock = self._get_dominance_lock()
+        async with lock:
+            cached_btc = self._get_cached_thread_safe("btc_dominance")
+            cached_eth = self._get_cached_thread_safe("eth_dominance")
+            if cached_btc is not None and cached_eth is not None:
+                return {"btc_dominance": cached_btc, "eth_dominance": cached_eth}
+
+            result: Dict[str, Optional[float]] = {
+                "btc_dominance": cached_btc,
+                "eth_dominance": cached_eth,
+            }
+
+            try:
+                await self._wait_for_rate_limit("coingecko")
+                session = await self._get_session()
+                url = "https://api.coingecko.com/api/v3/global"
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                    if resp.status != 200:
+                        reason = f"coingecko_http_{resp.status}"
+                        self._record_dominance_error("btc_dominance", reason)
+                        self._record_dominance_error("eth_dominance", reason)
+                        return result
+
+                    data = await resp.json()
+                    if not isinstance(data, dict):
+                        reason = "coingecko_invalid_payload"
+                        self._record_dominance_error("btc_dominance", reason)
+                        self._record_dominance_error("eth_dominance", reason)
+                        return result
+
+                    pct = (data.get("data") or {}).get("market_cap_percentage")
+                    if not isinstance(pct, dict):
+                        reason = "coingecko_missing_market_cap_percentage"
+                        self._record_dominance_error("btc_dominance", reason)
+                        self._record_dominance_error("eth_dominance", reason)
+                        return result
+
+                    for coin, key in (("btc", "btc_dominance"), ("eth", "eth_dominance")):
+                        parsed = self._parse_dominance_value(pct.get(coin))
+                        if parsed is None:
+                            self._record_dominance_error(key, f"coingecko_invalid_or_missing_{coin}")
+                            result[key] = None
+                        else:
+                            self._set_cache_thread_safe(key, parsed)
+                            self._last_dominance_error.pop(key, None)
+                            result[key] = parsed
+                            logger.info(f"✅ {coin.upper()} Dominance (CoinGecko market cap): {parsed:.2f}%")
+            except asyncio.TimeoutError:
+                reason = "coingecko_timeout"
+                self._record_dominance_error("btc_dominance", reason)
+                self._record_dominance_error("eth_dominance", reason)
+            except Exception as e:
+                reason = f"coingecko_error:{type(e).__name__}"
+                self._record_dominance_error("btc_dominance", reason)
+                self._record_dominance_error("eth_dominance", reason)
+                logger.debug(f"Detalhe erro CoinGecko /global: {e}")
+
+            return result
     
     # ══════════════════════════════════════════════════════════════════════════
     # MÉTODOS DE COLETA (manter implementação existente, adicionar cache)
@@ -824,139 +853,36 @@ class MacroDataProvider:
         return None
     
     async def calculate_btc_dominance(self) -> Optional[float]:
-        """Calcula BTC Dominance via Binance"""
+        """Obtém BTC Dominance via CoinGecko /global (sem fallback Binance Spot)."""
         cached = self._get_cached_thread_safe("btc_dominance")
         if cached is not None:
             return cached
-        
-        # Tentar async primeiro
+
         try:
-            value = await asyncio.wait_for(
-                self._fetch_btc_dominance_impl(),
-                timeout=5
-            )
-            if value is not None:
-                self._set_cache_thread_safe("btc_dominance", value)
-                return value
+            dom = await asyncio.wait_for(self._fetch_coingecko_global_dominance(), timeout=12)
+            return dom.get("btc_dominance")
         except asyncio.TimeoutError:
-            logger.warning("⚠️ Timeout calculando BTC Dominance async")
+            self._record_dominance_error("btc_dominance", "coingecko_timeout")
+            return None
         except Exception as e:
-            logger.debug(f"Async BTC dominance falhou: {e}")
-        
-        # Fallback síncrono
-        import concurrent.futures
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            future = executor.submit(self._calculate_dominance_sync, "BTC")
-            try:
-                value = future.result(timeout=10)
-                if value is not None:
-                    self._set_cache_thread_safe("btc_dominance", value)
-                return value
-            except Exception as e:
-                logger.warning(f"⚠️ Fallback BTC dominance também falhou: {e}")
-                return None
-    
-    async def _fetch_btc_dominance_impl(self) -> Optional[float]:
-        """Implementação real de cálculo do BTC Dominance via CoinGecko (market cap)."""
-        try:
-            session = await self._get_session()
+            self._record_dominance_error("btc_dominance", f"coingecko_error:{type(e).__name__}")
+            return None
 
-            # CoinGecko /global retorna market cap dominance real
-            url = "https://api.coingecko.com/api/v3/global"
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    dominance = data.get("data", {}).get("market_cap_percentage", {}).get("btc")
-                    if dominance is not None:
-                        logger.info(f"✅ BTC Dominance (CoinGecko market cap): {dominance:.2f}%")
-                        return float(dominance)
-
-            # Fallback: Binance volume share (menos preciso, rotular diferente)
-            await self._wait_for_rate_limit("binance")
-            async with session.get("https://api.binance.com/api/v3/ticker/24hr") as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    btc_volume = 0
-                    total_volume = 0
-                    for ticker in data:
-                        symbol = ticker.get("symbol", "")
-                        quote_volume = float(ticker.get("quoteVolume", 0))
-                        if symbol.endswith("USDT"):
-                            total_volume += quote_volume
-                            if symbol.startswith("BTC"):
-                                btc_volume += quote_volume
-                    if total_volume > 0:
-                        dominance = (btc_volume / total_volume) * 100
-                        logger.info(f"⚠️ BTC Dominance fallback (Binance volume share): {dominance:.2f}%")
-                        return dominance
-        except Exception as e:
-            logger.warning(f"⚠️ Erro ao calcular BTC Dominance: {e}")
-
-        return None
-    
     async def calculate_eth_dominance(self) -> Optional[float]:
-        """Calcula ETH Dominance via Binance"""
+        """Obtém ETH Dominance via CoinGecko /global (sem fallback Binance Spot)."""
         cached = self._get_cached_thread_safe("eth_dominance")
         if cached is not None:
             return cached
-        
-        # Tentar async primeiro
+
         try:
-            value = await asyncio.wait_for(
-                self._fetch_eth_dominance_impl(),
-                timeout=5
-            )
-            if value is not None:
-                self._set_cache_thread_safe("eth_dominance", value)
-                return value
+            dom = await asyncio.wait_for(self._fetch_coingecko_global_dominance(), timeout=12)
+            return dom.get("eth_dominance")
         except asyncio.TimeoutError:
-            logger.warning("⚠️ Timeout calculando ETH Dominance async")
+            self._record_dominance_error("eth_dominance", "coingecko_timeout")
+            return None
         except Exception as e:
-            logger.debug(f"Async ETH dominance falhou: {e}")
-        
-        # Fallback síncrono
-        import concurrent.futures
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            future = executor.submit(self._calculate_dominance_sync, "ETH")
-            try:
-                value = future.result(timeout=10)
-                if value is not None:
-                    self._set_cache_thread_safe("eth_dominance", value)
-                return value
-            except Exception as e:
-                logger.warning(f"⚠️ Fallback ETH dominance também falhou: {e}")
-                return None
-    
-    async def _fetch_eth_dominance_impl(self) -> Optional[float]:
-        """Implementação real de cálculo do ETH Dominance"""
-        try:
-            await self._wait_for_rate_limit("binance")
-            session = await self._get_session()
-            
-            async with session.get("https://api.binance.com/api/v3/ticker/24hr") as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    
-                    eth_volume = 0
-                    total_volume = 0
-                    
-                    for ticker in data:
-                        symbol = ticker.get("symbol", "")
-                        quote_volume = float(ticker.get("quoteVolume", 0))
-                        
-                        if symbol.endswith("USDT"):
-                            total_volume += quote_volume
-                            if symbol.startswith("ETH"):
-                                eth_volume += quote_volume
-                    
-                    if total_volume > 0:
-                        dominance = (eth_volume / total_volume) * 100
-                        logger.info(f"✅ ETH Dominance (Binance): {dominance:.2f}%")
-                        return dominance
-        except Exception as e:
-            logger.warning(f"⚠️ Erro ao calcular ETH Dominance: {e}")
-        
-        return None
+            self._record_dominance_error("eth_dominance", f"coingecko_error:{type(e).__name__}")
+            return None
     
     
     # ══════════════════════════════════════════════════════════════════════════
