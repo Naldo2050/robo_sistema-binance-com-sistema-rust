@@ -165,9 +165,21 @@ def test_dict_input_and_to_dict_roundtrip() -> None:
     [
         ("wss://fstream.binance.com/market/ws/btcusdt@aggTrade", MARKET_USDM_FUTURES),
         ("https://fapi.binance.com/fapi/v1/depth", MARKET_USDM_FUTURES),
+        ("https://fapi.binance.com:443/fapi/v1/depth", MARKET_USDM_FUTURES),
         ("https://api.binance.com/api/v3/ticker/24hr", MARKET_SPOT),
         ("wss://stream.binance.com:9443/ws/btcusdt@trade", MARKET_SPOT),
         ("https://api.coingecko.com/api/v3/global", MARKET_EXTERNAL),
+        ("https://fapi.binance.com.exemplo.net/fapi/v1/depth", MARKET_EXTERNAL),
+        ("https://example.com/?url=https://fapi.binance.com/fapi/v1/depth", MARKET_EXTERNAL),
+        ("https://fapi.binance.com@evil.example/fapi/v1/depth", MARKET_UNKNOWN),
+        ("https://user@fapi.binance.com/fapi/v1/depth", MARKET_UNKNOWN),
+        ("https://testnet.binancefuture.com/fapi/v1/depth", MARKET_UNKNOWN),
+        ("wss://stream.binancefuture.com/ws/btcusdt@aggTrade", MARKET_UNKNOWN),
+        ("https://dapi.binance.com/dapi/v1/depth", MARKET_UNKNOWN),
+        ("https://testnet.binance.vision/api/v3/time", MARKET_UNKNOWN),
+        ("ftp://fapi.binance.com/fapi/v1/depth", MARKET_UNKNOWN),
+        ("https://fapi.binance.com:99999/fapi/v1/depth", MARKET_UNKNOWN),
+        ("https://fapi.binance.com /path", MARKET_UNKNOWN),
         ("", MARKET_UNKNOWN),
         (None, MARKET_UNKNOWN),
         ("not-a-url", MARKET_UNKNOWN),
@@ -175,6 +187,113 @@ def test_dict_input_and_to_dict_roundtrip() -> None:
 )
 def test_infer_market_type_from_url(url: str | None, expected: str) -> None:
     assert infer_market_type_from_url(url) == expected
+
+
+def test_direct_component_invalid_types_rejected_without_exception() -> None:
+    comps = {
+        "trades": ComponentProvenance(
+            market_type=123,  # type: ignore[arg-type]
+            exchange=EXCHANGE_BINANCE,
+            source_stream="aggTrade",
+        ),
+        "orderbook": ComponentProvenance(
+            market_type=MARKET_USDM_FUTURES,
+            exchange=None,  # type: ignore[arg-type]
+            source_stream="rest_depth",
+        ),
+        "clock": ComponentProvenance(
+            market_type=MARKET_USDM_FUTURES,
+            exchange=EXCHANGE_BINANCE,
+            source_stream="   ",
+        ),
+    }
+    res = validate_provenance(comps, required_components=("trades", "orderbook", "clock"))
+    assert res.eligible is False
+    assert "invalid_component_provenance:trades" in res.reasons
+    assert "invalid_component_provenance:orderbook" in res.reasons
+    assert "invalid_component_provenance:clock" in res.reasons
+
+
+@pytest.mark.parametrize(
+    "bad_required",
+    [
+        ("trades", 123),
+        ("trades", ""),
+        ("trades", "   "),
+        ("trades", None),
+        "trades",
+        123,
+    ],
+)
+def test_invalid_required_component_entry_fails_closed(bad_required: object) -> None:
+    comps = _valid_futures_components()
+    res = validate_provenance(comps, required_components=bad_required)  # type: ignore[arg-type]
+    assert res.eligible is False
+    assert len(res.reasons) >= 1
+
+
+def test_duplicate_required_components_are_deduplicated() -> None:
+    comps = _valid_futures_components()
+    comps["trades"] = ComponentProvenance(
+        market_type=MARKET_SPOT,
+        exchange=EXCHANGE_BINANCE,
+        source_stream="spot_trade",
+    )
+    res = validate_provenance(comps, required_components=("trades", "trades", " trades "))
+    assert res.eligible is False
+    assert res.reasons == ("non_futures_required:trades:spot",)
+
+
+def test_case_and_whitespace_handling() -> None:
+    comps = {
+        "trades": ComponentProvenance(
+            market_type="USDM_FUTURES",
+            exchange=EXCHANGE_BINANCE,
+            source_stream="aggTrade",
+        ),
+        "orderbook": ComponentProvenance(
+            market_type=MARKET_USDM_FUTURES,
+            exchange=EXCHANGE_BINANCE,
+            source_stream="aggtrade",
+        ),
+        "clock": ComponentProvenance(
+            market_type=f" {MARKET_USDM_FUTURES} ",
+            exchange=f" {EXCHANGE_BINANCE} ",
+            source_stream=" fapi_time ",
+        ),
+    }
+    res = validate_provenance(comps, required_components=("trades", "orderbook", "clock"))
+    assert res.eligible is False
+    assert "invalid_market_type:trades:USDM_FUTURES" in res.reasons
+    assert "incompatible_source_stream:orderbook:aggtrade" in res.reasons
+    assert not any("clock" in r for r in res.reasons)
+
+
+def test_optional_spot_unknown_and_invalid_emit_warnings_without_blocking() -> None:
+    comps = _valid_futures_components()
+    comps["aux_spot"] = ComponentProvenance(
+        market_type=MARKET_SPOT,
+        exchange=EXCHANGE_BINANCE,
+        source_stream="macro_binance_spot_24hr",
+    )
+    comps["aux_unknown"] = ComponentProvenance(
+        market_type=MARKET_UNKNOWN,
+        exchange=EXCHANGE_BINANCE,
+        source_stream="unknown",
+    )
+    comps["aux_invalid_dict"] = {"market_type": 999}
+    comps["aux_invalid_direct"] = ComponentProvenance(
+        market_type=None,  # type: ignore[arg-type]
+        exchange=EXCHANGE_BINANCE,
+        source_stream="x",
+    )
+    res = validate_provenance(comps, required_components=("trades", "orderbook", "clock"))
+    assert res.eligible is True
+    assert res.reasons == ()
+    assert "non_futures_optional_component:aux_spot:spot" in res.warnings
+    assert "non_futures_optional_component:aux_unknown:unknown" in res.warnings
+    assert "invalid_optional_component:aux_invalid_dict" in res.warnings
+    assert "invalid_optional_component:aux_invalid_direct" in res.warnings
 
 
 def test_is_stream_compatible_matrix() -> None:
