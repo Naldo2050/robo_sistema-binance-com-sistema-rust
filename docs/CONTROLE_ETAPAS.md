@@ -154,9 +154,11 @@
 ## Registro E14.2 / E14.3
 
 - **E14.2:** ENCERRADA COM LIMITAÇÃO — commits locais `8472be3` e `9a87d2b` (endpoint não testado em rede real).
-- **E14.3:** CONCLUÍDA LOCALMENTE — fallback Binance Spot de dominância removido em `fetchers/macro_data_provider.py` (substituído por chamada única CoinGecko `/global` com lock por loop e rate limit) e `TypeError` corrigido em `market_analysis/regime_detector.py` (`_analyze_dominance`).
+- **E14.3:** CONCLUÍDA LOCALMENTE (COM AJUSTE) — fallback Binance Spot de dominância removido em `fetchers/macro_data_provider.py` (substituído por chamada única CoinGecko `/global` com lock por loop e rate limit). A correção de `TypeError` em `market_analysis/regime_detector.py` (`_analyze_dominance`) foi desfeita porque reativava `should_trade()` em `market_orchestrator.py:2275`.
 - **Pendências registradas no backlog:**
-  - regime descartado silenciosamente por `TypeError` em `market_orchestrator/ai/ai_payload_builder.py:847-849` (causa raiz corrigida em `regime_detector.py`);
+  - `TypeError` em `_analyze_dominance()` (`ABERTO`, destino `E16`): regime descartado silenciosamente em `market_orchestrator/ai/ai_payload_builder.py:847-849`; correção desfeita porque reativava `should_trade()`;
+  - `E16`: dado ausente vira `TRANSITION`/`NORMAL_VOL`/`risk_score=0.0`, sem distinção de neutro, inclusive no payload da LLM;
+  - `E18`: falha da CoinGecko não é cacheada e pode gerar chamadas repetidas;
   - `0.0` fabricado em `fetchers/macro_data_fetcher.py:134-136`;
   - exemplo `"45.0%"` em `common/ai_payload_integrator.py:81`;
   - dominâncias fixas em `None` em `market_orchestrator/ai/ai_payload_builder.py:805-807`.

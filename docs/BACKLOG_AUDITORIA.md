@@ -159,9 +159,11 @@ Contagem exata verificada: **68 entradas** com marcador `- ` sob as seções `##
 - **E14.3 (CONCLUÍDA LOCALMENTE):**
   - Removido todo uso de `api.binance.com/api/v3/ticker/24hr` para dominância em `fetchers/macro_data_provider.py`, incluindo `_calculate_dominance_async` e `_calculate_dominance_sync` (sem chamadores externos).
   - BTC e ETH passam a vir de uma única chamada `https://api.coingecko.com/api/v3/global` protegida por `asyncio.Lock` por event loop, timeout e rate limit (`coingecko: 2.0s`). Falha, chave ausente ou valor inválido retornam `None` (nunca `0.0`, `51.5` ou `17.2`), sem gravar no cache de dominância, com motivo registrado em `_last_dominance_error` e log `WARNING` (sem novas chaves em `macro_data`).
-  - Corrigido `TypeError` em `market_analysis/regime_detector.py` (`_analyze_dominance`): valores `None` não usam defaults (`50`/`5`/`15`), não somam pontuação e não geram sinal.
-- **Pendências registradas / preservadas no backlog (E14.3):**
-  - Regime descartado silenciosamente (`regime_analysis = {}`) em `market_orchestrator/ai/ai_payload_builder.py:847-849` devido ao `TypeError` em `_analyze_dominance()` (causa raiz corrigida em `regime_detector.py`).
+  - Corrigido `TypeError` em `market_analysis/regime_detector.py` (`_analyze_dominance`) no commit `e8c2846`, posteriormente **desfeito** neste ajuste porque reativava `RegimeBasedRules.should_trade()` em `market_orchestrator.py:2275`.
+- **Pendências registradas / preservadas no backlog (E14.3 / E16 / E18):**
+  - **`TypeError` em `_analyze_dominance()` (`ABERTO`, destino `E16`):** regime descartado silenciosamente (`regime_analysis = {}`) em `market_orchestrator/ai/ai_payload_builder.py:847-849`; a correção foi desfeita porque reativava `should_trade()` em runtime.
+  - **Dado ausente tratado como neutro (`ABERTO`, destino `E16`):** sem dados, `detect_regime()` gera `TRANSITION` / `NORMAL_VOL` / `risk_score=0.0`, sem distinção de neutro, inclusive no payload da LLM (`analyzer_qwen.py:2139-2151,2485-2493`).
+  - **Falha da CoinGecko não é cacheada (`ABERTO`, destino `E18`):** pode gerar chamadas repetidas à CoinGecko `/global` sob falhas ou concorrência (avaliar na `E18`).
   - `0.0` fabricado em `fetchers/macro_data_fetcher.py:134-136` (`.get("btc", 0)` / `"eth"` / `"usdt"`; módulo não importado em runtime).
   - Exemplo `"45.0%"` em `common/ai_payload_integrator.py:81` (somente `example_usage()`).
   - Dominâncias fixas em `None` em `market_orchestrator/ai/ai_payload_builder.py:805-807`.
