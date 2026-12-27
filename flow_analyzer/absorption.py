@@ -17,7 +17,8 @@ Tipos:
 """
 
 import logging
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, field
 from typing import Optional, Dict, Any, Tuple
 
 from .constants import (
@@ -30,6 +31,7 @@ from .constants import (
     ABSORPTION_INTENSITY_THRESHOLD,
     ABSORPTION_IMBALANCE_THRESHOLD,
 )
+from .effort_response import compute_effort_response
 from .validation import validate_ohlc, guard_absorcao
 from .utils import lazy_log, decimal_round, clamp
 
@@ -274,7 +276,7 @@ class AbsorptionAnalysis:
     """Resultado de análise de absorção."""
     
     index: float  # 0.0 a 1.0
-    classification: str  # NONE, WEAK, MODERATE, STRONG
+    classification: str  # NONE, WEAK_ABSORPTION, MODERATE_ABSORPTION, STRONG_ABSORPTION
     label: str  # Absorção de Compra/Venda/Neutra
     buyer_strength: float  # 0-10
     seller_strength: float  # 0-10
@@ -286,6 +288,16 @@ class AbsorptionAnalysis:
     total_volume_usd: float
     flow_imbalance: float
     window_min: int
+
+    # Campos unificados (esforço vs. resposta + L2 + persistência)
+    index_method: str = "effort_response_v2"
+    event_type: str = "NEUTRAL"  # BUY_ABSORPTION | SELL_ABSORPTION | DIRECTIONAL_DRIVE | EXHAUSTION | LOW_VOLATILITY | INSUFFICIENT_EVIDENCE | NEUTRAL
+    effort_score: Optional[float] = None
+    price_displacement_bps: Optional[float] = None
+    price_response_ratio: Optional[float] = None
+    l2_defense_score: Optional[float] = None
+    persistence_windows: int = 1
+    insufficient_evidence: bool = False
     
     def to_dict(self) -> Dict[str, Any]:
         """Converte para dicionário."""
@@ -294,12 +306,21 @@ class AbsorptionAnalysis:
             'classification': self.classification,
             'label': self.label,
             'buyer_strength': self.buyer_strength,
+            'seller_strength': self.seller_strength,
             'seller_exhaustion': self.seller_exhaustion,
             'continuation_probability': self.continuation_probability,
             'delta_usd': self.delta_usd,
             'total_volume_usd': self.total_volume_usd,
             'flow_imbalance': self.flow_imbalance,
             'window_min': self.window_min,
+            'index_method': self.index_method,
+            'event_type': self.event_type,
+            'effort_score': self.effort_score,
+            'price_displacement_bps': self.price_displacement_bps,
+            'price_response_ratio': self.price_response_ratio,
+            'l2_defense_score': self.l2_defense_score,
+            'persistence_windows': self.persistence_windows,
+            'insufficient_evidence': self.insufficient_evidence,
         }
 
 
@@ -307,8 +328,10 @@ class AbsorptionAnalyzer:
     """
     Analisador avançado de absorção.
     
-    Calcula índices de absorção, força de compradores/vendedores,
-    e probabilidade de continuação.
+    Quando dados de preço (``price_displacement_bps`` ou ``effort_response``)
+    estão disponíveis, calcula o índice real de esforço vs. resposta
+    (sem elevar o desequilíbrio de fluxo ao quadrado), incorporando
+    evidência L2 opcional e persistência em janelas consecutivas.
     """
     
     def __init__(self, config: Optional[AbsorptionConfig] = None):
@@ -323,30 +346,120 @@ class AbsorptionAnalyzer:
         sell_pct: float,
         absorption_label: str,
         window_min: int,
+        *,
+        price_displacement_bps: Optional[float] = None,
+        price_range_bps: Optional[float] = None,
+        reference_range_bps: Optional[float] = None,
+        l2_ofi_normalized: Optional[float] = None,
+        effort_response_metrics: Optional[Dict[str, Any]] = None,
+        consecutive_windows: int = 1,
+        min_effort_threshold: float = 0.15,
     ) -> Optional[AbsorptionAnalysis]:
         """
-        Analisa absorção a partir de métricas de flow.
+        Analisa absorção a partir de métricas de flow e resposta de preço.
         
-        Args:
-            delta_usd: Net flow em USD
-            total_volume_usd: Volume total em USD
-            flow_imbalance: Imbalance (-1 a 1)
-            buy_pct: Percentual de compras
-            sell_pct: Percentual de vendas
-            absorption_label: Rótulo de absorção
-            window_min: Janela de tempo em minutos
-            
         Returns:
             AbsorptionAnalysis ou None se dados insuficientes
         """
-        if total_volume_usd <= 0:
+        if (
+            total_volume_usd is None
+            or not isinstance(total_volume_usd, (int, float))
+            or not math.isfinite(float(total_volume_usd))
+            or total_volume_usd <= 0
+        ):
             return None
-        
+
         try:
-            # Índice de absorção: combinação de delta relativo e imbalance
-            rel_delta = min(1.0, abs(delta_usd) / total_volume_usd)
-            abs_flow = min(1.0, abs(flow_imbalance))
-            absorption_index = decimal_round(rel_delta * abs_flow, decimals=4)
+            total_v = float(total_volume_usd)
+            delta_v = float(delta_usd)
+            imb_v = float(flow_imbalance)
+            if not (math.isfinite(delta_v) and math.isfinite(imb_v)):
+                return None
+
+            # Extrai deslocamento de preço de effort_response_metrics se fornecido
+            disp_bps: Optional[float] = price_displacement_bps
+            range_bps: Optional[float] = price_range_bps
+            if isinstance(effort_response_metrics, dict):
+                if disp_bps is None and effort_response_metrics.get("price_displacement_bps") is not None:
+                    disp_bps = float(effort_response_metrics["price_displacement_bps"])
+                if range_bps is None and effort_response_metrics.get("range_bps") is not None:
+                    range_bps = float(effort_response_metrics["range_bps"])
+
+            effort_score = min(1.0, abs(delta_v) / total_v)
+            persist_n = max(1, int(consecutive_windows or 1))
+            l2_defense: Optional[float] = None
+            price_response_ratio: Optional[float] = None
+            event_type = "NEUTRAL"
+            insufficient_evidence = False
+
+            if disp_bps is not None and math.isfinite(float(disp_bps)):
+                # --- Caminho v2: verdadeiro Effort vs. Response ---
+                index_method = "effort_response_v2"
+                disp = float(disp_bps)
+                ref_bps = max(float(reference_range_bps) if reference_range_bps else 10.0, 1.0)
+
+                # Movimento alinhado com a agressão reduz absorção; movimento contrário reforça rejeição
+                aggression_sign = 1.0 if delta_v > 0 else (-1.0 if delta_v < 0 else 0.0)
+                aligned_disp_bps = disp * aggression_sign
+
+                if aligned_disp_bps > 0:
+                    price_response_ratio = aligned_disp_bps / ref_bps
+                    containment = 1.0 / (1.0 + price_response_ratio)
+                else:
+                    # Preço ficou parado ou reverteu contra o agressor
+                    price_response_ratio = 0.0
+                    containment = 1.0
+
+                # Evidência L2 opcional: defesa do lado passivo
+                l2_adj = 0.0
+                if l2_ofi_normalized is not None and math.isfinite(float(l2_ofi_normalized)) and aggression_sign != 0.0:
+                    ofi_n = max(-1.0, min(1.0, float(l2_ofi_normalized)))
+                    # Se agressão é compra (+1) e OFI L2 está negativo (-), lado vendedor está defendendo/repondo ask
+                    l2_defense = clamp(-aggression_sign * ofi_n, -1.0, 1.0)
+                    l2_adj = 0.15 * l2_defense
+
+                # Bônus suave de persistência (máx +20%)
+                persist_factor = 1.0 + min(0.20, 0.07 * (persist_n - 1))
+
+                if effort_score < min_effort_threshold:
+                    # Pouco esforço agressor: não classificar como absorção mesmo com preço parado
+                    low_range = (range_bps is not None and range_bps < ref_bps * 0.5) or abs(disp) < ref_bps * 0.3
+                    event_type = "LOW_VOLATILITY" if low_range else "NEUTRAL"
+                    raw_index = effort_score * 0.3
+                elif aligned_disp_bps >= ref_bps * 1.2:
+                    # Grande agressão COM grande deslocamento alinhado -> drive direcional, não absorção
+                    event_type = "DIRECTIONAL_DRIVE"
+                    raw_index = effort_score * containment * 0.5
+                else:
+                    raw_index = effort_score * containment * persist_factor + l2_adj
+                    if delta_v > 0:
+                        event_type = "BUY_ABSORPTION"
+                    elif delta_v < 0:
+                        event_type = "SELL_ABSORPTION"
+                    # Se esforço é moderado, mas rejeição contra o agressor é muito forte -> exaustão
+                    if aligned_disp_bps <= -ref_bps * 0.5 and effort_score < 0.5:
+                        event_type = "EXHAUSTION"
+
+                absorption_index = decimal_round(clamp(raw_index, 0.0, 1.0), decimals=4)
+
+                # Sobrescreve rótulo canônico apenas se o método v2 detectou absorção clara
+                if event_type == "BUY_ABSORPTION" and absorption_index >= 0.35:
+                    absorption_label = "Absorção de Compra"
+                elif event_type == "SELL_ABSORPTION" and absorption_index >= 0.35:
+                    absorption_label = "Absorção de Venda"
+            else:
+                # --- Fallback legado quando preço/OHLC não foi informado ---
+                # Mantém compatibilidade com chamadores antigos e testes de contrato
+                index_method = "legacy_flow_only"
+                rel_delta = effort_score
+                abs_flow = min(1.0, abs(imb_v))
+                absorption_index = decimal_round(rel_delta * abs_flow, decimals=4)
+                if "Venda" in absorption_label:
+                    event_type = "SELL_ABSORPTION"
+                elif "Compra" in absorption_label:
+                    event_type = "BUY_ABSORPTION"
+                else:
+                    event_type = "NEUTRAL"
             
             # Classificação
             if absorption_index >= 0.7:
@@ -370,18 +483,17 @@ class AbsorptionAnalyzer:
             
             # Seller exhaustion baseado no tipo de absorção
             if "Venda" in absorption_label:
-                # Absorção de Venda = venda absorvida pelos compradores (bullish):
-                # vendedores agressivos exauridos -> exaustão alta = força compradora
                 seller_exhaustion = buyer_strength
             elif "Compra" in absorption_label:
-                # Absorção de Compra = compra absorvida pelos vendedores (bearish):
-                # vendedores no controle -> exaustão baixa
                 seller_exhaustion = seller_strength
             else:
-                seller_exhaustion = decimal_round(abs_flow * 10, decimals=1)
+                seller_exhaustion = decimal_round(min(1.0, abs(imb_v)) * 10, decimals=1)
             
-            # Probabilidade de continuação
-            continuation_probability = decimal_round(absorption_index * 0.9, decimals=2)
+            # Probabilidade de continuação (baixa em exaustão/baixa volatilidade)
+            if event_type in ("LOW_VOLATILITY", "DIRECTIONAL_DRIVE", "INSUFFICIENT_EVIDENCE"):
+                continuation_probability = decimal_round(absorption_index * 0.25, decimals=2)
+            else:
+                continuation_probability = decimal_round(absorption_index * 0.9, decimals=2)
             
             return AbsorptionAnalysis(
                 index=absorption_index,
@@ -391,10 +503,18 @@ class AbsorptionAnalyzer:
                 seller_strength=seller_strength,
                 seller_exhaustion=seller_exhaustion,
                 continuation_probability=continuation_probability,
-                delta_usd=delta_usd,
-                total_volume_usd=total_volume_usd,
-                flow_imbalance=flow_imbalance,
+                delta_usd=delta_v,
+                total_volume_usd=total_v,
+                flow_imbalance=imb_v,
                 window_min=window_min,
+                index_method=index_method,
+                event_type=event_type,
+                effort_score=decimal_round(effort_score, decimals=4),
+                price_displacement_bps=(decimal_round(float(disp_bps), decimals=4) if disp_bps is not None else None),
+                price_response_ratio=(decimal_round(price_response_ratio, decimals=4) if price_response_ratio is not None else None),
+                l2_defense_score=(decimal_round(l2_defense, decimals=4) if l2_defense is not None else None),
+                persistence_windows=persist_n,
+                insufficient_evidence=insufficient_evidence,
             )
             
         except Exception as e:
