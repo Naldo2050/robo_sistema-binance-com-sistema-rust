@@ -48,11 +48,9 @@ class ClockSync:
             self._sync_count = 1
             self._max_offset_warning = 0.6
             self._last_warning_offset = None
+            self._thread = None
             return
 
-        self._thread = threading.Thread(target=self._sync_loop, daemon=True)
-        self._thread.start()
-        
         # Histórico de offsets para detecção de drift
         self._offset_history = []
         self._max_history = 10
@@ -61,6 +59,9 @@ class ClockSync:
         # Tolerância máxima de offset (600ms = 0.6s) antes de avisar
         self._max_offset_warning = 0.6
         self._last_warning_offset = None
+        
+        self._thread = threading.Thread(target=self._sync_loop, daemon=True)
+        self._thread.start()
         
         self.logger.info("🕐 ClockSync iniciado (sincronizando com Binance USD-M Futures)")
 
@@ -178,7 +179,7 @@ class ClockSync:
     def stop(self):
         """Interrompe o loop de sincronização."""
         self._stop_event.set()
-        if self._thread.is_alive():
+        if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=2.0)
         self.logger.info("🛑 ClockSync parado com segurança")
 
