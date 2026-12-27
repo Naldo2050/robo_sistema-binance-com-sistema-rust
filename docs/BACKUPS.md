@@ -25,3 +25,8 @@
   - `docs/CONTROLE_ETAPAS.md`: `AB933440CB24428F413A3DB737CF71606D1C0BD59D259940DBD8BD9F151F1A15`
   - `docs/ROTEIRO_IMPLANTACAO.md`: `73EEB9C2441E3CB11319650AA742865FFB2DCDF2536282F448C1169F8CFF3521`
 - Branch criada apos backup: `feat/e14-isolamento-futures` (a partir de `main` `28ae5f5`, sem descartar nem stashear alteracoes locais)
+
+## Temp removida: `F:\TEMP_TESTES_E14_nao_editar\`
+
+- **Conteúdo antes da remoção:** apenas as pastas temporárias `antes` (`28ae5f5`, `1201` arquivos) e `depois` (`HEAD`, `1209` arquivos), criadas via `git archive` para a comparação offline da E14.3.
+- **Status:** removida após conclusão da comparação offline (SHA-256 de `dados/trading_bot.db` confirmado inalterado antes e depois: `774D55C5A3D31FEE795D3B8536D7234179D9A6657BFF479DB575D9181E64D728`).

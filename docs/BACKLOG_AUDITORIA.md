@@ -167,3 +167,19 @@ Contagem exata verificada: **68 entradas** com marcador `- ` sob as seções `##
   - `0.0` fabricado em `fetchers/macro_data_fetcher.py:134-136` (`.get("btc", 0)` / `"eth"` / `"usdt"`; módulo não importado em runtime).
   - Exemplo `"45.0%"` em `common/ai_payload_integrator.py:81` (somente `example_usage()`).
   - Dominâncias fixas em `None` em `market_orchestrator/ai/ai_payload_builder.py:805-807`.
+
+---
+
+## 10. Fechamento da E14.3 (`APROVADA COM LIMITAÇÕES`)
+
+- **Status:** `APROVADA COM LIMITAÇÕES`.
+- **Comparação offline isolada (`F:\TEMP_TESTES_E14_nao_editar\`, removida):**
+  - `antes` (`28ae5f5`): `7 failed, 4499 passed, 7 skipped, 1 xfailed in 389.06s (0:06:29)`
+  - `depois` (`HEAD`): `7 failed, 4568 passed, 7 skipped, 2 xfailed in 391.17s (0:06:31)` (`+69 passed`, `+1 xfailed` esperado)
+  - **0 falhas novas**, **0 corrigidas**.
+  - **7 falhas antigas (idênticas):** `test_endpoint_health_200_degraded`, `test_endpoint_health_200_saudavel`, `test_endpoint_health_503_unhealthy`, `test_endpoint_metrics_continua_disponivel`, `test_post_webhook_metodo_post_content_type_e_body`, `test_gw1_system_shape_real_end_to_end`, `test_gw4_system_missing_end_to_end`.
+  - **8 exclusões (subprocessos com `env=` próprio ou executável não-Python):** `tests/events/test_fallback_reconciler_consolidated_integration.py`, `tests/events/test_fallback_reconciliation_crash_matrix.py`, `tests/events/test_fallback_reconciliation_transactional.py`, `tests/events/test_fallback_reconciliation_transactional_h2.py`, `tests/unit/meta/test_gitignore.py`, `tests/unit/test_ai_enabled_gate.py`, `tests/unit/test_env_policy.py`, `tests/unit/test_events_import_isolation_inc5c3b.py`.
+- **Limitações registradas:**
+  - `tests/integration` não executada;
+  - CoinGecko (`/global`) e `fapi/v1/time` não testados em rede real;
+  - `TypeError` em `_analyze_dominance()` permanece `ABERTO` com destino `E16`.

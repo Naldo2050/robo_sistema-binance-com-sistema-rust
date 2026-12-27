@@ -162,3 +162,12 @@
   - `0.0` fabricado em `fetchers/macro_data_fetcher.py:134-136`;
   - exemplo `"45.0%"` em `common/ai_payload_integrator.py:81`;
   - dominâncias fixas em `None` em `market_orchestrator/ai/ai_payload_builder.py:805-807`.
+
+## Fechamento E14.3
+
+- **E14.3:** `APROVADA COM LIMITAÇÕES`.
+- **Testes isolados (`antes` vs `depois`):** `7 failed, 4499 passed, 7 skipped, 1 xfailed` → `7 failed, 4568 passed, 7 skipped, 2 xfailed` (**0 falhas novas**).
+- **7 falhas antigas:** `test_endpoint_health_200_degraded`, `test_endpoint_health_200_saudavel`, `test_endpoint_health_503_unhealthy`, `test_endpoint_metrics_continua_disponivel`, `test_post_webhook_metodo_post_content_type_e_body`, `test_gw1_system_shape_real_end_to_end`, `test_gw4_system_missing_end_to_end`.
+- **8 exclusões:** `tests/events/test_fallback_reconciler_consolidated_integration.py`, `tests/events/test_fallback_reconciliation_crash_matrix.py`, `tests/events/test_fallback_reconciliation_transactional.py`, `tests/events/test_fallback_reconciliation_transactional_h2.py`, `tests/unit/meta/test_gitignore.py`, `tests/unit/test_ai_enabled_gate.py`, `tests/unit/test_env_policy.py`, `tests/unit/test_events_import_isolation_inc5c3b.py`.
+- **Limitações:** `tests/integration` não executada; CoinGecko `/global` e `fapi/v1/time` não testados em rede real; `TypeError` aberto na `E16`.
+- **Pasta temporária:** `F:\TEMP_TESTES_E14_nao_editar\` removida (registrado em `docs/BACKUPS.md`).
