@@ -183,3 +183,13 @@ Contagem exata verificada: **68 entradas** com marcador `- ` sob as seções `##
   - `tests/integration` não executada;
   - CoinGecko (`/global`) e `fapi/v1/time` não testados em rede real;
   - `TypeError` em `_analyze_dominance()` permanece `ABERTO` com destino `E16`.
+
+---
+
+## 11. Pendências em investigação — E14.4
+
+- **Origens e produtores ainda não rastreados até a gravação** (`ABERTO / EM INVESTIGAÇÃO`, destino `E14.4`).
+- **Necessidade de representar múltiplas fontes em um mesmo evento** (`ABERTO / EM INVESTIGAÇÃO`, destino `E14.4`).
+- **Risco de migração automática sem backup — ainda não confirmado** (`ABERTO / EM INVESTIGAÇÃO`, destino `E14.4`).
+- **Código literal e inventário completo de consultas SQL pendentes** (`ABERTO / EM INVESTIGAÇÃO`, destino `E14.4`).
+- **Propagação de proveniência ao Parquet do `FeatureStore` ainda sem plano** (`ABERTO / EM INVESTIGAÇÃO`, destino `E14.4`).

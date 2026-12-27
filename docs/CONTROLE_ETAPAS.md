@@ -171,3 +171,11 @@
 - **8 exclusões:** `tests/events/test_fallback_reconciler_consolidated_integration.py`, `tests/events/test_fallback_reconciliation_crash_matrix.py`, `tests/events/test_fallback_reconciliation_transactional.py`, `tests/events/test_fallback_reconciliation_transactional_h2.py`, `tests/unit/meta/test_gitignore.py`, `tests/unit/test_ai_enabled_gate.py`, `tests/unit/test_env_policy.py`, `tests/unit/test_events_import_isolation_inc5c3b.py`.
 - **Limitações:** `tests/integration` não executada; CoinGecko `/global` e `fapi/v1/time` não testados em rede real; `TypeError` aberto na `E16`.
 - **Pasta temporária:** `F:\TEMP_TESTES_E14_nao_editar\` removida (registrado em `docs/BACKUPS.md`).
+
+## Pendências em investigação — E14.4
+
+- Origens e produtores ainda não rastreados até a gravação (`ABERTO / EM INVESTIGAÇÃO`, `E14.4`).
+- Necessidade de representar múltiplas fontes em um mesmo evento (`ABERTO / EM INVESTIGAÇÃO`, `E14.4`).
+- Risco de migração automática sem backup — ainda não confirmado (`ABERTO / EM INVESTIGAÇÃO`, `E14.4`).
+- Código literal e inventário completo de consultas SQL pendentes (`ABERTO / EM INVESTIGAÇÃO`, `E14.4`).
+- Propagação de proveniência ao Parquet do `FeatureStore` ainda sem plano (`ABERTO / EM INVESTIGAÇÃO`, `E14.4`).
