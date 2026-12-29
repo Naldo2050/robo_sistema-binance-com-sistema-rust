@@ -1,0 +1,178 @@
+name: Continuity Replay (T18 A/B)
+# INSTALACAO (NAO executada neste PR): este arquivo esta versionado em
+# docs/continuity/workflows/ porque (a) o token da automacao nao tem a permissao
+# `workflows` do GitHub App e (b) o job ainda nao deve ser ativado.
+# LIMITACAO REAL DO GITHUB ACTIONS: `workflow_dispatch` e `schedule` so funcionam se o
+# arquivo estiver na branch PADRAO (aqui `main`); `schedule` roda o codigo da branch
+# padrao, que hoje nao contem scripts/continuity/* nem
+# tests/integration/test_continuity_replay_ab.py. Portanto copiar o arquivo para uma
+# branch de feature NAO habilita nem dispatch nem schedule.
+# Para ativar (depois que este trabalho chegar a `main`):
+#   mkdir -p .github/workflows
+#   git mv docs/continuity/workflows/continuity-replay.yml .github/workflows/continuity-replay.yml
+#   # definir CONTINUITY_REPLAY_ENABLED/SOURCE/MANIFEST e disparar workflow_dispatch
+# Enquanto CONTINUITY_REPLAY_ENABLED != 'true', todos os jobs ficam `skipped`.
+
+
+# Job dedicado de replay A/B. Contexto completo em docs/continuity/REPLAY_ARTIFACTS.md.
+#
+# Por que não roda em todo push: as capturas históricas de 2026-12-12
+# (`messages.jsonl` A/B + `reconnect_metadata.json`) NÃO são versionadas no
+# repositório, e as asserções de `tests/integration/test_continuity_replay_ab.py`
+# são ancoradas nesses números exatos. Fabricar capturas ou relaxar asserções é
+# proibido. Enquanto não existir uma fonte real configurada, este workflow fica
+# desabilitado (skip explícito) em vez de mascarar a ausência com um verde falso.
+#
+# Como habilitar (uma vez):
+#   1. arquivar o diretório de observação original em um storage acessível pelo runner
+#      (ex.: diretório montado, bucket privado com URL assinada, artefato de release);
+#   2. gerar uma vez o manifesto de integridade a partir do arquivo morto:
+#        python scripts/continuity/prepare_replay_artifacts.py --obs-root <arquivo-morto> \
+#          --write-manifest continuity_replay_manifest.json
+#      e fixá-lo (commit em docs/continuity/manifests/ ou variável de repositório);
+#   3. definir as variáveis de repositório:
+#        CONTINUITY_REPLAY_ENABLED   = true
+#        CONTINUITY_REPLAY_SOURCE    = <url https do .tar.gz/.zip | diretório montado>
+#        CONTINUITY_REPLAY_MANIFEST  = <url https | caminho do manifesto pinado>
+#
+# Garantias deste job:
+#   * valida presença + sha256 + tamanho + estrutura antes de qualquer pytest;
+#   * falha com código 2 (fonte/artefato ausente) ou 3 (integridade) — sem skip silencioso;
+#   * depois do pytest, exige 0 skips via JUnit (skip = BLOQUEADO, não sucesso);
+#   * não usa caminhos absolutos de máquina pessoal e não toca em segredos de produção.
+
+on:
+  workflow_dispatch:
+    inputs:
+      require_artifacts:
+        description: "Falhar se os artefatos de replay estiverem ausentes (recomendado)"
+        type: boolean
+        default: true
+      source:
+        description: "Override pontual da fonte de artefatos (diretório/URL). Vazio usa vars.CONTINUITY_REPLAY_SOURCE"
+        type: string
+        required: false
+  schedule:
+    # Semanal; o job só executa quando CONTINUITY_REPLAY_ENABLED == 'true'.
+    - cron: "0 6 * * 1"
+
+concurrency:
+  group: continuity-replay-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  replay-ab:
+    name: Replay A/B1/B2 (artefatos verificados)
+    runs-on: ubuntu-latest
+    if: |
+      github.event_name == 'workflow_dispatch' || vars.CONTINUITY_REPLAY_ENABLED == 'true'
+    env:
+      LOAD_DOTENV: "0"
+      REQUIRE_ARTIFACTS: ${{ github.event.inputs.require_artifacts || 'true' }}
+      CONTINUITY_REPLAY_SOURCE: ${{ github.event.inputs.source || vars.CONTINUITY_REPLAY_SOURCE }}
+      CONTINUITY_REPLAY_MANIFEST: ${{ vars.CONTINUITY_REPLAY_MANIFEST }}
+      # Pin de autenticidade do manifesto: OBRIGATORIO quando o manifesto vem por URL.
+      CONTINUITY_REPLAY_MANIFEST_SHA256: ${{ vars.CONTINUITY_REPLAY_MANIFEST_SHA256 }}
+      CONTINUITY_REPLAY_WORKDIR: ${{ runner.temp }}/continuity_artifacts
+      REPLAY_ENV_FILE: ${{ runner.temp }}/continuity_env.sh
+      REPLAY_JUNIT: ${{ runner.temp }}/reports/continuity_replay.xml
+      REPLAY_REPORT: ${{ runner.temp }}/reports/replay_artifacts.json
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Stage and verify replay artifacts (preflight obrigatório)
+        id: artifacts
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p "$(dirname "$REPLAY_JUNIT")"
+          err_file="$(mktemp)"
+
+          args=(
+            --source "${CONTINUITY_REPLAY_SOURCE:-}"
+            --manifest "${CONTINUITY_REPLAY_MANIFEST:-}"
+            --fixture OBS_RECONNECT_20261212
+            --report "$REPLAY_REPORT"
+            --print-env shell
+          )
+          if [ -n "${CONTINUITY_REPLAY_MANIFEST_SHA256:-}" ]; then
+            args+=(--manifest-sha256 "$CONTINUITY_REPLAY_MANIFEST_SHA256")
+          fi
+          if python scripts/continuity/prepare_replay_artifacts.py "${args[@]}" \
+              > "$REPLAY_ENV_FILE" 2> "$err_file"; then
+            echo "status=ready" >> "$GITHUB_OUTPUT"
+            echo "Artefatos de replay presentes e integros."
+            sed 's/^/  /' "$REPLAY_ENV_FILE"
+          else
+            rc=$?
+            cat "$err_file" >&2
+            echo "status=blocked" >> "$GITHUB_OUTPUT"
+            if [ "$REQUIRE_ARTIFACTS" = "true" ]; then
+              echo "::error::Artefatos de replay obrigatorios ausentes ou invalidos (rc=$rc). Nenhuma captura sera fabricada; configure CONTINUITY_REPLAY_SOURCE e CONTINUITY_REPLAY_MANIFEST."
+              exit "$rc"
+            fi
+            echo "::warning::Artefatos de replay ausentes/invalidos (rc=$rc) e REQUIRE_ARTIFACTS=false: o replay A/B sera pulado."
+          fi
+
+      - name: Run replay A/B tests (artefatos verificados)
+        if: steps.artifacts.outputs.status == 'ready'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -a
+          # shellcheck disable=SC1090
+          source "$REPLAY_ENV_FILE"
+          set +a
+          python -m pytest tests/integration/test_continuity_replay_ab.py \
+            --no-cov -v --tb=short \
+            --junitxml="$REPLAY_JUNIT"
+
+      - name: Enforce that replay tests actually executed (0 skips)
+        if: steps.artifacts.outputs.status == 'ready'
+        run: |
+          python scripts/continuity/verify_replay_run.py "$REPLAY_JUNIT" \
+            --min-passed 2 --max-skipped 0 --max-failed 0
+
+      - name: Job summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Continuity Replay (T18 A/B)"
+            echo ""
+            echo "* source configurada: $([ -n "${CONTINUITY_REPLAY_SOURCE:-}" ] && echo sim || echo nao)"
+            echo "* manifesto configurado: $([ -n "${CONTINUITY_REPLAY_MANIFEST:-}" ] && echo sim || echo nao)"
+            echo "* preflight: ${{ steps.artifacts.outputs.status || 'nao executado' }}"
+            echo "* require_artifacts: ${REQUIRE_ARTIFACTS}"
+            if [ -f "$REPLAY_REPORT" ]; then
+              echo ""
+              echo '```json'
+              cat "$REPLAY_REPORT"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload replay evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: continuity-replay-evidence
+          path: |
+            ${{ runner.temp }}/reports/continuity_replay.xml
+            ${{ runner.temp }}/reports/replay_artifacts.json
+          if-no-files-found: warn
+          retention-days: 30
