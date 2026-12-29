@@ -18,92 +18,80 @@ mensagem clara* quando eles são obrigatórios e estão ausentes.
 
 O que este script NÃO faz
 -------------------------
-* Não gera, sintetiza ou "simula" capturas históricas. Os números esperados no
-  teste A/B (janelas, IDs, lacuna de 2308 ms, etc.) só existem na fixture
-  original de 2026-12-12.
-* Não aceita artefatos sem ``sha256`` pinado em manifesto: integridade é
-  obrigatória, não opcional.
-* Não grava nada dentro do repositório por padrão (``--workdir`` cai em
-  ``tempfile.mkdtemp()``).
+* Não gera, sintetiza ou "simula" capturas históricas.
+* Não aceita artefatos sem ``sha256`` pinado em manifesto.
+* Não grava nada dentro do repositório (``--workdir`` cai em ``tempfile.mkdtemp()``).
+* Não garante autenticidade do manifesto por si só: baixar manifesto e pacote da
+  mesma origem não prova nada. O pin do manifesto é ``--manifest-sha256`` (obrigatório
+  para manifesto remoto) e deve vir de fonte confiável (commit, variável de repositório,
+  configuração do operador).
 
 Fonte suportada (``--source`` / ``CONTINUITY_REPLAY_SOURCE``)
 -------------------------------------------------------------
 * diretório local com os artefatos nas posições relativas acima;
-* arquivo local ``.zip``/``.tar``/``.tar.gz``/``.tgz`` contendo esses caminhos;
-* URL ``https://`` (ou ``http://``) de um arquivo compactado.
+* arquivo local ``.zip`` / ``.tar`` / ``.tar.gz`` / ``.tgz``;
+* URL ``https://`` de um desses arquivos compactados.
 
-Todo conteúdo obtido passa por ``sha256``/``size`` do manifesto antes de ser
-usado. Redirecionamentos são aceitos apenas entre ``http``/``https``; o tamanho
-baixado é limitado durante o streaming.
+``http://`` é **negado por padrão** (``--allow-insecure-http`` para liberar, com risco
+de MITM documentado). Formatos ``.tar.bz2``/``.tar.xz`` não são aceitos.
+
+Política de rede e SSRF
+-----------------------
+* cada *hop* de redirecionamento é validado (esquema + destino), não só a URL final;
+* no máximo 3 redirecionamentos;
+* hosts cujo IP resolvido seja loopback/privado/link-local/multicast/reservado são
+  bloqueados (proteção contra SSRF, inclusive metadados de nuvem ``169.254.169.254``);
+* ``--allow-private-host`` libera apenas a **origem configurada** (e redirects para o
+  mesmo host); um redirect para outro host privado continua bloqueado;
+* limitação residual: não há pinagem de IP; DNS rebinding entre a checagem e a
+  conexão não é impedido.
 
 Limites de recursos (proteção contra zip bomb e exaustão de disco)
 -----------------------------------------------------------------
 | opção | default | efeito |
 | --- | --- | --- |
-| ``--max-archive-bytes`` | 512 MiB | tamanho máximo do arquivo compactado baixado/lido |
-| ``--max-extracted-bytes`` | 2 GiB | soma dos tamanhos *descompactados* declarados |
-| ``--max-single-file-bytes`` | 1 GiB | tamanho máximo de um único membro/artefato |
-| ``--max-members`` | 200 | quantidade máxima de membros no arquivo compactado |
-| ``--max-compression-ratio`` | 200 | razão máxima descompactado/compactado |
+| ``--max-archive-bytes`` | 512 MiB | arquivo compactado lido/baixado (declarado **e** efetivo) |
+| ``--max-extracted-bytes`` | 2 GiB | soma **efetivamente escrita** na extração |
+| ``--max-single-file-bytes`` | 1 GiB | um artefato/membro |
+| ``--max-members`` | 200 | quantidade de membros |
+| ``--max-compression-ratio`` | 200 | razão descompactado/compactado |
 
-Também são rejeitados: membros absolutos, membros com ``..``, links simbólicos,
-hardlinks, dispositivos, FIFOs e entradas de zip com bit de symlink.
-
-Manifesto (``--manifest`` / ``CONTINUITY_REPLAY_MANIFEST``, arquivo ou URL)::
-
-    {
-      "schema": "continuity-replay-manifest/v1",
-      "fixture": "OBS_RECONNECT_20261212",
-      "artifacts": {
-        "harness":   {"path": "harness/obs_runner.py", "sha256": "<hex>", "size": 12345},
-        "capture_a": {"path": "backup_previous_observation/live/raw/messages.jsonl",
-                      "sha256": "<hex>", "min_lines": 1000},
-        "capture_b": {"path": "live/raw/messages.jsonl", "sha256": "<hex>"},
-        "meta_b":    {"path": "live/metrics/reconnect_metadata.json", "sha256": "<hex>"}
-      }
-    }
-
-``path`` e ``size``/``min_lines`` são opcionais (path tem default acima). O
-manifesto deve ser produzido **uma única vez** a partir do arquivo histórico
-arquivado (``--write-manifest``) e então fixado (commit ou secret de
-configuração), nunca recalculado no CI a partir do próprio download — isso
-anularia a verificação de proveniência.
+Membros inseguros ou ambíguos são rejeitados: absolutos, com ``..``, links, hardlinks,
+dispositivos, FIFOs, nomes com NUL, e **colisões** após normalização (NFC, ``\\``→``/``,
+remoção de ``./`` e ``/`` final, *casefold*), inclusive conflito arquivo-vs-diretório.
 
 Códigos de saída
 ----------------
 * 0  artefatos presentes e íntegros;
-* 2  ausentes / fonte não configurada (requisito obrigatório não atendido);
-* 3  falha de integridade ou de limite de recursos (hash, tamanho, estrutura,
-  manifesto, membro inseguro, arquivo compactado corrompido);
+* 2  ausentes / configuração obrigatória ausente (fonte, manifesto, pin);
+* 3  integridade, autenticidade, limite de recursos ou política de rede violada;
 * 4  erro de uso (argumentos inválidos).
-
-Uso típico em CI::
-
-    python scripts/continuity/prepare_replay_artifacts.py \
-        --source "$CONTINUITY_REPLAY_SOURCE" \
-        --manifest "$CONTINUITY_REPLAY_MANIFEST" \
-        --print-env shell > /tmp/continuity_env.sh
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import io
+import ipaddress
 import json
 import os
 import re
 import shlex
+import shutil
+import socket
 import stat
 import sys
 import tarfile
 import tempfile
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Sequence
+from typing import IO, Any, Callable, Dict, Mapping, Optional, Sequence
 
 MANIFEST_SCHEMA = "continuity-replay-manifest/v1"
 
@@ -134,8 +122,11 @@ ARTIFACT_LABELS: Dict[str, str] = {
 }
 
 ARCHIVE_SUFFIXES = (".tar.gz", ".tgz", ".tar", ".zip")
+UNSUPPORTED_ARCHIVE_SUFFIXES = (".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".7z", ".rar", ".gz")
 
 MIB = 1024 * 1024
+MAX_REDIRECTS = 3
+MAX_METADATA_BYTES = 8 * MIB
 
 DEFAULT_MAX_ARCHIVE_BYTES = 512 * MIB
 DEFAULT_MAX_EXTRACTED_BYTES = 2048 * MIB
@@ -143,18 +134,19 @@ DEFAULT_MAX_SINGLE_FILE_BYTES = 1024 * MIB
 DEFAULT_MAX_MEMBERS = 200
 DEFAULT_MAX_COMPRESSION_RATIO = 200.0
 
-_DOWNLOAD_CHUNK = 1024 * 1024
+_CHUNK = 1024 * 1024
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class ArtifactError(Exception):
-    """Falha de presença/integridade/limite dos artefatos (código próprio)."""
+    """Falha de presença/integridade/limite/política (código de saída próprio)."""
 
     exit_code = EXIT_INTEGRITY
 
 
 class MissingArtifactError(ArtifactError):
-    """Artefato obrigatório ausente ou fonte não configurada."""
+    """Artefato obrigatório ausente ou configuração obrigatória não fornecida."""
 
     exit_code = EXIT_MISSING
 
@@ -163,6 +155,10 @@ class UsageError(Exception):
     """Argumentos/configuração inválidos."""
 
     exit_code = EXIT_USAGE
+
+
+def _noop() -> None:
+    return None
 
 
 @dataclass(frozen=True)
@@ -174,6 +170,15 @@ class ArchiveLimits:
     max_single_file_bytes: int = DEFAULT_MAX_SINGLE_FILE_BYTES
     max_members: int = DEFAULT_MAX_MEMBERS
     max_compression_ratio: float = DEFAULT_MAX_COMPRESSION_RATIO
+
+
+@dataclass(frozen=True)
+class NetworkPolicy:
+    """Política de rede: HTTPS obrigatório por padrão e SSRF bloqueado."""
+
+    allow_insecure_http: bool = False
+    allow_private_host: bool = False
+    initial_host: Optional[str] = None
 
 
 @dataclass
@@ -196,7 +201,7 @@ class ArtifactCheck:
         return payload
 
 
-def sha256_file(path: Path, chunk_size: int = _DOWNLOAD_CHUNK) -> str:
+def sha256_file(path: Path, chunk_size: int = _CHUNK) -> str:
     """SHA-256 em streaming (não carrega capturas inteiras em memória)."""
 
     digest = hashlib.sha256()
@@ -207,45 +212,143 @@ def sha256_file(path: Path, chunk_size: int = _DOWNLOAD_CHUNK) -> str:
 
 
 def _is_url(value: str) -> bool:
-    parsed = urllib.parse.urlparse(value)
-    return parsed.scheme in {"http", "https"}
+    return urllib.parse.urlparse(value).scheme in {"http", "https"}
 
 
 def _looks_like_archive(value: str) -> bool:
-    lowered = value.lower()
-    return lowered.endswith(ARCHIVE_SUFFIXES)
+    return value.lower().endswith(ARCHIVE_SUFFIXES)
 
 
 def _safe_filename(url: str) -> str:
-    """Nome de arquivo local derivado da URL, sem separadores ou caracteres estranhos."""
-
     raw_name = Path(urllib.parse.unquote(urllib.parse.urlparse(url).path)).name
     sanitized = _SAFE_FILENAME_RE.sub("_", raw_name).strip("._")
-    if not sanitized:
-        return "artifacts.download"
-    return sanitized[:100]
+    return sanitized[:100] if sanitized else "artifacts.download"
 
 
-def _download(url: str, dest_dir: Path, limits: ArchiveLimits) -> Path:
-    """Baixa ``url`` para ``dest_dir`` com limite de bytes e redirecionamento restrito."""
+# ---------------------------------------------------------------------------
+# Política de rede (por hop) e SSRF
+# ---------------------------------------------------------------------------
+
+
+def _ip_is_blocked(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return any(
+        (
+            ip.is_loopback,
+            ip.is_private,
+            ip.is_link_local,
+            ip.is_multicast,
+            ip.is_reserved,
+            ip.is_unspecified,
+        )
+    )
+
+
+def _resolve_host_ips(host: str) -> list[str]:
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as exc:
+        raise MissingArtifactError(
+            f"BLOQUEADO: nao foi possivel resolver o host {host!r} ({exc}). "
+            "Verifique DNS/rede do runner e a fonte configurada."
+        ) from exc
+    return sorted({str(info[4][0]) for info in infos})
+
+
+def assert_url_policy(
+    url: str,
+    *,
+    role: str,
+    policy: NetworkPolicy,
+) -> None:
+    """Valida um único hop: esquema permitido e destino não privado (SSRF)."""
 
     parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in {"http", "https"}:
-        raise UsageError(f"esquema nao suportado em --source: {parsed.scheme!r}")
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise ArtifactError(
+            f"BLOQUEADO: {role} usa esquema nao permitido ({scheme or 'vazio'!r}) em {url!r}; "
+            "apenas http/https."
+        )
+    if scheme == "http" and not policy.allow_insecure_http:
+        raise UsageError(
+            f"BLOQUEADO: {role} usa http:// ({url!r}) e HTTP e negado por padrao por risco de "
+            "MITM. Use https:// ou passe --allow-insecure-http explicitamente."
+        )
+    host = parsed.hostname or ""
+    if not host:
+        raise ArtifactError(f"BLOQUEADO: {role} sem host valido: {url!r}")
+
+    same_as_initial = (
+        policy.initial_host is not None and host.lower() == policy.initial_host.lower()
+    )
+    if policy.allow_private_host and same_as_initial:
+        return
+
+    try:
+        literal = [ipaddress.ip_address(host)]
+    except ValueError:
+        literal = [ipaddress.ip_address(item) for item in _resolve_host_ips(host)]
+
+    blocked = [str(ip) for ip in literal if _ip_is_blocked(ip)]
+    if blocked:
+        raise ArtifactError(
+            f"BLOQUEADO: {role} aponta para endereco privado/loopback/link-local "
+            f"({', '.join(blocked)}) em {url!r}; possivel SSRF. Use --allow-private-host "
+            "apenas quando a fonte for confiavel (ex.: runner self-hosted)."
+        )
+
+
+class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Valida **cada** hop de redirecionamento antes de segui-lo."""
+
+    max_redirections = MAX_REDIRECTS
+    max_repeats = MAX_REDIRECTS
+
+    def __init__(self, policy: NetworkPolicy) -> None:
+        super().__init__()
+        self._policy = policy
+        self.hops: list[str] = []
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        assert_url_policy(
+            str(newurl), role=f"redirecionamento {len(self.hops) + 1}", policy=self._policy
+        )
+        self.hops.append(str(newurl))
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+# ---------------------------------------------------------------------------
+# Download
+# ---------------------------------------------------------------------------
+
+
+def _download(
+    url: str,
+    dest_dir: Path,
+    limits: ArchiveLimits,
+    policy: NetworkPolicy,
+) -> Path:
+    """Baixa ``url`` com política por hop, teto de bytes e limpeza de parcial."""
+
+    assert_url_policy(url, role="origem", policy=policy)
 
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / _safe_filename(url)
+    partial = dest.with_name(dest.name + ".part")
+    handler = _ValidatingRedirectHandler(policy)
+    opener = urllib.request.build_opener(handler)
     request = urllib.request.Request(url, headers={"User-Agent": "continuity-replay-artifacts/1"})
     total = 0
+
+    def _discard() -> None:
+        """Remove download parcial (nunca deixa .part nem destino incompleto)."""
+        partial.unlink(missing_ok=True)
+        dest.unlink(missing_ok=True)
+
     try:
-        with urllib.request.urlopen(request, timeout=120) as response:  # noqa: S310 (esquema validado)
-            final_url = response.geturl()
-            final_scheme = urllib.parse.urlparse(final_url).scheme
-            if final_scheme not in {"http", "https"}:
-                raise ArtifactError(
-                    f"BLOQUEADO: redirecionamento para esquema nao permitido ({final_scheme!r}) "
-                    f"em {final_url!r}."
-                )
+        with opener.open(request, timeout=120) as response:  # noqa: S310 (esquema validado)
+            # Revalidação defensiva do URL efetivo (o handler já validou cada hop).
+            assert_url_policy(response.geturl(), role="URL final", policy=policy)
             declared = response.headers.get("Content-Length")
             if declared is not None:
                 try:
@@ -257,9 +360,9 @@ def _download(url: str, dest_dir: Path, limits: ArchiveLimits) -> Path:
                         f"BLOQUEADO: Content-Length {declared_bytes} excede o limite "
                         f"--max-archive-bytes ({limits.max_archive_bytes})."
                     )
-            with dest.open("wb") as out:
+            with partial.open("wb") as out:
                 while True:
-                    chunk = response.read(_DOWNLOAD_CHUNK)
+                    chunk = response.read(_CHUNK)
                     if not chunk:
                         break
                     total += len(chunk)
@@ -269,36 +372,140 @@ def _download(url: str, dest_dir: Path, limits: ArchiveLimits) -> Path:
                             f"({limits.max_archive_bytes}); transferencia abortada."
                         )
                     out.write(chunk)
+        os.replace(partial, dest)
+    except ArtifactError:
+        _discard()
+        raise
     except urllib.error.HTTPError as exc:
+        _discard()
         raise MissingArtifactError(
-            f"BLOQUEADO: fonte respondeu HTTP {exc.code} para {url!r}. Verifique "
-            "CONTINUITY_REPLAY_SOURCE (arquivo morto acessivel) e a rede do runner."
+            f"BLOQUEADO: resposta HTTP {exc.code} ({exc.reason}) para {url!r}. "
+            "Verifique CONTINUITY_REPLAY_SOURCE e a rede do runner."
         ) from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        _discard()
         raise MissingArtifactError(
             f"BLOQUEADO: falha ao baixar {url!r}: {exc}. Verifique a fonte configurada "
             "em CONTINUITY_REPLAY_SOURCE e a rede do runner."
         ) from exc
     except ValueError as exc:  # redirecionamento recusado pelo handler do urllib
+        _discard()
         raise ArtifactError(
             f"BLOQUEADO: redirecionamento invalido ao baixar {url!r}: {exc}"
         ) from exc
+    except BaseException:
+        _discard()
+        raise
     return dest
 
 
-def _ensure_inside(dest_dir: Path, resolved_dest: Path, name: str, *, kind: str) -> Path:
-    target = (dest_dir / name).resolve()
-    if target != resolved_dest and resolved_dest not in target.parents:
-        raise ArtifactError(f"BLOQUEADO: membro suspeito no {kind}: {name!r}")
+# ---------------------------------------------------------------------------
+# Extração com orçamento efetivo e rejeição de colisões
+# ---------------------------------------------------------------------------
+
+
+def _normalize_member_key(name: str) -> str:
+    """Chave canônica para detectar duplicatas e colisões de nome."""
+
+    text = unicodedata.normalize("NFC", name).replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    text = text.lstrip("/").rstrip("/")
+    return text.casefold()
+
+
+def _validate_member_name(name: str, *, kind: str) -> str:
+    if not name or name.strip() == "":
+        raise ArtifactError(f"BLOQUEADO: {kind} contem membro com nome vazio.")
+    if "\x00" in name:
+        raise ArtifactError(f"BLOQUEADO: {kind} contem NUL no nome do membro: {name!r}")
     if Path(name).is_absolute() or re.match(r"^[A-Za-z]:", name):
         raise ArtifactError(f"BLOQUEADO: membro absoluto no {kind}: {name!r}")
+    if ".." in Path(name.replace("\\", "/")).parts:
+        raise ArtifactError(f"BLOQUEADO: membro suspeito no {kind}: {name!r}")
+    key = _normalize_member_key(name)
+    if not key:
+        raise ArtifactError(f"BLOQUEADO: membro com nome invalido no {kind}: {name!r}")
+    return key
+
+
+def _check_member_keys(entries: Sequence[tuple[str, str, bool]], *, kind: str) -> None:
+    """Rejeita duplicatas e colisões após normalização (NFC, ``\\``→``/``, casefold).
+
+    ``entries`` é ``(nome_original, chave_normalizada, is_dir)``. Colisão
+    arquivo-vs-diretório (ex.: ``a`` e ``a/b``) também é rejeitada, para não
+    depender de qual sistema de arquivos o runner usa.
+    """
+
+    seen: Dict[str, tuple[str, bool]] = {}
+    for raw_name, key, is_dir in entries:
+        if key in seen:
+            raise ArtifactError(
+                f"BLOQUEADO: {kind} com membros duplicados/colidentes apos normalizacao: "
+                f"{seen[key][0]!r} e {raw_name!r} (chave {key!r})."
+            )
+        seen[key] = (raw_name, is_dir)
+
+    file_keys = {key for key, (_, is_dir) in seen.items() if not is_dir}
+    for key, (raw_name, _) in seen.items():
+        parts = key.split("/")
+        for index in range(1, len(parts)):
+            prefix = "/".join(parts[:index])
+            if prefix in file_keys:
+                raise ArtifactError(
+                    f"BLOQUEADO: {kind} com conflito arquivo/diretorio em {prefix!r} "
+                    f"(arquivo {seen[prefix][0]!r} e membro {raw_name!r})."
+                )
+
+
+def _ensure_target_inside(dest_dir: Path, name: str, *, kind: str) -> Path:
+    resolved_dest = dest_dir.resolve()
+    target = (dest_dir / name.replace("\\", "/")).resolve()
+    if target != resolved_dest and resolved_dest not in target.parents:
+        raise ArtifactError(f"BLOQUEADO: membro suspeito no {kind}: {name!r}")
     return target
+
+
+def _write_member(
+    stream: IO[bytes],
+    target: Path,
+    *,
+    budget_left: int,
+    expected_size: Optional[int],
+    name: str,
+) -> int:
+    """Escreve um membro respeitando o orçamento **efetivo**; remove parcial em erro."""
+
+    written = 0
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with target.open("wb") as out:
+            while True:
+                chunk = stream.read(_CHUNK)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > budget_left:
+                    raise ArtifactError(
+                        f"BLOQUEADO: extracao excedeu --max-extracted-bytes ao escrever "
+                        f"{name!r} (limite efetivo de bytes)."
+                    )
+                out.write(chunk)
+        if expected_size is not None and written != expected_size:
+            raise ArtifactError(
+                f"BLOQUEADO: membro {name!r} escreveu {written} bytes, mas o cabecalho "
+                f"declara {expected_size}; arquivo compactado inconsistente."
+            )
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
+    return written
 
 
 def _check_archive_budget(
     *,
     archive_size: int,
-    expanded_total: int,
+    declared_total: int,
     members: int,
     limits: ArchiveLimits,
     kind: str,
@@ -307,29 +514,27 @@ def _check_archive_budget(
         raise ArtifactError(
             f"BLOQUEADO: {kind} com {members} membros excede --max-members ({limits.max_members})."
         )
-    if expanded_total > limits.max_extracted_bytes:
+    if declared_total > limits.max_extracted_bytes:
         raise ArtifactError(
-            f"BLOQUEADO: {kind} expandiria {expanded_total} bytes, acima de "
+            f"BLOQUEADO: {kind} expandiria {declared_total} bytes, acima de "
             f"--max-extracted-bytes ({limits.max_extracted_bytes})."
         )
-    if archive_size > 0:
-        ratio = expanded_total / archive_size
-        if ratio > limits.max_compression_ratio:
-            raise ArtifactError(
-                f"BLOQUEADO: razao de compressao {ratio:.1f}x excede "
-                f"--max-compression-ratio ({limits.max_compression_ratio}); possivel zip bomb."
-            )
+    if archive_size > 0 and declared_total / archive_size > limits.max_compression_ratio:
+        raise ArtifactError(
+            f"BLOQUEADO: razao de compressao {declared_total / archive_size:.1f}x excede "
+            f"--max-compression-ratio ({limits.max_compression_ratio}); possivel zip bomb."
+        )
 
 
 def _extract_zip(archive: Path, dest_dir: Path, limits: ArchiveLimits) -> None:
-    resolved_dest = dest_dir.resolve()
     with zipfile.ZipFile(archive) as zf:
         infos = zf.infolist()
-        expanded_total = 0
+        keys: list[tuple[str, str, bool]] = []
+        declared_total = 0
         for info in infos:
-            _ensure_inside(dest_dir, resolved_dest, info.filename, kind="zip")
-            mode = (info.external_attr >> 16) & 0o170000
-            if stat.S_ISLNK(mode):
+            key = _validate_member_name(info.filename, kind="zip")
+            keys.append((info.filename, key, info.is_dir()))
+            if stat.S_ISLNK((info.external_attr >> 16) & 0o170000):
                 raise ArtifactError(
                     f"BLOQUEADO: zip contem link simbolico ({info.filename!r}); nao suportado."
                 )
@@ -338,24 +543,41 @@ def _extract_zip(archive: Path, dest_dir: Path, limits: ArchiveLimits) -> None:
                     f"BLOQUEADO: membro {info.filename!r} declara {info.file_size} bytes, acima "
                     f"de --max-single-file-bytes ({limits.max_single_file_bytes})."
                 )
-            expanded_total += info.file_size
+            declared_total += info.file_size
+        _check_member_keys(keys, kind="zip")
         _check_archive_budget(
             archive_size=archive.stat().st_size,
-            expanded_total=expanded_total,
+            declared_total=declared_total,
             members=len(infos),
             limits=limits,
             kind="zip",
         )
-        zf.extractall(dest_dir)
+
+        written_total = 0
+        for info in infos:
+            target = _ensure_target_inside(dest_dir, info.filename, kind="zip")
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            with zf.open(info) as src:
+                written = _write_member(
+                    src,
+                    target,
+                    budget_left=limits.max_extracted_bytes - written_total,
+                    expected_size=info.file_size,
+                    name=info.filename,
+                )
+            written_total += written
 
 
 def _extract_tar(archive: Path, dest_dir: Path, limits: ArchiveLimits) -> None:
-    resolved_dest = dest_dir.resolve()
     with tarfile.open(archive) as tf:
         members = tf.getmembers()
-        expanded_total = 0
+        keys: list[tuple[str, str, bool]] = []
+        declared_total = 0
         for tar_entry in members:
-            _ensure_inside(dest_dir, resolved_dest, tar_entry.name, kind="tar")
+            key = _validate_member_name(tar_entry.name, kind="tar")
+            keys.append((tar_entry.name, key, tar_entry.isdir()))
             if tar_entry.isdev() or tar_entry.isfifo():
                 raise ArtifactError(
                     f"BLOQUEADO: tar contem dispositivo/FIFO nao permitido: {tar_entry.name!r}"
@@ -371,22 +593,40 @@ def _extract_tar(archive: Path, dest_dir: Path, limits: ArchiveLimits) -> None:
                     f"BLOQUEADO: membro {tar_entry.name!r} declara {tar_entry.size} bytes, acima "
                     f"de --max-single-file-bytes ({limits.max_single_file_bytes})."
                 )
-            expanded_total += tar_entry.size
+            declared_total += tar_entry.size
+        _check_member_keys(keys, kind="tar")
         _check_archive_budget(
             archive_size=archive.stat().st_size,
-            expanded_total=expanded_total,
+            declared_total=declared_total,
             members=len(members),
             limits=limits,
             kind="tar",
         )
-        try:
-            tf.extractall(dest_dir, filter="data")
-        except TypeError:  # Python < 3.11.4 nao aceita 'filter'
-            tf.extractall(dest_dir)
+
+        written_total = 0
+        for tar_entry in members:
+            target = _ensure_target_inside(dest_dir, tar_entry.name, kind="tar")
+            if tar_entry.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            src = tf.extractfile(tar_entry)
+            if src is None:  # pragma: no cover - já filtrado por isreg()
+                raise ArtifactError(
+                    f"BLOQUEADO: nao foi possivel ler o membro {tar_entry.name!r} do tar."
+                )
+            with src:
+                written = _write_member(
+                    src,
+                    target,
+                    budget_left=limits.max_extracted_bytes - written_total,
+                    expected_size=tar_entry.size,
+                    name=tar_entry.name,
+                )
+            written_total += written
 
 
 def _safe_extract(archive: Path, dest_dir: Path, limits: ArchiveLimits) -> None:
-    """Extrai ``archive`` recusando membros inseguros e respeitando limites."""
+    """Extrai ``archive`` com validação de membros e orçamento efetivo de bytes."""
 
     size = archive.stat().st_size
     if size > limits.max_archive_bytes:
@@ -409,11 +649,55 @@ def _safe_extract(archive: Path, dest_dir: Path, limits: ArchiveLimits) -> None:
             f"BLOQUEADO: arquivo compactado invalido ou corrompido ({archive.name}): {exc}"
         ) from exc
 
+    if lowered.endswith(UNSUPPORTED_ARCHIVE_SUFFIXES):
+        raise UsageError(
+            f"BLOQUEADO: formato comprimido nao suportado ({archive.name!r}). "
+            f"Aceitos: {', '.join(ARCHIVE_SUFFIXES)}."
+        )
     raise UsageError(f"formato de arquivo nao suportado: {archive.name!r}")
 
 
-def stage_source(source: str, workdir: Optional[Path], limits: ArchiveLimits) -> Path:
-    """Materializa ``source`` em um diretório local e devolve a raiz dos artefatos."""
+# ---------------------------------------------------------------------------
+# Staging com cleanup em falha
+# ---------------------------------------------------------------------------
+
+
+def _prepare_base(workdir: Optional[Path]) -> tuple[Path, bool]:
+    if workdir is not None:
+        workdir.mkdir(parents=True, exist_ok=True)
+        return workdir, False
+    return Path(tempfile.mkdtemp(prefix="continuity_artifacts_")), True
+
+
+def _stage_archive(
+    archive_path: Path,
+    workdir: Optional[Path],
+    limits: ArchiveLimits,
+) -> tuple[Path, Callable[[], None]]:
+    base, owned = _prepare_base(workdir)
+    run_dir = Path(tempfile.mkdtemp(prefix="run_", dir=str(base)))
+
+    def cleanup() -> None:
+        shutil.rmtree(run_dir, ignore_errors=True)
+        if owned:
+            shutil.rmtree(base, ignore_errors=True)
+
+    try:
+        extracted = run_dir / "artifacts"
+        _safe_extract(archive_path, extracted, limits)
+        return _maybe_descend(extracted, tuple(DEFAULT_RELATIVE_PATHS.values())), cleanup
+    except BaseException:
+        cleanup()
+        raise
+
+
+def stage_source(
+    source: str,
+    workdir: Optional[Path],
+    limits: ArchiveLimits,
+    policy: NetworkPolicy,
+) -> tuple[Path, Callable[[], None]]:
+    """Materializa ``source`` localmente; devolve ``(raiz, cleanup)``."""
 
     if _is_url(source):
         if not _looks_like_archive(source):
@@ -421,25 +705,40 @@ def stage_source(source: str, workdir: Optional[Path], limits: ArchiveLimits) ->
                 "BLOQUEADO: --source remoto deve apontar para um arquivo .zip/.tar/.tar.gz/.tgz "
                 f"(recebido {source!r}). Apontar para uma pagina/API nao e suportado."
             )
-        base = workdir or Path(tempfile.mkdtemp(prefix="continuity_artifacts_"))
-        downloaded = _download(source, base / "download", limits)
-        extracted = base / "artifacts"
-        _safe_extract(downloaded, extracted, limits)
-        return _maybe_descend(extracted, tuple(DEFAULT_RELATIVE_PATHS.values()))
+        base, owned = _prepare_base(workdir)
+        run_dir = Path(tempfile.mkdtemp(prefix="run_", dir=str(base)))
+
+        def cleanup_remote() -> None:
+            shutil.rmtree(run_dir, ignore_errors=True)
+            if owned:
+                shutil.rmtree(base, ignore_errors=True)
+
+        try:
+            downloaded = _download(source, run_dir / "download", limits, policy)
+            extracted = run_dir / "artifacts"
+            _safe_extract(downloaded, extracted, limits)
+            return (
+                _maybe_descend(extracted, tuple(DEFAULT_RELATIVE_PATHS.values())),
+                cleanup_remote,
+            )
+        except BaseException:
+            cleanup_remote()
+            raise
 
     path = Path(source).expanduser()
     if path.is_dir():
-        return path
+        return path, _noop
     if path.is_file():
         if not _looks_like_archive(path.name):
-            raise UsageError(
-                f"BLOQUEADO: --source aponta para arquivo nao compactado ({path}). "
-                "Use um diretorio ou um .zip/.tar/.tar.gz/.tgz."
+            hint = (
+                " Formato comprimido nao suportado; aceitos: " + ", ".join(ARCHIVE_SUFFIXES) + "."
+                if path.name.lower().endswith(UNSUPPORTED_ARCHIVE_SUFFIXES)
+                else ""
             )
-        base = workdir or Path(tempfile.mkdtemp(prefix="continuity_artifacts_"))
-        extracted = base / "artifacts"
-        _safe_extract(path, extracted, limits)
-        return _maybe_descend(extracted, tuple(DEFAULT_RELATIVE_PATHS.values()))
+            raise UsageError(
+                f"BLOQUEADO: --source aponta para arquivo nao compactado ({path}).{hint}"
+            )
+        return _stage_archive(path, workdir, limits)
 
     raise MissingArtifactError(
         f"BLOQUEADO: fonte de artefatos inexistente: {path}. Configure "
@@ -449,7 +748,7 @@ def stage_source(source: str, workdir: Optional[Path], limits: ArchiveLimits) ->
 
 
 def _maybe_descend(root: Path, relative_paths: Sequence[str]) -> Path:
-    """Desce um nivel quando o arquivo compactado tem um diretorio raiz unico."""
+    """Desce um nível quando o pacote tem um diretório raiz único."""
 
     if all((root / rel).is_file() for rel in relative_paths):
         return root
@@ -459,25 +758,32 @@ def _maybe_descend(root: Path, relative_paths: Sequence[str]) -> Path:
     matching = [
         child for child in children if all((child / rel).is_file() for rel in relative_paths)
     ]
-    if len(matching) == 1:
-        return matching[0]
-    return root
+    return matching[0] if len(matching) == 1 else root
 
 
-def _read_manifest_document(
-    location: str, workdir: Optional[Path], limits: ArchiveLimits
-) -> Dict[str, Any]:
+# ---------------------------------------------------------------------------
+# Manifesto: pin de autenticidade
+# ---------------------------------------------------------------------------
+
+
+def _read_manifest_bytes(
+    location: str,
+    limits: ArchiveLimits,
+    policy: NetworkPolicy,
+) -> tuple[bytes, bool]:
+    """Devolve ``(bytes, remoto)``; download de manifesto é sempre isolado e limpo."""
+
     if _is_url(location):
-        base = workdir or Path(tempfile.mkdtemp(prefix="continuity_manifest_"))
-        downloaded = _download(location, base, limits)
-        if downloaded.stat().st_size > limits.max_single_file_bytes:
-            raise ArtifactError(
-                f"BLOQUEADO: manifesto {location!r} excede --max-single-file-bytes."
-            )
+        scratch = Path(tempfile.mkdtemp(prefix="continuity_manifest_"))
         try:
-            return json.loads(downloaded.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
-            raise ArtifactError(f"manifesto invalido (JSON) em {location!r}: {exc}") from exc
+            downloaded = _download(location, scratch, limits, policy)
+            if downloaded.stat().st_size > limits.max_single_file_bytes:
+                raise ArtifactError(
+                    f"BLOQUEADO: manifesto {location!r} excede --max-single-file-bytes."
+                )
+            return downloaded.read_bytes(), True
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
 
     path = Path(location).expanduser()
     if not path.is_file():
@@ -488,20 +794,43 @@ def _read_manifest_document(
         )
     if path.stat().st_size > limits.max_single_file_bytes:
         raise ArtifactError(f"BLOQUEADO: manifesto {path} excede --max-single-file-bytes.")
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise ArtifactError(f"manifesto invalido (JSON) em {path}: {exc}") from exc
+    return path.read_bytes(), False
 
 
 def load_manifest(
     location: str,
-    workdir: Optional[Path] = None,
+    *,
     limits: Optional[ArchiveLimits] = None,
+    policy: Optional[NetworkPolicy] = None,
+    expected_sha256: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Carrega e valida o esquema do manifesto, devolvendo entradas normalizadas."""
+    """Carrega/valida o manifesto e seu pin de autenticidade (``sha256``)."""
 
-    document = _read_manifest_document(location, workdir, limits or ArchiveLimits())
+    active_limits = limits or ArchiveLimits()
+    active_policy = policy or NetworkPolicy()
+    document_bytes, remote = _read_manifest_bytes(location, active_limits, active_policy)
+    manifest_sha = hashlib.sha256(document_bytes).hexdigest()
+
+    if expected_sha256:
+        if manifest_sha != expected_sha256:
+            raise ArtifactError(
+                f"BLOQUEADO: sha256 do manifesto diverge do pin "
+                f"(calculado {manifest_sha}, esperado {expected_sha256}). "
+                "Nao continue: a lista de hashes dos artefatos nao e a esperada."
+            )
+    elif remote:
+        raise MissingArtifactError(
+            "BLOQUEADO: manifesto remoto sem --manifest-sha256/CONTINUITY_REPLAY_MANIFEST_SHA256. "
+            "Baixar manifesto e pacote da mesma origem nao garante autenticidade; fixe o sha256 "
+            "do manifesto em fonte confiavel (commit, variavel de repositorio ou config do "
+            "operador)."
+        )
+
+    try:
+        document = json.loads(document_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ArtifactError(f"manifesto invalido (JSON) em {location!r}: {exc}") from exc
+
     if not isinstance(document, dict):
         raise ArtifactError("manifesto invalido: raiz deve ser um objeto JSON")
     schema = document.get("schema")
@@ -528,12 +857,13 @@ def load_manifest(
         if not isinstance(entry, dict):
             raise ArtifactError(f"manifesto invalido: entrada {name!r} deve ser objeto")
         digest = str(entry.get("sha256", "")).strip().lower()
-        if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+        if not _HEX64_RE.match(digest):
             raise ArtifactError(
                 f"manifesto invalido: {name!r} exige 'sha256' hexadecimal de 64 caracteres"
             )
         relative = str(entry.get("path") or DEFAULT_RELATIVE_PATHS[name])
-        if Path(relative).is_absolute() or ".." in Path(relative).parts:
+        path_key = _normalize_member_key(relative)
+        if Path(relative).is_absolute() or ".." in Path(relative.replace("\\", "/")).parts:
             raise ArtifactError(
                 f"manifesto invalido: {name!r} usa caminho absoluto ou com '..' ({relative!r}); "
                 "caminhos devem ser relativos a raiz dos artefatos"
@@ -556,51 +886,52 @@ def load_manifest(
                 ) from exc
         normalized[name] = {
             "path": relative,
+            "path_key": path_key,
             "sha256": digest,
             "size": size,
             "min_lines": min_lines,
         }
 
+    keys = [(entry["path"], entry["path_key"], False) for entry in normalized.values()]
+    _check_member_keys(keys, kind="manifesto")
+
     return {
         "schema": schema,
         "fixture": document.get("fixture"),
         "artifacts": normalized,
+        "manifest_sha256": manifest_sha,
+        "remote": remote,
         "raw": document,
     }
 
 
-def resolve_artifact_paths(root: Path, manifest: Mapping[str, Any]) -> Dict[str, Path]:
-    """Mapeia nome lógico -> caminho absoluto, preservando overrides do manifesto."""
+# ---------------------------------------------------------------------------
+# Verificação de artefatos (hash + estrutura no mesmo descritor)
+# ---------------------------------------------------------------------------
 
-    resolved: Dict[str, Path] = {}
-    for name, entry in manifest["artifacts"].items():
-        resolved[name] = root / str(entry["path"])
-    return resolved
+
+def resolve_artifact_paths(root: Path, manifest: Mapping[str, Any]) -> Dict[str, Path]:
+    return {name: root / str(entry["path"]) for name, entry in manifest["artifacts"].items()}
 
 
 def missing_artifacts(paths: Mapping[str, Path]) -> list[str]:
     return [name for name, path in paths.items() if not path.is_file()]
 
 
-def _verify_jsonl(path: Path, name: str, min_lines: Optional[int]) -> Dict[str, Any]:
-    """Checagem estrutural em streaming: 1ª/última linha parseáveis + contagem.
-
-    Não carrega a captura inteira em memória (capturas reais têm centenas de MB).
-    """
-
+def _scan_jsonl(handle: io.BufferedReader, name: str, path: Path) -> Dict[str, Any]:
     count = 0
     first_line: Optional[str] = None
     last_line: Optional[str] = None
     ends_with_newline = False
-    with path.open("r", encoding="utf-8", errors="replace") as handle:
-        for raw in handle:
-            ends_with_newline = raw.endswith("\n")
-            if not raw.strip():
-                continue
-            count += 1
-            if first_line is None:
-                first_line = raw
-            last_line = raw
+    for raw_bytes in handle:
+        ends_with_newline = raw_bytes.endswith(b"\n")
+        raw = raw_bytes.decode("utf-8", errors="replace")
+        if not raw.strip():
+            continue
+        count += 1
+        if first_line is None:
+            first_line = raw
+        last_line = raw
 
     if count == 0 or first_line is None or last_line is None:
         raise ArtifactError(f"integridade: {name} ({path}) esta vazio")
@@ -616,22 +947,18 @@ def _verify_jsonl(path: Path, name: str, min_lines: Optional[int]) -> Dict[str, 
                 f"integridade: {name} ({path}) {label} linha nao e objeto JSON "
                 f"(encontrado {type(parsed).__name__})"
             )
-    if min_lines is not None and count < min_lines:
-        raise ArtifactError(
-            f"integridade: {name} ({path}) tem {count} linhas, abaixo do minimo "
-            f"declarado no manifesto ({min_lines})"
-        )
     return {"lines": count, "ends_with_newline": ends_with_newline}
 
 
-def _verify_metadata_json(path: Path, name: str) -> Dict[str, Any]:
-    if path.stat().st_size > 8 * MIB:
+def _scan_metadata(handle: io.BufferedReader, name: str, path: Path) -> Dict[str, Any]:
+    payload_bytes = handle.read(MAX_METADATA_BYTES + 1)
+    if len(payload_bytes) > MAX_METADATA_BYTES:
         raise ArtifactError(
             f"integridade: {name} ({path}) excede o tamanho maximo esperado de metadados (8 MiB)"
         )
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+        payload = json.loads(payload_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ArtifactError(f"integridade: {name} ({path}) nao e JSON valido: {exc}") from exc
     if not isinstance(payload, dict) or not payload:
         raise ArtifactError(
@@ -648,7 +975,14 @@ def verify_artifacts(
     check_structure: bool = True,
     limits: Optional[ArchiveLimits] = None,
 ) -> Dict[str, ArtifactCheck]:
-    """Verifica presença, sha256, tamanho e (opcionalmente) estrutura."""
+    """Verifica presença, sha256, tamanho e estrutura **no mesmo descritor**.
+
+    O hash e a validação estrutural usam o mesmo *file descriptor*: não há
+    reabertura por caminho entre as duas etapas. ``fstat`` antes/depois detecta
+    alteração de tamanho/mtime durante a leitura, mas não impede que o caminho
+    seja trocado por outro arquivo depois desta verificação (o pytest reabre o
+    caminho, e um atacante com escrita no diretório poderia substituí-lo).
+    """
 
     active_limits = limits or ArchiveLimits()
 
@@ -662,52 +996,79 @@ def verify_artifacts(
             f"BLOQUEADO: artefatos obrigatorios ausentes: {', '.join(absent)}. Detalhes: {details}"
         )
 
+    for name, path in paths.items():
+        if path.is_symlink():
+            raise ArtifactError(
+                f"integridade: {name} ({path}) e um link simbolico; artefatos devem ser "
+                "arquivos regulares dentro da raiz."
+            )
+
     checks: Dict[str, ArtifactCheck] = {}
     for name, path in paths.items():
         entry = manifest["artifacts"][name]
-        size = path.stat().st_size
-        if size > active_limits.max_single_file_bytes:
-            raise ArtifactError(
-                f"integridade: {name} ({path}) tem {size} bytes, acima de "
-                f"--max-single-file-bytes ({active_limits.max_single_file_bytes})"
-            )
         expected_size = entry.get("size")
-        if expected_size is not None and size != expected_size:
-            raise ArtifactError(
-                f"integridade: {name} ({path}) tem {size} bytes, manifesto declara {expected_size}"
-            )
-        digest = sha256_file(path)
-        if digest != entry["sha256"]:
-            raise ArtifactError(
-                f"integridade: sha256 de {name} ({path}) diverge do manifesto "
-                f"(calculado {digest}, esperado {entry['sha256']}). Os artefatos nao sao a "
-                "fixture historica esperada; nao continue: recalibrar assercoes e proibido."
-            )
         extra: Dict[str, Any] = {}
-        if check_structure:
-            if name in {"capture_a", "capture_b"}:
-                extra.update(_verify_jsonl(path, name, entry.get("min_lines")))
-            elif name == "meta_b":
-                extra.update(_verify_metadata_json(path, name))
-        # Guarda de TOCTOU: o arquivo não pode mudar entre o hashing e a leitura estrutural.
-        final_size = path.stat().st_size
-        if final_size != size or (entry.get("size") is not None and final_size != entry["size"]):
-            raise ArtifactError(
-                f"integridade: {name} ({path}) mudou durante a verificacao "
-                f"(tamanho {size} -> {final_size})"
-            )
-        checks[name] = ArtifactCheck(name=name, path=path, sha256=digest, size=size, extra=extra)
+        digest_holder: Dict[str, str] = {}
+
+        with path.open("rb") as handle:
+            stat_before = os.fstat(handle.fileno())
+            if stat_before.st_size > active_limits.max_single_file_bytes:
+                raise ArtifactError(
+                    f"integridade: {name} ({path}) tem {stat_before.st_size} bytes, acima de "
+                    f"--max-single-file-bytes ({active_limits.max_single_file_bytes})"
+                )
+            if expected_size is not None and stat_before.st_size != expected_size:
+                raise ArtifactError(
+                    f"integridade: {name} ({path}) tem {stat_before.st_size} bytes, "
+                    f"manifesto declara {expected_size}"
+                )
+
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: handle.read(_CHUNK), b""):
+                digest.update(chunk)
+            digest_holder["sha256"] = digest.hexdigest()
+            if digest_holder["sha256"] != entry["sha256"]:
+                raise ArtifactError(
+                    f"integridade: sha256 de {name} ({path}) diverge do manifesto "
+                    f"(calculado {digest_holder['sha256']}, esperado {entry['sha256']}). "
+                    "Os artefatos nao sao a fixture historica esperada; recalibrar assercoes "
+                    "e proibido."
+                )
+
+            handle.seek(0)
+            if check_structure:
+                if name in {"capture_a", "capture_b"}:
+                    extra.update(_scan_jsonl(handle, name, path))
+                    if entry.get("min_lines") is not None and extra["lines"] < entry["min_lines"]:
+                        raise ArtifactError(
+                            f"integridade: {name} ({path}) tem {extra['lines']} linhas, abaixo do "
+                            f"minimo declarado no manifesto ({entry['min_lines']})"
+                        )
+                elif name == "meta_b":
+                    extra.update(_scan_metadata(handle, name, path))
+
+            stat_after = os.fstat(handle.fileno())
+            if (stat_after.st_size, stat_after.st_mtime_ns) != (
+                stat_before.st_size,
+                stat_before.st_mtime_ns,
+            ):
+                raise ArtifactError(
+                    f"integridade: {name} ({path}) mudou durante a verificacao "
+                    f"(tamanho {stat_before.st_size} -> {stat_after.st_size}); repetir depois."
+                )
+
+        checks[name] = ArtifactCheck(
+            name=name,
+            path=path,
+            sha256=digest_holder["sha256"],
+            size=stat_before.st_size,
+            extra=extra,
+        )
     return checks
 
 
 def build_env_map(checks: Mapping[str, ArtifactCheck]) -> Dict[str, str]:
-    """Variáveis ``CONTINUITY_*`` que o teste A/B consome.
-
-    ``CONTINUITY_OBS_ROOT`` só é emitido quando todos os artefatos estão sob uma
-    mesma raiz que respeita o layout padrão; caso o manifesto use caminhos
-    customizados, apenas os overrides individuais são exportados (o teste aceita
-    ambos).
-    """
+    """Variáveis ``CONTINUITY_*`` consumidas pelo teste A/B."""
 
     candidates: set[Path] = set()
     for name, check in checks.items():
@@ -726,19 +1087,15 @@ def build_env_map(checks: Mapping[str, ArtifactCheck]) -> Dict[str, str]:
 
 def _count_jsonl_lines(path: Path) -> int:
     total = 0
-    with path.open("r", encoding="utf-8", errors="replace") as handle:
-        for raw in handle:
-            if raw.strip():
+    with path.open("rb") as handle:
+        for raw_bytes in handle:
+            if raw_bytes.strip():
                 total += 1
     return total
 
 
 def write_manifest_from_paths(paths: Mapping[str, Path], destination: Path) -> Dict[str, Any]:
-    """Gera manifesto a partir de artefatos já localizados (uso único, manual).
-
-    O manifesto produzido aqui deve ser tratado como *pin de proveniência*:
-    gere-o a partir do arquivo morto original e depois apenas verifique.
-    """
+    """Gera manifesto a partir de artefatos locais (uso único, manual)."""
 
     artifacts: Dict[str, Any] = {}
     for name, path in paths.items():
@@ -747,7 +1104,6 @@ def write_manifest_from_paths(paths: Mapping[str, Path], destination: Path) -> D
                 f"BLOQUEADO: nao e possivel gerar manifesto: falta {name} ({path})"
             )
         entry: Dict[str, Any] = {
-            # Caminho relativo ao obs root: manifesto portavel, sem path de maquina pessoal.
             "path": DEFAULT_RELATIVE_PATHS[name],
             "sha256": sha256_file(path),
             "size": path.stat().st_size,
@@ -763,6 +1119,11 @@ def write_manifest_from_paths(paths: Mapping[str, Path], destination: Path) -> D
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return document
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
 
 
 def _positive_int(raw: str) -> int:
@@ -785,24 +1146,39 @@ def _positive_float(raw: str) -> float:
     return value
 
 
+def _hex64(raw: str) -> str:
+    value = raw.strip().lower()
+    if not _HEX64_RE.match(value):
+        raise argparse.ArgumentTypeError("sha256 deve ter 64 caracteres hexadecimais")
+    return value
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Stage + verificacao de integridade dos artefatos externos dos replays A/B. "
-            "Falha com codigo 2 quando ausentes e 3 quando corrompidos/inseguros."
+            "Stage + verificacao de integridade/autenticidade dos artefatos dos replays A/B. "
+            "Falha com codigo 2 quando ausentes, 3 quando corrompidos/inseguros e 4 no uso."
         )
     )
     parser.add_argument(
         "--source",
         default=os.environ.get("CONTINUITY_REPLAY_SOURCE", "").strip(),
-        help="diretorio, arquivo .zip/.tar(.gz) ou URL https do arquivo morto "
-        "(default: $CONTINUITY_REPLAY_SOURCE)",
+        help="diretorio, .zip/.tar(.gz) ou URL https do arquivo morto (default: env)",
     )
     parser.add_argument(
         "--manifest",
         default=os.environ.get("CONTINUITY_REPLAY_MANIFEST", "").strip(),
-        help="manifesto JSON com sha256 (arquivo ou URL https); default: "
-        "$CONTINUITY_REPLAY_MANIFEST",
+        help="manifesto JSON com sha256 (arquivo ou URL https); default: env",
+    )
+    parser.add_argument(
+        "--manifest-sha256",
+        type=_hex64,
+        default=(os.environ.get("CONTINUITY_REPLAY_MANIFEST_SHA256", "").strip() or None),
+        help="pin sha256 do manifesto; OBRIGATORIO para manifesto remoto (default: env)",
     )
     parser.add_argument(
         "--obs-root",
@@ -821,11 +1197,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default="none",
         help="imprime as variaveis CONTINUITY_* para uso pelo pytest",
     )
-    parser.add_argument(
-        "--report",
-        default="",
-        help="grava o relatorio JSON da verificacao no caminho indicado",
-    )
+    parser.add_argument("--report", default="", help="grava o relatorio JSON da verificacao")
     parser.add_argument(
         "--write-manifest",
         default="",
@@ -837,6 +1209,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="verifica apenas sha256/tamanho (nao recomendado)",
     )
     parser.add_argument(
+        "--allow-insecure-http",
+        action="store_true",
+        default=_env_flag("CONTINUITY_REPLAY_ALLOW_INSECURE_HTTP"),
+        help="permite http:// (risco de MITM; negado por padrao)",
+    )
+    parser.add_argument(
+        "--allow-private-host",
+        action="store_true",
+        default=_env_flag("CONTINUITY_REPLAY_ALLOW_PRIVATE_HOST"),
+        help="permite host privado/loopback na origem configurada (ex.: runner self-hosted)",
+    )
+    parser.add_argument(
         "--max-archive-bytes",
         type=_positive_int,
         default=DEFAULT_MAX_ARCHIVE_BYTES,
@@ -846,7 +1230,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-extracted-bytes",
         type=_positive_int,
         default=DEFAULT_MAX_EXTRACTED_BYTES,
-        help=f"soma maxima descompactada (default {DEFAULT_MAX_EXTRACTED_BYTES})",
+        help=f"orcamento efetivo de bytes escritos na extracao (default {DEFAULT_MAX_EXTRACTED_BYTES})",
     )
     parser.add_argument(
         "--max-single-file-bytes",
@@ -858,7 +1242,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-members",
         type=_positive_int,
         default=DEFAULT_MAX_MEMBERS,
-        help=f"numero maximo de membros no arquivo compactado (default {DEFAULT_MAX_MEMBERS})",
+        help=f"numero maximo de membros (default {DEFAULT_MAX_MEMBERS})",
     )
     parser.add_argument(
         "--max-compression-ratio",
@@ -883,9 +1267,29 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
+    cleanup: Callable[[], None] = _noop
+    succeeded = False
     try:
+        if args.manifest_sha256 and not _HEX64_RE.match(str(args.manifest_sha256)):
+            raise UsageError(
+                "--manifest-sha256 invalido: esperado sha256 hexadecimal de 64 caracteres"
+            )
         limits = _limits_from_args(args)
         workdir = Path(args.workdir).expanduser() if args.workdir else None
+        source_policy = NetworkPolicy(
+            allow_insecure_http=args.allow_insecure_http,
+            allow_private_host=args.allow_private_host,
+            initial_host=(
+                urllib.parse.urlparse(args.source).hostname if _is_url(args.source) else None
+            ),
+        )
+        manifest_policy = NetworkPolicy(
+            allow_insecure_http=args.allow_insecure_http,
+            allow_private_host=args.allow_private_host,
+            initial_host=(
+                urllib.parse.urlparse(args.manifest).hostname if _is_url(args.manifest) else None
+            ),
+        )
 
         if args.obs_root:
             root = Path(args.obs_root).expanduser()
@@ -895,13 +1299,12 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
                     "de maquina local; monte/baixe o arquivo morto no runner."
                 )
         elif args.source:
-            root = stage_source(args.source, workdir, limits)
+            root, cleanup = stage_source(args.source, workdir, limits, source_policy)
         else:
             raise MissingArtifactError(
                 "BLOQUEADO: nenhuma fonte de artefatos configurada. Defina "
                 "CONTINUITY_REPLAY_SOURCE (diretorio, .zip/.tar.gz ou URL https do arquivo morto "
-                "da observacao de 2026-12-12) ou CONTINUITY_OBS_ROOT para um path montado. "
-                "Sem artefatos os testes A/B ficam BLOQUEADOS e o job de replay nao pode rodar."
+                "da observacao de 2026-12-12) ou CONTINUITY_OBS_ROOT para um path montado."
             )
 
         default_paths = {name: root / rel for name, rel in DEFAULT_RELATIVE_PATHS.items()}
@@ -921,15 +1324,21 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
                     indent=2,
                 )
             )
+            succeeded = True
             return EXIT_OK
 
         if not args.manifest:
             raise MissingArtifactError(
                 "BLOQUEADO: manifesto ausente. Defina --manifest/CONTINUITY_REPLAY_MANIFEST com "
-                "os sha256 pinados do arquivo historico; verificacao de integridade e obrigatoria."
+                "os sha256 pinados do arquivo historico."
             )
 
-        manifest = load_manifest(args.manifest, workdir, limits)
+        manifest = load_manifest(
+            args.manifest,
+            limits=limits,
+            policy=manifest_policy,
+            expected_sha256=args.manifest_sha256,
+        )
         if args.fixture and manifest.get("fixture") != args.fixture:
             raise ArtifactError(
                 f"manifesto refere fixture {manifest.get('fixture')!r}, esperado {args.fixture!r}"
@@ -949,6 +1358,13 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
             "fixture": manifest.get("fixture"),
             "root": str(root),
             "manifest": args.manifest,
+            "manifest_sha256": manifest.get("manifest_sha256"),
+            "manifest_remote": manifest.get("remote"),
+            "manifest_pinned": bool(args.manifest_sha256),
+            "policy": {
+                "allow_insecure_http": args.allow_insecure_http,
+                "allow_private_host": args.allow_private_host,
+            },
             "limits": {
                 "max_archive_bytes": limits.max_archive_bytes,
                 "max_extracted_bytes": limits.max_extracted_bytes,
@@ -973,6 +1389,7 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"export {key}={shlex.quote(env_map[key])}")
         else:
             print(json.dumps(report, indent=2, sort_keys=True))
+        succeeded = True
         return EXIT_OK
 
     except UsageError as exc:
@@ -981,6 +1398,11 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
     except ArtifactError as exc:
         print(str(exc), file=sys.stderr)
         return exc.exit_code
+    finally:
+        # Em sucesso os artefatos ficam no workdir (o pytest os consome depois);
+        # em falha, nada de parcial: remove o diretório de execução criado aqui.
+        if not succeeded:
+            cleanup()
 
 
 def main() -> int:

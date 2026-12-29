@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import http.server
+import io
 import json
 import tarfile
 import threading
@@ -30,6 +31,9 @@ from scripts.continuity import verify_replay_run as verify
 TEST_FILE = (
     Path(__file__).resolve().parents[2] / "tests" / "integration" / "test_continuity_replay_ab.py"
 )
+
+# Flags necessárias para exercitar rede local: HTTP inseguro e host loopback.
+LOCAL_NET_FLAGS = ("--allow-insecure-http", "--allow-private-host")
 
 SYNTHETIC_CAPTURE_LINES = [
     {"stream": "fut_agg", "agg_id": 1, "price": "50000.0", "qty": "0.1", "ts_ms": 1797000000000},
@@ -415,6 +419,7 @@ def test_http_source_downloads_and_verifies(
             str(manifest),
             "--workdir",
             str(tmp_path / "work"),
+            *LOCAL_NET_FLAGS,
         )
         assert code == prep.EXIT_OK, err
     finally:
@@ -623,12 +628,27 @@ def test_prepare_script_never_writes_artifacts() -> None:
                 ):
                     writers.add(func.name)
 
-    assert writers == {"_download", "run", "write_manifest_from_paths"}, writers
+    assert writers == {
+        "_download",
+        "_write_member",
+        "run",
+        "write_manifest_from_paths",
+    }, writers
 
 
 # ---------------------------------------------------------------------------
 # Endurecimento: limites de recursos, membros inseguros e download
 # ---------------------------------------------------------------------------
+
+
+def _zip_pairs(path: Path, entries: list[tuple[str, bytes]]) -> Path:
+    """ZIP a partir de pares (nome, bytes) — permite nomes repetidos de propósito."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as zf:
+        for name, payload in entries:
+            zf.writestr(name, payload)
+    return path
 
 
 def _zip(path: Path, entries: dict[str, bytes], *, compress: bool = False) -> Path:
@@ -802,6 +822,7 @@ def test_download_declared_content_length_limit(
             str(tmp_path / "work"),
             "--max-archive-bytes",
             "128",
+            *LOCAL_NET_FLAGS,
         )
     finally:
         server.shutdown()
@@ -848,6 +869,7 @@ def test_download_streaming_limit_without_content_length(
             str(tmp_path / "work"),
             "--max-archive-bytes",
             "1024",
+            *LOCAL_NET_FLAGS,
         )
     finally:
         server.shutdown()
@@ -887,6 +909,7 @@ def test_redirect_to_non_http_scheme_is_blocked(
             str(manifest),
             "--workdir",
             str(tmp_path / "work"),
+            *LOCAL_NET_FLAGS,
         )
     finally:
         server.shutdown()
@@ -937,3 +960,523 @@ def test_jsonl_and_line_count_are_streamed() -> None:
                 if attr in {"read_text", "read_bytes", "readlines", "read"}:
                     offenders.append(f"{func.name}:{attr}")
     assert offenders == [], offenders
+
+
+# ---------------------------------------------------------------------------
+# Rodada 2: política de rede por hop (SSRF), autenticidade do manifesto,
+# colisões em ZIP/TAR, orçamento efetivo de extração e cleanup
+# ---------------------------------------------------------------------------
+
+PUBLIC_LITERAL_IP_URL = "https://93.184.216.34/obs.tar.gz"
+
+
+def _policy(**kwargs: object) -> prep.NetworkPolicy:
+    return prep.NetworkPolicy(**kwargs)  # type: ignore[arg-type]
+
+
+def test_https_is_required_by_default(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"schema": prep.MANIFEST_SCHEMA}), encoding="utf-8")
+    code, _, err = _run(
+        capsys,
+        "--source",
+        "http://10.0.0.5/obs.tar.gz",
+        "--manifest",
+        str(manifest),
+    )
+    assert code == prep.EXIT_USAGE
+    assert "HTTP e negado por padrao" in err
+    assert "--allow-insecure-http" in err
+
+
+@pytest.mark.parametrize(
+    "url,expected_ip",
+    [
+        ("http://10.0.0.5/obs.tar.gz", "10.0.0.5"),
+        ("http://192.168.1.10/obs.tar.gz", "192.168.1.10"),
+        ("http://169.254.169.254/latest/obs.tar.gz", "169.254.169.254"),
+        ("http://127.0.0.1/obs.tar.gz", "127.0.0.1"),
+        ("http://[::1]/obs.tar.gz", "::1"),
+    ],
+)
+def test_private_and_link_local_hosts_blocked_ssrf(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    url: str,
+    expected_ip: str,
+) -> None:
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"schema": prep.MANIFEST_SCHEMA}), encoding="utf-8")
+    code, _, err = _run(
+        capsys,
+        "--source",
+        url,
+        "--manifest",
+        str(manifest),
+        "--allow-insecure-http",
+    )
+    assert code == prep.EXIT_INTEGRITY
+    assert "SSRF" in err
+    assert expected_ip in err
+
+
+def test_public_literal_ip_is_allowed_by_policy() -> None:
+    """IP público literal passa sem depender de DNS (teste hermético)."""
+
+    prep.assert_url_policy(PUBLIC_LITERAL_IP_URL, role="origem", policy=_policy())
+    with pytest.raises(prep.ArtifactError, match="SSRF"):
+        prep.assert_url_policy("https://10.0.0.5/obs.tar.gz", role="origem", policy=_policy())
+
+
+def test_private_host_override_only_covers_initial_host() -> None:
+    policy = _policy(allow_insecure_http=True, allow_private_host=True, initial_host="127.0.0.1")
+    prep.assert_url_policy("http://127.0.0.1:8080/x.tar.gz", role="origem", policy=policy)
+    prep.assert_url_policy(
+        "http://127.0.0.1:9090/other.tar.gz", role="redirecionamento 1", policy=policy
+    )
+    with pytest.raises(prep.ArtifactError, match="SSRF"):
+        prep.assert_url_policy("http://10.1.2.3/x.tar.gz", role="redirecionamento 1", policy=policy)
+
+
+def test_redirect_to_other_private_host_blocked(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class _ToPrivate(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", "http://10.1.2.3/obs.tar.gz")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"schema": prep.MANIFEST_SCHEMA}), encoding="utf-8")
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ToPrivate)
+    except OSError:  # pragma: no cover
+        pytest.skip("loopback indisponivel neste runner")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        code, _, err = _run(
+            capsys,
+            "--source",
+            f"http://127.0.0.1:{port}/obs.tar.gz",
+            "--manifest",
+            str(manifest),
+            "--workdir",
+            str(tmp_path / "work"),
+            *LOCAL_NET_FLAGS,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert code == prep.EXIT_INTEGRITY
+    assert "redirecionamento 1" in err
+    assert "SSRF" in err
+
+
+def test_redirect_loop_fails_cleanly(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    class _Loop(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/loop")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"schema": prep.MANIFEST_SCHEMA}), encoding="utf-8")
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Loop)
+    except OSError:  # pragma: no cover
+        pytest.skip("loopback indisponivel neste runner")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        code, _, err = _run(
+            capsys,
+            "--source",
+            f"http://127.0.0.1:{port}/loop.tar.gz",
+            "--manifest",
+            str(manifest),
+            "--workdir",
+            str(tmp_path / "work"),
+            *LOCAL_NET_FLAGS,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert code in {prep.EXIT_MISSING, prep.EXIT_INTEGRITY}
+    assert "BLOQUEADO" in err
+    assert "Traceback" not in err
+
+
+def test_redirect_same_host_allowed(
+    artifact_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = _manifest_for(artifact_root, tmp_path / "manifest.json")
+    served = tmp_path / "served"
+    served.mkdir()
+    _tar_gz(artifact_root, served / "real.tar.gz", "obs")
+
+    class _SameHostRedirect(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path.startswith("/real"):
+                payload = (served / "real.tar.gz").read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self.send_response(302)
+            self.send_header(
+                "Location", f"http://127.0.0.1:{self.server.server_address[1]}/real.tar.gz"
+            )
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SameHostRedirect)
+    except OSError:  # pragma: no cover
+        pytest.skip("loopback indisponivel neste runner")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        code, _, err = _run(
+            capsys,
+            "--source",
+            f"http://127.0.0.1:{port}/obs.tar.gz",
+            "--manifest",
+            str(manifest),
+            "--workdir",
+            str(tmp_path / "work"),
+            *LOCAL_NET_FLAGS,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert code == prep.EXIT_OK, err
+
+
+def test_remote_manifest_without_pin_is_blocked(
+    artifact_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = _manifest_for(artifact_root, tmp_path / "manifest.json")
+    served = tmp_path / "served"
+    served.mkdir()
+    (served / "manifest.json").write_bytes(manifest.read_bytes())
+    handler = partial(_QuietHandler, directory=str(served))
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    except OSError:  # pragma: no cover
+        pytest.skip("loopback indisponivel neste runner")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        code, _, err = _run(
+            capsys,
+            "--source",
+            str(artifact_root),
+            "--manifest",
+            f"http://127.0.0.1:{port}/manifest.json",
+            "--allow-insecure-http",
+            "--allow-private-host",
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert code == prep.EXIT_MISSING
+    assert "sem --manifest-sha256" in err
+
+
+def test_remote_manifest_with_wrong_pin_is_rejected(
+    artifact_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = _manifest_for(artifact_root, tmp_path / "manifest.json")
+    served = tmp_path / "served"
+    served.mkdir()
+    (served / "manifest.json").write_bytes(manifest.read_bytes())
+    handler = partial(_QuietHandler, directory=str(served))
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    except OSError:  # pragma: no cover
+        pytest.skip("loopback indisponivel neste runner")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        code, _, err = _run(
+            capsys,
+            "--source",
+            str(artifact_root),
+            "--manifest",
+            f"http://127.0.0.1:{port}/manifest.json",
+            "--manifest-sha256",
+            "0" * 64,
+            "--allow-insecure-http",
+            "--allow-private-host",
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert code == prep.EXIT_INTEGRITY
+    assert "diverge do pin" in err
+
+
+def test_remote_manifest_with_correct_pin_is_accepted(
+    artifact_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = _manifest_for(artifact_root, tmp_path / "manifest.json")
+    payload = manifest.read_bytes()
+    served = tmp_path / "served"
+    served.mkdir()
+    (served / "manifest.json").write_bytes(payload)
+    handler = partial(_QuietHandler, directory=str(served))
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    except OSError:  # pragma: no cover
+        pytest.skip("loopback indisponivel neste runner")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        code, _, err = _run(
+            capsys,
+            "--source",
+            str(artifact_root),
+            "--manifest",
+            f"http://127.0.0.1:{port}/manifest.json",
+            "--manifest-sha256",
+            hashlib.sha256(payload).hexdigest(),
+            "--allow-insecure-http",
+            "--allow-private-host",
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert code == prep.EXIT_OK, err
+
+
+def test_local_manifest_wrong_pin_is_rejected(
+    artifact_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = _manifest_for(artifact_root, tmp_path / "manifest.json")
+    code, _, err = _run(
+        capsys,
+        "--source",
+        str(artifact_root),
+        "--manifest",
+        str(manifest),
+        "--manifest-sha256",
+        "f" * 64,
+    )
+    assert code == prep.EXIT_INTEGRITY
+    assert "diverge do pin" in err
+
+
+@pytest.mark.parametrize(
+    "entries,kind_expected",
+    [
+        ([("dup.txt", b"a"), ("dup.txt", b"b")], "duplicados"),
+        ([("A.txt", b"a"), ("a.txt", b"b")], "duplicados"),
+        ([("dir\\f.txt", b"a"), ("dir/f.txt", b"b")], "duplicados"),
+        ([("./a.txt", b"a"), ("a.txt", b"b")], "duplicados"),
+        ([("a", b"a"), ("a/b", b"b")], "conflito arquivo/diretorio"),
+        ([("cafe\u0301.txt", b"a"), ("caf\u00e9.txt", b"b")], "duplicados"),
+    ],
+)
+def test_zip_collisions_rejected(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    entries: list[tuple[str, bytes]],
+    kind_expected: str,
+) -> None:
+    archive = _zip_pairs(tmp_path / "colisao.zip", entries)
+    code, _, err = _run(capsys, *_staging_args(archive, tmp_path))
+    assert code == prep.EXIT_INTEGRITY
+    assert kind_expected in err
+
+
+def test_tar_duplicate_member_rejected(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    archive = tmp_path / "dup.tar.gz"
+    with tarfile.open(archive, "w:gz") as tf:
+        for payload in (b"a", b"b"):
+            info = tarfile.TarInfo("dup.txt")
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+    code, _, err = _run(capsys, *_staging_args(archive, tmp_path))
+    assert code == prep.EXIT_INTEGRITY
+    assert "duplicados" in err
+
+
+def test_tar_file_vs_dir_conflict_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    archive = tmp_path / "conf.tar.gz"
+    with tarfile.open(archive, "w:gz") as tf:
+        file_info = tarfile.TarInfo("a")
+        file_info.size = 1
+        tf.addfile(file_info, io.BytesIO(b"x"))
+        nested = tarfile.TarInfo("a/b")
+        nested.size = 1
+        tf.addfile(nested, io.BytesIO(b"y"))
+    code, _, err = _run(capsys, *_staging_args(archive, tmp_path))
+    assert code == prep.EXIT_INTEGRITY
+    assert "conflito arquivo/diretorio" in err
+
+
+def test_bounded_copy_enforces_actual_bytes(tmp_path: Path) -> None:
+    target = tmp_path / "saida.bin"
+    with pytest.raises(prep.ArtifactError, match="excedeu --max-extracted-bytes"):
+        prep._write_member(
+            io.BytesIO(b"z" * 10_000),
+            target,
+            budget_left=1024,
+            expected_size=10_000,
+            name="membro.bin",
+        )
+    assert not target.exists(), "arquivo parcial deveria ter sido removido"
+
+
+def test_bounded_copy_rejects_declared_size_mismatch(tmp_path: Path) -> None:
+    target = tmp_path / "saida.bin"
+    with pytest.raises(prep.ArtifactError, match="cabecalho declara"):
+        prep._write_member(
+            io.BytesIO(b"z" * 10),
+            target,
+            budget_left=4096,
+            expected_size=99,
+            name="membro.bin",
+        )
+    assert not target.exists()
+
+
+def test_unsupported_compressed_format_is_explicit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    archive = tmp_path / "obs.tar.xz"
+    archive.write_bytes(b"\xfd7zXZ\x00")
+    code, _, err = _run(capsys, *_staging_args(archive, tmp_path))
+    assert code == prep.EXIT_USAGE
+    assert "aceitos" in err
+
+
+def test_partial_download_is_removed(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    class _Big(http.server.BaseHTTPRequestHandler):
+        payload = b"Z" * 8192
+
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(200)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(self.payload)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"schema": prep.MANIFEST_SCHEMA}), encoding="utf-8")
+    work = tmp_path / "work"
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Big)
+    except OSError:  # pragma: no cover
+        pytest.skip("loopback indisponivel neste runner")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        code, _, err = _run(
+            capsys,
+            "--source",
+            f"http://127.0.0.1:{port}/obs.tar.gz",
+            "--manifest",
+            str(manifest),
+            "--workdir",
+            str(work),
+            "--max-archive-bytes",
+            "1024",
+            *LOCAL_NET_FLAGS,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert code == prep.EXIT_INTEGRITY
+    leftovers = list(work.rglob("*")) if work.exists() else []
+    assert leftovers == [], f"cleanup esperado, encontrado: {leftovers}"
+
+
+def test_extraction_failure_cleans_staged_dir(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    archive = _zip(tmp_path / "muitos.zip", {f"f{i}.txt": b"x" for i in range(6)})
+    work = tmp_path / "work"
+    code, _, _ = _run(capsys, *_staging_args(archive, tmp_path, "--max-members", "2"))
+    assert code == prep.EXIT_INTEGRITY
+    assert list(work.rglob("*")) == [] if work.exists() else True
+
+
+def test_verification_failure_cleans_staged_artifacts(
+    artifact_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = _manifest_for(artifact_root, tmp_path / "manifest.json")
+    capture = artifact_root / "live" / "raw" / "messages.jsonl"
+    capture.write_text('{"agg_id": 1}\n', encoding="utf-8")
+    archive = _tar_gz(artifact_root, tmp_path / "obs.tar.gz", "obs")
+    work = tmp_path / "work"
+    code, _, err = _run(
+        capsys,
+        "--source",
+        str(archive),
+        "--manifest",
+        str(manifest),
+        "--workdir",
+        str(work),
+    )
+    assert code == prep.EXIT_INTEGRITY
+    assert "capture_b" in err
+    assert list(work.rglob("*")) == [], "artefatos staged deveriam ser removidos em falha"
+
+
+def test_symlinked_artifact_rejected(
+    artifact_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = _manifest_for(artifact_root, tmp_path / "manifest.json")
+    meta = artifact_root / "live" / "metrics" / "reconnect_metadata.json"
+    real = tmp_path / "fora.json"
+    real.write_text(meta.read_text(encoding="utf-8"), encoding="utf-8")
+    meta.unlink()
+    meta.symlink_to(real)
+
+    code, _, err = _run(capsys, "--source", str(artifact_root), "--manifest", str(manifest))
+    assert code == prep.EXIT_INTEGRITY
+    assert "link simbolico" in err
+
+
+def test_member_key_normalization() -> None:
+    assert prep._normalize_member_key("./A\\B.txt") == "a/b.txt"
+    assert prep._normalize_member_key("cafe\u0301.txt") == prep._normalize_member_key(
+        "caf\u00e9.txt"
+    )
+    assert prep._normalize_member_key("dir/") == "dir"
+
+
+def test_manifest_sha256_flag_validates_format() -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        prep.run(["--manifest-sha256", "nao-hex"])
+    assert excinfo.value.code == 2

@@ -74,6 +74,8 @@ jobs:
       REQUIRE_ARTIFACTS: ${{ github.event.inputs.require_artifacts || 'true' }}
       CONTINUITY_REPLAY_SOURCE: ${{ github.event.inputs.source || vars.CONTINUITY_REPLAY_SOURCE }}
       CONTINUITY_REPLAY_MANIFEST: ${{ vars.CONTINUITY_REPLAY_MANIFEST }}
+      # Pin de autenticidade do manifesto: OBRIGATORIO quando o manifesto vem por URL.
+      CONTINUITY_REPLAY_MANIFEST_SHA256: ${{ vars.CONTINUITY_REPLAY_MANIFEST_SHA256 }}
       CONTINUITY_REPLAY_WORKDIR: ${{ runner.temp }}/continuity_artifacts
       REPLAY_ENV_FILE: ${{ runner.temp }}/continuity_env.sh
       REPLAY_JUNIT: ${{ runner.temp }}/reports/continuity_replay.xml
@@ -100,12 +102,18 @@ jobs:
           mkdir -p "$(dirname "$REPLAY_JUNIT")"
           err_file="$(mktemp)"
 
-          if python scripts/continuity/prepare_replay_artifacts.py \
-              --source "${CONTINUITY_REPLAY_SOURCE:-}" \
-              --manifest "${CONTINUITY_REPLAY_MANIFEST:-}" \
-              --fixture OBS_RECONNECT_20261212 \
-              --report "$REPLAY_REPORT" \
-              --print-env shell > "$REPLAY_ENV_FILE" 2> "$err_file"; then
+          args=(
+            --source "${CONTINUITY_REPLAY_SOURCE:-}"
+            --manifest "${CONTINUITY_REPLAY_MANIFEST:-}"
+            --fixture OBS_RECONNECT_20261212
+            --report "$REPLAY_REPORT"
+            --print-env shell
+          )
+          if [ -n "${CONTINUITY_REPLAY_MANIFEST_SHA256:-}" ]; then
+            args+=(--manifest-sha256 "$CONTINUITY_REPLAY_MANIFEST_SHA256")
+          fi
+          if python scripts/continuity/prepare_replay_artifacts.py "${args[@]}" \
+              > "$REPLAY_ENV_FILE" 2> "$err_file"; then
             echo "status=ready" >> "$GITHUB_OUTPUT"
             echo "Artefatos de replay presentes e integros."
             sed 's/^/  /' "$REPLAY_ENV_FILE"

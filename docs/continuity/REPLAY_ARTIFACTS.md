@@ -125,39 +125,128 @@ manifesto a partir do download anularia a verificação de proveniência.
 
 ### Limites de recursos (zip bomb / exaustão de disco)
 
-| opção | default | efeito |
+| opção | default | o que limita de fato |
 | --- | --- | --- |
-| `--max-archive-bytes` | 512 MiB | tamanho máximo do arquivo compactado lido/baixado (checa `Content-Length` **e** corta durante o streaming) |
-| `--max-extracted-bytes` | 2 GiB | soma dos tamanhos descompactados declarados |
-| `--max-single-file-bytes` | 1 GiB | tamanho máximo de um membro/artefato |
-| `--max-members` | 200 | quantidade máxima de membros no arquivo compactado |
-| `--max-compression-ratio` | 200 | razão descompactado/compactado (proteção contra zip bomb) |
+| `--max-archive-bytes` | 512 MiB | arquivo compactado lido/baixado: `Content-Length` declarado **e** bytes efetivamente recebidos |
+| `--max-extracted-bytes` | 2 GiB | orçamento **efetivo** de bytes escritos durante a extração (contador por chunk), não só a soma declarada |
+| `--max-single-file-bytes` | 1 GiB | um artefato/membro |
+| `--max-members` | 200 | quantidade de membros no pacote |
+| `--max-compression-ratio` | 200 | razão descompactado/compactado (zip bomb) |
 
-Os limites são configuráveis por CLI e registrados no relatório (`report["limits"]`).
-Valores não positivos ou não numéricos são rejeitados (rc 4).
+Há **duas** camadas na extração: (a) checagem declarada — membros, soma de tamanhos e
+razão; (b) checagem efetiva — cada membro é copiado em blocos com orçamento restante, e
+o total escrito é comparado ao tamanho declarado do membro. Se o cabeçalho mentir, a
+escrita é abortada e o arquivo parcial é removido.
 
-### Segurança de extração e download
+### Rede: redirects, HTTP e SSRF
 
-Rejeitado **antes** de qualquer escrita:
+* **HTTP é negado por padrão** (`--allow-insecure-http` / `CONTINUITY_REPLAY_ALLOW_INSECURE_HTTP`).
+  Racional: HTTPS protege o transporte; com HTTP, um MITM pode servir outro pacote
+  (o `sha256` dos artefatos ainda barra o conteúdo errado, mas o **manifesto** também é
+  um alvo — por isso o pin do manifesto é obrigatório quando ele vem por URL).
+* **Cada hop** de redirecionamento é validado (esquema + destino), não apenas a URL
+  final; máximo de **3** redirecionamentos; a URL efetiva é revalidada ao abrir a resposta.
+* **SSRF:** hosts cujo IP (literal ou resolvido) seja loopback, privado, link-local,
+  multicast, reservado ou `0.0.0.0` são bloqueados — inclusive `169.254.169.254`
+  (metadados de nuvem) e `::1`.
+* `--allow-private-host` libera **somente a origem configurada** e redirects para o
+  **mesmo host**; um redirect para outro host privado continua bloqueado.
+* **Limitação residual:** não existe pinagem de IP. Entre a resolução/checagem e a
+  conexão TCP o DNS pode mudar (*DNS rebinding*); mitigação prática é usar HTTPS com
+  host de confiança e, em runner self-hosted, restringir egress por firewall.
 
-* membros absolutos (`/etc/x`, `C:\x`) e com `..` — tanto em `.zip` quanto em `.tar*`;
-* entradas de zip com bit de link simbólico (`S_IFLNK` em `external_attr`);
-* no tar: symlinks, hardlinks, dispositivos de bloco/caractere e FIFOs
-  (`extractall(..., filter="data")` como segunda barreira);
-* arquivos compactados corrompidos ou com formato não reconhecido (rc 3, mensagem explícita);
-* URLs com esquema diferente de `http`/`https` e redirecionamentos para outro esquema;
-* download acima de `--max-archive-bytes`, mesmo sem `Content-Length` no response.
+### Autenticidade do manifesto (pin obrigatório para fonte remota)
 
-Verificado empiricamente (ver relatório de auditoria): tar com `../escape.txt` e zip
-com `/etc/evil.txt` retornam rc 3 e **nenhum arquivo escapa** do `--workdir`.
+Baixar manifesto e pacote **da mesma origem não autentica nada**: quem controla a
+origem troca os dois. O vínculo de confiança é o `sha256` do **manifesto**:
 
-### Validação antes do uso
+```bash
+# uma vez, a partir do arquivo morto confiável
+python scripts/continuity/prepare_replay_artifacts.py \
+  --obs-root /arquivo/morto --write-manifest continuity_replay_manifest.json
+sha256sum continuity_replay_manifest.json      # fixe este valor
 
-1. presença dos quatro artefatos;
-2. `size` (quando declarado) e **`sha256` pinado** — antes de qualquer parse;
-3. estrutura: capturas JSONL em *streaming* (1ª/última linha objeto JSON + contagem,
-   sem carregar centenas de MB em memória), metadados como objeto JSON ≤ 8 MiB;
-4. re-`stat` após a leitura estrutural (detecta arquivo alterado entre hash e parse).
+# no CI/execução
+export CONTINUITY_REPLAY_MANIFEST_SHA256=<sha256 do manifesto>
+export CONTINUITY_REPLAY_MANIFEST=https://host/manifest.json
+```
+
+Regras aplicadas: manifesto **remoto sem pin** → rc 2 (não prossegue); pin divergente →
+rc 3. O pin deve vir de fonte confiável: commit no repositório, variável de repositório
+ou configuração do operador — nunca "recalcular" no próprio job.
+
+### Colisões e caminhos duplicados em ZIP/TAR
+
+Cada membro passa por normalização **antes** da extração:
+`NFC` → `\\` vira `/` → remove `./` inicial e `/` final → *casefold*. Depois:
+
+* chave duplicada → rejeitado (inclui `dup.txt` duas vezes, `A.txt` vs `a.txt`,
+  `dir\\f` vs `dir/f`, `./a.txt` vs `a.txt`, NFC vs NFD);
+* conflito arquivo-vs-diretório (`a` e `a/b`) → rejeitado;
+* o mesmo vale para os `path` do manifesto.
+
+Motivo: o comportamento depende do sistema de arquivos do runner (case-insensitive no
+macOS/Windows, normalização Unicode no APFS), então colisão é **rejeitada**, não
+"presumida irrelevante".
+
+### TOCTOU: o que é detectado e o que não é
+
+* O `sha256` e a validação estrutural usam o **mesmo descritor** (`open` → hash →
+  `seek(0)` → parse). Não há reabertura por caminho entre as duas etapas.
+* `fstat` antes/depois detecta alteração de **tamanho/mtime** do mesmo inode durante a
+  leitura → rc 3.
+* **Não impede** que o caminho seja substituído por outro arquivo **depois** da
+  verificação: o `pytest` reabre o caminho (`CONTINUITY_*`) e leria o novo arquivo.
+  Isso é uma fronteira de permissões do sistema de arquivos, não do script. Mitigação:
+  `--workdir` em diretório privado do runner (`$RUNNER_TEMP`), sem outros processos
+  escrevendo ali; em cenário hostil, montar o pacote em read-only.
+
+### Extração: formatos e membros especiais
+
+* Formatos aceitos: `.zip`, `.tar`, `.tar.gz`, `.tgz`. `.tar.bz2`/`.tar.xz`/`.7z`/`.rar`
+  → rc 4 com a lista de aceitos (compressed formats não suportados de propósito).
+* Rejeitados: membros absolutos (`/etc/x`, `C:x`), com `..`, NUL no nome, symlink em
+  zip (`external_attr`), symlink/hardlink/device/FIFO em tar, tipos não regulares.
+* Entradas comprimidas dentro de zip (deflate/bzip2/lzma) são aceitas, mas sempre
+  passam pelo orçamento efetivo de bytes e pela conferência declarado-vs-escrito.
+
+### Cleanup em falha
+
+* download usa `<arquivo>.part` + `os.replace`; em qualquer exceção o `.part` e o
+  destino incompleto são removidos;
+* extração acontece em `run_XXXX/` dentro do `--workdir`; em qualquer falha (limite,
+  colisão, hash, manifesto, pin) o diretório `run_XXXX/` é removido — inclusive quando
+  a falha ocorre na verificação posterior à extração;
+* manifesto remoto é lido em diretório temporário e apagado em seguida;
+* em **sucesso** os artefatos permanecem no `--workdir` (o pytest precisa deles depois);
+  o runner descarta `$RUNNER_TEMP` ao final do job.
+
+### Validação antes do uso (ordem)
+
+1. política de rede (origem) → download → política por hop;
+2. extração com rejeição de membros/colisões e orçamento efetivo;
+3. manifesto + **pin** (`--manifest-sha256`) e schema/entradas;
+4. presença dos quatro artefatos, `size` declarado e `sha256` **pinado**;
+5. estrutura (JSONL em *streaming*, metadados ≤ 8 MiB) e `fstat` final.
+
+### Sobre a evidência de teste
+
+Os testes de `tests/unit/test_continuity_replay_artifacts.py` foram escritos **pelo
+mesmo autor da implementação** — são verificação de regressão, **não** revisão
+independente. Uma revisão de segurança independente (terceiro) continua pendente antes
+de ligar o job em produção.
+
+### Limitações residuais
+
+| id | limitação | consequência |
+| --- | --- | --- |
+| L1 | DNS rebinding entre checagem e conexão | SSRF mitigado, não eliminado |
+| L2 | sem autenticação em storage privado | exigiria `secrets` (fora de escopo) |
+| L3 | troca do caminho após verificação | só mitigável por permissões do workdir |
+| L4 | URL assinada expira | não serve para recorrência sem automação |
+| L5 | `.tar.bz2`/`.tar.xz` não suportados | erro explícito; converter para `.tar.gz` |
+| L6 | verificação estrutural é amostral (1ª/última linha) | linha corrompida no meio só falha no harness |
+| L7 | ainda sem artefatos reais | nenhuma dessas proteções foi exercitada contra a fixture real |
 
 ### Anti-falso-verde
 

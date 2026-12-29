@@ -286,3 +286,104 @@ GitHub-hosted não existe mount, então a opção B não se aplica lá.
 | R11 | `vars` de repositório não são criptografadas | não são usadas como credencial aqui |
 | R12 | job em `ubuntu-latest` usa `requirements.txt` completo (instalação lenta, ~mais superfície) | aceitável; pode ser reduzido depois com um requirements mínimo do replay |
 
+## 8. Segunda revisão do PR #1 (rede, autenticidade, TOCTOU, colisões, extração, cleanup)
+
+Segunda rodada de revisão pedida em 2026-12-29, ainda sem merge, sem deploy e sem
+instalar o workflow. Commit desta rodada: ver `git log -1` do branch
+`arena/7ca48dbd-robo-sistema-binance-com-siste`.
+
+> **Nota de honestidade:** os testes abaixo foram escritos pelo mesmo autor da
+> implementação. Eles comprovam regressão e comportamento esperado, **não** substituem
+> revisão de segurança independente.
+
+### 8.1 Rede: redirect por hop, HTTP e SSRF (S11–S14)
+
+| # | achado | correção | teste |
+| --- | --- | --- | --- |
+| S11 | só a URL final era validada; hops intermediários não | handler de redirect próprio valida **cada** hop (esquema + destino), máximo 3, e revalida `response.geturl()` | `test_redirect_to_other_private_host_blocked`, `test_redirect_loop_fails_cleanly`, `test_redirect_same_host_allowed` |
+| S12 | `http://` aceito sem discussão de risco | **HTTP negado por padrão**; `--allow-insecure-http` explícito, com racional MITM documentado | `test_https_is_required_by_default` |
+| S13 | nenhuma proteção SSRF | IP literal/resolvido bloqueado se loopback/privado/link-local/multicast/reservado (inclui `169.254.169.254`, `::1`) | `test_private_and_link_local_hosts_blocked_ssrf`, `test_public_literal_ip_is_allowed_by_policy` |
+| S14 | `--allow-private-host` liberava qualquer host | libera **só** a origem configurada e redirects para o mesmo host | `test_private_host_override_only_covers_initial_host` |
+
+Limitação residual (L1): sem pinagem de IP; DNS rebinding entre checagem e conexão não é
+impedido.
+
+### 8.2 Autenticidade do manifesto (S15)
+
+Manifesto e pacote da mesma origem **não autenticam nada**. Agora:
+
+* `--manifest-sha256` / `CONTINUITY_REPLAY_MANIFEST_SHA256` verifica o hash do
+  **manifesto** antes do parse;
+* manifesto **remoto sem pin** → rc 2 (não prossegue);
+* pin divergente → rc 3; o valor é ecoado no relatório (`manifest_sha256`).
+
+Testes: `test_remote_manifest_without_pin_is_blocked`,
+`test_remote_manifest_with_wrong_pin_is_rejected`,
+`test_remote_manifest_with_correct_pin_is_accepted`,
+`test_local_manifest_wrong_pin_is_rejected`, `test_manifest_sha256_flag_validates_format`.
+
+### 8.3 TOCTOU (S16)
+
+* hash e validação estrutural agora usam o **mesmo descritor** (`open` → hash →
+  `seek(0)` → parse);
+* `fstat` antes/depois compara tamanho e `mtime_ns` do mesmo inode → rc 3 se mudou;
+* **o que não é impedido**: substituição do caminho **após** a verificação (o `pytest`
+  reabre `CONTINUITY_*`). Mitigação é de permissões do workdir, não do script. A versão
+  anterior falava em "re-stat após parse" como se isso detectasse troca concorrente de
+  caminho — a documentação foi corrigida e o código passou a usar descritor único.
+
+### 8.4 Colisões e caminhos duplicados em ZIP/TAR (S17)
+
+Normalização antes de comparar: `NFC` → `\\`→`/` → remove `./` e `/` final → *casefold*.
+Agora **rejeita** (rc 3, em vez de assumir irrelevante): nome repetido, `A.txt` vs
+`a.txt`, `dir\\f` vs `dir/f`, `./a.txt` vs `a.txt`, NFC vs NFD, e conflito
+arquivo-vs-diretório (`a` e `a/b`). Os `path` do manifesto seguem as mesmas regras.
+
+Testes: `test_zip_collisions_rejected` (6 casos parametrizados),
+`test_tar_duplicate_member_rejected`, `test_tar_file_vs_dir_conflict_rejected`,
+`test_member_key_normalization`.
+
+### 8.5 Limites na extração real (S18–S19)
+
+| # | achado | correção | teste |
+| --- | --- | --- | --- |
+| S18 | limites só sobre tamanhos **declarados** no cabeçalho | orçamento **efetivo** por chunk escrito + comparação declarado-vs-escrito por membro (cabeçalho mentiroso aborta e remove parcial) | `test_bounded_copy_enforces_actual_bytes`, `test_bounded_copy_rejects_declared_size_mismatch`, `test_zip_expanded_size_limit` |
+| S19 | formatos comprimidos não tratados explicitamente | `.tar.bz2`/`.tar.xz`/`.7z`/`.rar` → rc 4 com lista de formatos aceitos; entradas comprimidas dentro de zip passam pelo orçamento efetivo | `test_unsupported_compressed_format_is_explicit` |
+
+### 8.6 Cleanup e comportamento em falha (S20–S21)
+
+| # | achado | correção | teste |
+| --- | --- | --- | --- |
+| S20 | download parcial permanecia em disco | gravação em `.part` + `os.replace`; qualquer exceção remove `.part` e destino | `test_partial_download_is_removed` |
+| S21 | extração bem-sucedida ficava em disco mesmo quando a verificação falhava | extração em `run_XXXX/`; falha em qualquer etapa (limite, colisão, manifesto, hash) remove o diretório | `test_extraction_failure_cleans_staged_dir`, `test_verification_failure_cleans_staged_artifacts` |
+
+Em sucesso os artefatos ficam no `--workdir` (o pytest os consome); o runner descarta
+`$RUNNER_TEMP` ao final. Também passou a ser rejeitado artefato que seja **link
+simbólico** (`test_symlinked_artifact_rejected`).
+
+### 8.7 Suite desta rodada
+
+```
+$ pytest tests/unit/test_continuity_replay_artifacts.py -q --no-cov
+  83 passed
+$ pytest tests/integration/test_continuity_replay_ab.py -q --no-cov
+  1 passed, 2 skipped   (BLOQUEADOS: sem artefatos reais)
+$ ruff check scripts/continuity tests/unit/test_continuity_replay_artifacts.py
+  All checks passed
+$ mypy scripts/continuity/prepare_replay_artifacts.py scripts/continuity/verify_replay_run.py
+  Success: no issues found
+```
+
+### 8.8 Limitações residuais desta rodada
+
+| id | limitação | consequência |
+| --- | --- | --- |
+| L1 | DNS rebinding entre checagem e conexão | SSRF mitigado, não eliminado |
+| L2 | sem autenticação para storage privado | exigiria `secrets` (fora de escopo) |
+| L3 | caminho pode ser trocado após a verificação | mitigável apenas por permissões do workdir |
+| L4 | URL assinada expira | não serve para recorrência |
+| L5 | `.tar.bz2`/`.tar.xz` não suportados | rc 4 explícito |
+| L6 | validação JSONL é amostral (1ª/última linha + contagem) | corrupção no meio só aparece no harness |
+| L7 | nenhum artefato real obtido | todas as proteções foram exercitadas apenas com fixtures sintéticas |
+| L8 | testes escritos pelo mesmo autor | não são evidência independente |
+
