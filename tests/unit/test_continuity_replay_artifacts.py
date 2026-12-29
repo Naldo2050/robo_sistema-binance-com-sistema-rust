@@ -1,0 +1,626 @@
+"""Contratos de ferramenta do job dedicado de replay (artefatos externos T18).
+
+Estes testes cobrem apenas o *tooling* (`scripts/continuity/prepare_replay_artifacts.py`
+e `scripts/continuity/verify_replay_run.py`). Eles usam fixtures sintéticas
+minúsculas, criadas em `tmp_path`, para exercitar verificação de presença,
+integridade e falha explícita.
+
+Nenhuma captura histórica é gerada aqui: as asserções A/B de
+`tests/integration/test_continuity_replay_ab.py` continuam ancoradas na fixture
+de 2026-12-12 e não são tocadas por este arquivo.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import http.server
+import json
+import tarfile
+import threading
+import zipfile
+from functools import partial
+from pathlib import Path
+from typing import Dict
+
+import pytest
+
+from scripts.continuity import prepare_replay_artifacts as prep
+from scripts.continuity import verify_replay_run as verify
+
+TEST_FILE = (
+    Path(__file__).resolve().parents[2] / "tests" / "integration" / "test_continuity_replay_ab.py"
+)
+
+SYNTHETIC_CAPTURE_LINES = [
+    {"stream": "fut_agg", "agg_id": 1, "price": "50000.0", "qty": "0.1", "ts_ms": 1797000000000},
+    {"stream": "fut_agg", "agg_id": 2, "price": "50000.5", "qty": "0.2", "ts_ms": 1797000001000},
+    {"stream": "fut_agg", "agg_id": 3, "price": "50001.0", "qty": "0.3", "ts_ms": 1797000002500},
+]
+
+
+def _write(path: Path, payload: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(payload, encoding="utf-8")
+    return path
+
+
+def _jsonl(path: Path, lines: list[dict]) -> Path:
+    return _write(path, "".join(json.dumps(line) + "\n" for line in lines))
+
+
+@pytest.fixture
+def artifact_root(tmp_path: Path) -> Path:
+    """Árvore mínima com o mesmo layout relativo dos artefatos reais."""
+
+    root = tmp_path / "obs"
+    _write(root / "harness" / "obs_runner.py", "print('harness-sintetico')\n")
+    _jsonl(
+        root / "backup_previous_observation" / "live" / "raw" / "messages.jsonl",
+        SYNTHETIC_CAPTURE_LINES,
+    )
+    _jsonl(root / "live" / "raw" / "messages.jsonl", SYNTHETIC_CAPTURE_LINES[:2])
+    _write(
+        root / "live" / "metrics" / "reconnect_metadata.json",
+        json.dumps({"reconnects": 1, "connection_epochs": [1, 2]}) + "\n",
+    )
+    return root
+
+
+class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002 - assinatura base
+        return
+
+
+def _manifest_for(
+    root: Path, destination: Path, *, fixture: str = "OBS_RECONNECT_20261212"
+) -> Path:
+    document = prep.write_manifest_from_paths(
+        {name: root / rel for name, rel in prep.DEFAULT_RELATIVE_PATHS.items()}, destination
+    )
+    document["fixture"] = fixture
+    destination.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return destination
+
+
+def _run(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str, str]:
+    code = prep.run(list(argv))
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+# ---------------------------------------------------------------------------
+# prepare_replay_artifacts: fonte ausente / artefatos ausentes
+# ---------------------------------------------------------------------------
+
+
+def test_default_relative_paths_match_integration_test(artifact_root: Path) -> None:
+    """Guarda anti-drift: o script e o teste A/B precisam concordar nos caminhos."""
+
+    source = TEST_FILE.read_text(encoding="utf-8")
+    for name, relative in prep.DEFAULT_RELATIVE_PATHS.items():
+        assert relative in source, f"{name}: {relative} nao aparece em {TEST_FILE.name}"
+    for env_var in prep.ENV_VAR_BY_ARTIFACT.values():
+        assert env_var in source
+
+
+def test_no_source_configured_fails_with_clear_message(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CONTINUITY_REPLAY_SOURCE", raising=False)
+    monkeypatch.delenv("CONTINUITY_REPLAY_MANIFEST", raising=False)
+    code, _, err = _run(capsys, "--manifest", "ignorado.json")
+    assert code == prep.EXIT_MISSING
+    assert "BLOQUEADO" in err
+    assert "CONTINUITY_REPLAY_SOURCE" in err
+
+
+def test_missing_artifacts_reports_each_one(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], artifact_root: Path
+) -> None:
+    manifest = _manifest_for(artifact_root, tmp_path / "manifest.json")
+    partial_root = tmp_path / "parcial"
+    _write(partial_root / "harness" / "obs_runner.py", "print('x')\n")
+
+    code, _, err = _run(capsys, "--source", str(partial_root), "--manifest", str(manifest))
+    assert code == prep.EXIT_MISSING
+    assert "BLOQUEADO" in err
+    assert "capture_a" in err and "capture_b" in err and "meta_b" in err
+    assert "CONTINUITY_REPLAY_CAPTURE_A" in err
+
+
+def test_missing_manifest_is_a_blocked_condition(
+    artifact_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, _, err = _run(capsys, "--source", str(artifact_root))
+    assert code == prep.EXIT_MISSING
+    assert "manifesto ausente" in err
+
+
+def test_missing_obs_root_is_not_assumed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, _, err = _run(capsys, "--obs-root", str(tmp_path / "nao_existe"), "--manifest", "x.json")
+    assert code == prep.EXIT_MISSING
+    assert "nao assuma caminhos temporarios" in err.lower() or "inexistente" in err
+
+
+# ---------------------------------------------------------------------------
+# prepare_replay_artifacts: integridade
+# ---------------------------------------------------------------------------
+
+
+def test_happy_path_exports_env_for_pytest(
+    artifact_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = _manifest_for(artifact_root, tmp_path / "manifest.json")
+    code, out, err = _run(
+        capsys,
+        "--source",
+        str(artifact_root),
+        "--manifest",
+        str(manifest),
+        "--fixture",
+        "OBS_RECONNECT_20261212",
+        "--print-env",
+        "shell",
+    )
+    assert code == prep.EXIT_OK, err
+    assert f"export CONTINUITY_OBS_ROOT={artifact_root}" in out
+    for env_var in prep.ENV_VAR_BY_ARTIFACT.values():
+        assert f"export {env_var}=" in out
+    assert "messages.jsonl" in out
+
+
+def test_manifest_round_trip_uses_relative_paths(artifact_root: Path, tmp_path: Path) -> None:
+    manifest = _manifest_for(artifact_root, tmp_path / "manifest.json")
+    document = json.loads(manifest.read_text(encoding="utf-8"))
+    assert document["schema"] == prep.MANIFEST_SCHEMA
+    for name, entry in document["artifacts"].items():
+        assert not Path(entry["path"]).is_absolute()
+        assert entry["path"] == prep.DEFAULT_RELATIVE_PATHS[name]
+        assert len(entry["sha256"]) == 64
+
+
+def test_sha256_mismatch_fails_integrity(
+    artifact_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = _manifest_for(artifact_root, tmp_path / "manifest.json")
+    target = artifact_root / "live" / "raw" / "messages.jsonl"
+    target.write_text(target.read_text(encoding="utf-8") + '{"agg_id": 4}\n', encoding="utf-8")
+
+    code, _, err = _run(capsys, "--source", str(artifact_root), "--manifest", str(manifest))
+    assert code == prep.EXIT_INTEGRITY
+    assert "sha256" in err and "capture_b" in err
+
+
+def test_size_mismatch_fails_integrity(
+    artifact_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = _manifest_for(artifact_root, tmp_path / "manifest.json")
+    document = json.loads(manifest.read_text(encoding="utf-8"))
+    document["artifacts"]["harness"]["size"] += 7
+    manifest.write_text(json.dumps(document), encoding="utf-8")
+
+    code, _, err = _run(capsys, "--source", str(artifact_root), "--manifest", str(manifest))
+    assert code == prep.EXIT_INTEGRITY
+    assert "bytes" in err
+
+
+def test_invalid_jsonl_tail_fails_integrity(
+    artifact_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = _manifest_for(artifact_root, tmp_path / "manifest.json")
+    capture = artifact_root / "backup_previous_observation" / "live" / "raw" / "messages.jsonl"
+    capture.write_text('{"agg_id": 1}\nlinha truncada\n', encoding="utf-8")
+    document = json.loads(manifest.read_text(encoding="utf-8"))
+    document["artifacts"]["capture_a"].update(
+        {"sha256": hashlib.sha256(capture.read_bytes()).hexdigest(), "size": capture.stat().st_size}
+    )
+    manifest.write_text(json.dumps(document), encoding="utf-8")
+
+    code, _, err = _run(capsys, "--source", str(artifact_root), "--manifest", str(manifest))
+    assert code == prep.EXIT_INTEGRITY
+    assert "linha invalida" in err
+
+
+def test_min_lines_respected(
+    artifact_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = _manifest_for(artifact_root, tmp_path / "manifest.json")
+    document = json.loads(manifest.read_text(encoding="utf-8"))
+    document["artifacts"]["capture_b"]["min_lines"] = 500
+    manifest.write_text(json.dumps(document), encoding="utf-8")
+
+    code, _, err = _run(capsys, "--source", str(artifact_root), "--manifest", str(manifest))
+    assert code == prep.EXIT_INTEGRITY
+    assert "abaixo do minimo" in err
+
+
+def test_metadata_must_be_non_empty_object(
+    artifact_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = _manifest_for(artifact_root, tmp_path / "manifest.json")
+    meta = artifact_root / "live" / "metrics" / "reconnect_metadata.json"
+    meta.write_text("[]\n", encoding="utf-8")
+    document = json.loads(manifest.read_text(encoding="utf-8"))
+    document["artifacts"]["meta_b"].update(
+        {"sha256": hashlib.sha256(meta.read_bytes()).hexdigest(), "size": meta.stat().st_size}
+    )
+    manifest.write_text(json.dumps(document), encoding="utf-8")
+
+    code, _, err = _run(capsys, "--source", str(artifact_root), "--manifest", str(manifest))
+    assert code == prep.EXIT_INTEGRITY
+    assert "meta_b" in err
+
+
+@pytest.mark.parametrize(
+    "mutation,expected_fragment",
+    [
+        ({"schema": "outra-coisa/v9"}, "schema esperado"),
+        ({"artifacts": {}}, "artifacts"),
+        ({"sem_sha": True}, "'sha256' hexadecimal"),
+        ({"absoluto": True}, "caminho absoluto"),
+        ({"faltando": True}, "obrigatorios ausentes"),
+    ],
+)
+def test_invalid_manifests_rejected(
+    artifact_root: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    mutation: Dict[str, bool | str],
+    expected_fragment: str,
+) -> None:
+    manifest = _manifest_for(artifact_root, tmp_path / "manifest.json")
+    document = json.loads(manifest.read_text(encoding="utf-8"))
+
+    if "schema" in mutation:
+        document["schema"] = mutation["schema"]
+    if "artifacts" in mutation:
+        document["artifacts"] = {}
+    if mutation.get("sem_sha"):
+        document["artifacts"]["capture_a"]["sha256"] = "nao-hex"
+    if mutation.get("absoluto"):
+        document["artifacts"]["capture_a"]["path"] = "/home/alguem/messages.jsonl"
+    if mutation.get("faltando"):
+        document["artifacts"].pop("meta_b")
+    manifest.write_text(json.dumps(document), encoding="utf-8")
+
+    code, _, err = _run(capsys, "--source", str(artifact_root), "--manifest", str(manifest))
+    assert code == prep.EXIT_INTEGRITY
+    assert expected_fragment in err
+
+
+def test_fixture_mismatch_rejected(
+    artifact_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = _manifest_for(artifact_root, tmp_path / "manifest.json", fixture="OUTRA")
+    code, _, err = _run(
+        capsys,
+        "--source",
+        str(artifact_root),
+        "--manifest",
+        str(manifest),
+        "--fixture",
+        "OBS_RECONNECT_20261212",
+    )
+    assert code == prep.EXIT_INTEGRITY
+    assert "fixture" in err
+
+
+# ---------------------------------------------------------------------------
+# prepare_replay_artifacts: fontes compactadas e remotas
+# ---------------------------------------------------------------------------
+
+
+def _tar_gz(root: Path, destination: Path, top_level: str) -> Path:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(destination, "w:gz") as tf:
+        tf.add(root, arcname=top_level)
+    return destination
+
+
+def test_tar_gz_source_is_staged(
+    artifact_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = _manifest_for(artifact_root, tmp_path / "manifest.json")
+    archive = _tar_gz(artifact_root, tmp_path / "artifacts.tar.gz", "obs_reconnect")
+
+    code, out, err = _run(
+        capsys,
+        "--source",
+        str(archive),
+        "--manifest",
+        str(manifest),
+        "--workdir",
+        str(tmp_path / "work"),
+        "--print-env",
+        "json",
+    )
+    assert code == prep.EXIT_OK, err
+    env = json.loads(out)
+    assert Path(env["CONTINUITY_OBS_ROOT"]).name == "obs_reconnect"
+
+
+def test_zip_source_is_staged(
+    artifact_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = _manifest_for(artifact_root, tmp_path / "manifest.json")
+    archive = tmp_path / "artifacts.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        for path in artifact_root.rglob("*"):
+            if path.is_file():
+                zf.write(path, path.relative_to(artifact_root).as_posix())
+
+    code, _, err = _run(
+        capsys,
+        "--source",
+        str(archive),
+        "--manifest",
+        str(manifest),
+        "--workdir",
+        str(tmp_path / "work"),
+    )
+    assert code == prep.EXIT_OK, err
+
+
+def test_zip_traversal_member_rejected(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    archive = tmp_path / "malicioso.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("../escape.txt", "x")
+
+    document = {
+        "schema": prep.MANIFEST_SCHEMA,
+        "fixture": "OBS_RECONNECT_20261212",
+        "artifacts": {name: {"sha256": "0" * 64} for name in prep.DEFAULT_RELATIVE_PATHS},
+    }
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(document), encoding="utf-8")
+
+    code, _, err = _run(
+        capsys,
+        "--source",
+        str(archive),
+        "--manifest",
+        str(manifest_path),
+        "--workdir",
+        str(tmp_path / "work"),
+    )
+    assert code == prep.EXIT_INTEGRITY
+    assert "suspeito" in err
+
+
+def test_http_source_downloads_and_verifies(
+    artifact_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = _manifest_for(artifact_root, tmp_path / "manifest.json")
+    served = tmp_path / "served"
+    served.mkdir()
+    _tar_gz(artifact_root, served / "artifacts.tar.gz", "obs")
+
+    handler = partial(_QuietHandler, directory=str(served))
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    except OSError:  # pragma: no cover - runner sem loopback
+        pytest.skip("loopback indisponivel neste runner")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        url = f"http://127.0.0.1:{port}/artifacts.tar.gz"
+        code, _, err = _run(
+            capsys,
+            "--source",
+            url,
+            "--manifest",
+            str(manifest),
+            "--workdir",
+            str(tmp_path / "work"),
+        )
+        assert code == prep.EXIT_OK, err
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_http_url_without_archive_extension_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"schema": prep.MANIFEST_SCHEMA}), encoding="utf-8")
+    code, _, err = _run(
+        capsys,
+        "--source",
+        "https://example.invalid/artifacts",
+        "--manifest",
+        str(manifest),
+        "--workdir",
+        str(tmp_path / "work"),
+    )
+    assert code == prep.EXIT_USAGE
+    assert "arquivo .zip" in err
+
+
+def test_source_nonexistent_path_is_blocked(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"schema": prep.MANIFEST_SCHEMA}), encoding="utf-8")
+    code, _, err = _run(capsys, "--source", str(tmp_path / "sumiu"), "--manifest", str(manifest))
+    assert code == prep.EXIT_MISSING
+    assert "BLOQUEADO" in err
+
+
+# ---------------------------------------------------------------------------
+# verify_replay_run: skip nao pode passar como sucesso
+# ---------------------------------------------------------------------------
+
+
+def _junit(path: Path, cases: list[tuple[str, str]]) -> Path:
+    body = []
+    for name, status in cases:
+        inner = {
+            "passed": "",
+            "skipped": '<skipped type="pytest.skip" message="BLOQUEADO"/>',
+            "failure": '<failure message="boom"/>',
+            "error": '<error message="boom"/>',
+        }[status]
+        body.append(f'<testcase classname="tests.integration" name="{name}">{inner}</testcase>')
+    xml = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        f'<testsuites><testsuite name="pytest" tests="{len(cases)}">{"".join(body)}</testsuite></testsuites>'
+    )
+    path.write_text(xml, encoding="utf-8")
+    return path
+
+
+def test_verify_replay_run_accepts_clean_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    report = _junit(
+        tmp_path / "junit.xml",
+        [
+            ("test_t18_replay_a_no_reconnect_regression_free", "passed"),
+            ("test_t18_replay_b1_vs_b2_deterministic_end_to_end", "passed"),
+            ("test_t18_compare_replays_flags_ordering_epoch_divergence", "passed"),
+        ],
+    )
+    assert verify.run([str(report)]) == verify.EXIT_OK
+    assert "REPLAY COMPROVADO" in capsys.readouterr().out
+
+
+def test_verify_replay_run_rejects_skips(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    report = _junit(
+        tmp_path / "junit.xml",
+        [
+            ("test_t18_replay_a_no_reconnect_regression_free", "skipped"),
+            ("test_t18_replay_b1_vs_b2_deterministic_end_to_end", "skipped"),
+            ("test_t18_compare_replays_flags_ordering_epoch_divergence", "passed"),
+        ],
+    )
+    assert verify.run([str(report)]) == verify.EXIT_VIOLATION
+    err = capsys.readouterr().err
+    assert "REPLAY NAO COMPROVADO" in err
+    assert "BLOQUEADO" in err
+
+
+def test_verify_replay_run_rejects_failures(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    report = _junit(
+        tmp_path / "junit.xml",
+        [
+            ("test_t18_replay_a_no_reconnect_regression_free", "failure"),
+            ("test_t18_replay_b1_vs_b2_deterministic_end_to_end", "passed"),
+        ],
+    )
+    assert verify.run([str(report)]) == verify.EXIT_VIOLATION
+    assert "falha/erro" in capsys.readouterr().err
+
+
+def test_verify_replay_run_requires_min_passed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    report = _junit(
+        tmp_path / "junit.xml",
+        [("test_t18_compare_replays_flags_ordering_epoch_divergence", "passed")],
+    )
+    assert verify.run([str(report)]) == verify.EXIT_VIOLATION
+    assert "minimo exigido" in capsys.readouterr().err
+
+
+def test_verify_replay_run_missing_report_is_usage_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert verify.run([str(tmp_path / "nao_existe.xml")]) == verify.EXIT_USAGE
+    assert "JUnit ausente" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Wiring do workflow dedicado (guarda contra desabilitacao silenciosa)
+# ---------------------------------------------------------------------------
+
+# O workflow é entregue como template em docs/continuity/workflows/ porque o token da
+# automação não tem permissão `workflows`; a instalação em .github/workflows/ está
+# documentada no cabeçalho do próprio arquivo.
+WORKFLOW_PATH = (
+    Path(__file__).resolve().parents[2]
+    / "docs"
+    / "continuity"
+    / "workflows"
+    / "continuity-replay.yml"
+)
+
+
+def _workflow() -> dict:
+    yaml = pytest.importorskip("yaml", reason="PyYAML disponivel em requirements-dev")
+    document = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8-sig"))
+    # YAML 1.1 decodifica a chave `on` como booleano True.
+    return document
+
+
+def test_replay_workflow_is_opt_in_and_verifies_before_pytest() -> None:
+    document = _workflow()
+    triggers = document.get("on", document.get(True))
+    assert "workflow_dispatch" in triggers
+    assert "schedule" in triggers
+
+    job = document["jobs"]["replay-ab"]
+    assert "CONTINUITY_REPLAY_ENABLED" in str(job["if"])
+
+    steps = job["steps"]
+    names = [step.get("name", "") for step in steps]
+    prepare_idx = next(i for i, name in enumerate(names) if "verify replay artifacts" in name)
+    pytest_idx = next(i for i, name in enumerate(names) if "Run replay A/B tests" in name)
+    enforce_idx = next(i for i, name in enumerate(names) if "actually executed" in name)
+    assert prepare_idx < pytest_idx < enforce_idx
+
+    assert "prepare_replay_artifacts.py" in steps[prepare_idx]["run"]
+    assert "verify_replay_run.py" in steps[enforce_idx]["run"]
+    assert "status == 'ready'" in str(steps[pytest_idx].get("if"))
+    assert "status == 'ready'" in str(steps[enforce_idx].get("if"))
+
+
+def test_replay_workflow_has_no_secrets_or_personal_paths() -> None:
+    text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    assert "secrets." not in text
+    assert "/home/" not in text
+    assert "C:\\Users" not in text
+    assert "OBS_RECONNECT_20261212" in text  # fixture explicita, nao caminho
+
+
+def test_prepare_script_never_writes_artifacts() -> None:
+    """O staging nao pode escrever capturas: apenas manifesto, relatorio e download.
+
+    Guarda contra "download ficticio"/fabricacao de fixture: se alguem adicionar
+    escrita de ``messages.jsonl`` no script, este teste falha.
+    """
+
+    import ast
+
+    script = (
+        Path(__file__).resolve().parents[2]
+        / "scripts"
+        / "continuity"
+        / "prepare_replay_artifacts.py"
+    )
+    tree = ast.parse(script.read_text(encoding="utf-8"))
+
+    writers: set[str] = set()
+    for func in (node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)):
+        for node in ast.walk(func):
+            if not isinstance(node, ast.Call):
+                continue
+            attr = getattr(node.func, "attr", None)
+            if attr in {"write_text", "write_bytes"}:
+                writers.add(func.name)
+            if attr == "open":
+                mode = node.args[0] if node.args else None
+                if isinstance(mode, ast.Constant) and any(
+                    flag in str(mode.value) for flag in ("w", "a", "x", "+")
+                ):
+                    writers.add(func.name)
+
+    assert writers == {"_download", "run", "write_manifest_from_paths"}, writers
