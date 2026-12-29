@@ -1,13 +1,17 @@
 name: Continuity Replay (T18 A/B)
-# INSTALACAO: este arquivo esta versionado em docs/continuity/workflows/ (e nao em
-# .github/workflows/) porque o token da automacao que abriu este PR nao possui a
-# permissao `workflows` do GitHub App e o push de arquivos em .github/workflows/ e
-# rejeitado. Para ativar o job:
+# INSTALACAO (NAO executada neste PR): este arquivo esta versionado em
+# docs/continuity/workflows/ porque (a) o token da automacao nao tem a permissao
+# `workflows` do GitHub App e (b) o job ainda nao deve ser ativado.
+# LIMITACAO REAL DO GITHUB ACTIONS: `workflow_dispatch` e `schedule` so funcionam se o
+# arquivo estiver na branch PADRAO (aqui `main`); `schedule` roda o codigo da branch
+# padrao, que hoje nao contem scripts/continuity/* nem
+# tests/integration/test_continuity_replay_ab.py. Portanto copiar o arquivo para uma
+# branch de feature NAO habilita nem dispatch nem schedule.
+# Para ativar (depois que este trabalho chegar a `main`):
 #   mkdir -p .github/workflows
 #   git mv docs/continuity/workflows/continuity-replay.yml .github/workflows/continuity-replay.yml
-#   git commit -m "ci(continuity): habilita job dedicado de replay T18"
-# Nenhum outro ajuste e necessario: o job e opt-in e fica `skipped` ate
-# CONTINUITY_REPLAY_ENABLED=true.
+#   # definir CONTINUITY_REPLAY_ENABLED/SOURCE/MANIFEST e disparar workflow_dispatch
+# Enquanto CONTINUITY_REPLAY_ENABLED != 'true', todos os jobs ficam `skipped`.
 
 
 # Job dedicado de replay A/B. Contexto completo em docs/continuity/REPLAY_ARTIFACTS.md.

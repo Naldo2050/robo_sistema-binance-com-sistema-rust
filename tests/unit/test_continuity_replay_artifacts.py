@@ -624,3 +624,316 @@ def test_prepare_script_never_writes_artifacts() -> None:
                     writers.add(func.name)
 
     assert writers == {"_download", "run", "write_manifest_from_paths"}, writers
+
+
+# ---------------------------------------------------------------------------
+# Endurecimento: limites de recursos, membros inseguros e download
+# ---------------------------------------------------------------------------
+
+
+def _zip(path: Path, entries: dict[str, bytes], *, compress: bool = False) -> Path:
+    mode = zipfile.ZIP_DEFLATED if compress else zipfile.ZIP_STORED
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w", mode) as zf:
+        for name, payload in entries.items():
+            zf.writestr(name, payload)
+    return path
+
+
+def _zip_with_symlink(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as zf:
+        info = zipfile.ZipInfo("link_para_fora")
+        info.external_attr = (0o120777 << 16) | 0o600  # S_IFLNK
+        zf.writestr(info, "../../etc/passwd")
+    return path
+
+
+def _tar_with_member(path: Path, *, kind: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(path, "w:gz") as tf:
+        info = tarfile.TarInfo("membro_especial")
+        if kind == "symlink":
+            info.type = tarfile.SYMTYPE
+            info.linkname = "/etc/passwd"
+            tf.addfile(info)
+        elif kind == "fifo":
+            info.type = tarfile.FIFOTYPE
+            tf.addfile(info)
+        elif kind == "char":
+            info.type = tarfile.CHRTYPE
+            info.devmajor = 1
+            info.devminor = 3
+            tf.addfile(info)
+        else:  # pragma: no cover - guarda de parametrizacao
+            raise AssertionError(kind)
+    return path
+
+
+def _staging_args(archive: Path, tmp_path: Path, *extra: str) -> list[str]:
+    return [
+        "--source",
+        str(archive),
+        "--manifest",
+        str(tmp_path / "manifest_nao_lido.json"),
+        "--workdir",
+        str(tmp_path / "work"),
+        *extra,
+    ]
+
+
+def test_zip_member_count_limit(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    archive = _zip(tmp_path / "muitos.zip", {f"f{i}.txt": b"x" for i in range(6)})
+    code, _, err = _run(capsys, *_staging_args(archive, tmp_path, "--max-members", "2"))
+    assert code == prep.EXIT_INTEGRITY
+    assert "max-members" in err
+
+
+def test_zip_expanded_size_limit(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    archive = _zip(tmp_path / "grande.zip", {"a.txt": b"x" * 4096})
+    code, _, err = _run(capsys, *_staging_args(archive, tmp_path, "--max-extracted-bytes", "1024"))
+    assert code == prep.EXIT_INTEGRITY
+    assert "max-extracted-bytes" in err
+
+
+def test_zip_compression_ratio_limit(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    archive = _zip(tmp_path / "bomb.zip", {"zeros.bin": b"\0" * 200_000}, compress=True)
+    code, _, err = _run(capsys, *_staging_args(archive, tmp_path, "--max-compression-ratio", "2"))
+    assert code == prep.EXIT_INTEGRITY
+    assert "razao de compressao" in err
+
+
+def test_zip_symlink_member_rejected(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    archive = _zip_with_symlink(tmp_path / "link.zip")
+    code, _, err = _run(capsys, *_staging_args(archive, tmp_path))
+    assert code == prep.EXIT_INTEGRITY
+    assert "link simbolico" in err
+
+
+@pytest.mark.parametrize(
+    "kind,expected",
+    [
+        ("symlink", "link nao permitido"),
+        ("fifo", "dispositivo/FIFO"),
+        ("char", "dispositivo/FIFO"),
+    ],
+)
+def test_tar_special_members_rejected(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+    expected: str,
+) -> None:
+    archive = _tar_with_member(tmp_path / f"{kind}.tar.gz", kind=kind)
+    code, _, err = _run(capsys, *_staging_args(archive, tmp_path))
+    assert code == prep.EXIT_INTEGRITY
+    assert expected in err
+
+
+def test_single_file_size_limit(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    archive = _zip(tmp_path / "um.zip", {"a.bin": b"x" * 2048})
+    code, _, err = _run(capsys, *_staging_args(archive, tmp_path, "--max-single-file-bytes", "512"))
+    assert code == prep.EXIT_INTEGRITY
+    assert "max-single-file-bytes" in err
+
+
+def test_corrupt_archive_reports_integrity_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    archive = tmp_path / "corrompido.tar.gz"
+    archive.write_bytes(b"isto nao e um tar.gz")
+    code, _, err = _run(capsys, *_staging_args(archive, tmp_path))
+    assert code == prep.EXIT_INTEGRITY
+    assert "corrompido" in err
+
+
+def test_local_archive_size_limit(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    archive = _zip(tmp_path / "m.zip", {"a.txt": b"y" * 4096})
+    code, _, err = _run(capsys, *_staging_args(archive, tmp_path, "--max-archive-bytes", "64"))
+    assert code == prep.EXIT_INTEGRITY
+    assert "max-archive-bytes" in err
+
+
+@pytest.mark.parametrize(
+    "flag,value",
+    [
+        ("--max-members", "0"),
+        ("--max-archive-bytes", "-5"),
+        ("--max-compression-ratio", "0"),
+        ("--max-extracted-bytes", "abc"),
+    ],
+)
+def test_limits_reject_invalid_values(flag: str, value: str) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        prep.run([flag, value])
+    assert excinfo.value.code == 2  # argparse usage error
+
+
+def _serve_directory(
+    tmp_path: Path, payload: bytes
+) -> tuple[http.server.ThreadingHTTPServer, threading.Thread, int]:
+    served = tmp_path / "served"
+    served.mkdir(exist_ok=True)
+    (served / "artifacts.tar.gz").write_bytes(payload)
+    handler = partial(_QuietHandler, directory=str(served))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread, server.server_address[1]
+
+
+def test_download_declared_content_length_limit(
+    artifact_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = _manifest_for(artifact_root, tmp_path / "manifest.json")
+    archive = _tar_gz(artifact_root, tmp_path / "served_src.tar.gz", "obs")
+    try:
+        server, thread, port = _serve_directory(tmp_path, archive.read_bytes())
+    except OSError:  # pragma: no cover - runner sem loopback
+        pytest.skip("loopback indisponivel neste runner")
+    try:
+        code, _, err = _run(
+            capsys,
+            "--source",
+            f"http://127.0.0.1:{port}/artifacts.tar.gz",
+            "--manifest",
+            str(manifest),
+            "--workdir",
+            str(tmp_path / "work"),
+            "--max-archive-bytes",
+            "128",
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert code == prep.EXIT_INTEGRITY
+    assert "max-archive-bytes" in err
+
+
+def test_download_streaming_limit_without_content_length(
+    artifact_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Servidor sem Content-Length: o corte precisa acontecer durante o streaming."""
+
+    class _NoLengthHandler(http.server.BaseHTTPRequestHandler):
+        payload = b"Z" * 8192
+
+        def do_GET(self) -> None:  # noqa: N802 - API do http.server
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(self.payload)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    manifest = _manifest_for(artifact_root, tmp_path / "manifest.json")
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _NoLengthHandler)
+    except OSError:  # pragma: no cover - runner sem loopback
+        pytest.skip("loopback indisponivel neste runner")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        code, _, err = _run(
+            capsys,
+            "--source",
+            f"http://127.0.0.1:{port}/artifacts.tar.gz",
+            "--manifest",
+            str(manifest),
+            "--workdir",
+            str(tmp_path / "work"),
+            "--max-archive-bytes",
+            "1024",
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert code == prep.EXIT_INTEGRITY
+    assert "excedeu --max-archive-bytes" in err
+
+
+def test_redirect_to_non_http_scheme_is_blocked(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802 - API do http.server
+            self.send_response(302)
+            self.send_header("Location", "file:///etc/passwd")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"schema": prep.MANIFEST_SCHEMA}), encoding="utf-8")
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    except OSError:  # pragma: no cover - runner sem loopback
+        pytest.skip("loopback indisponivel neste runner")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        code, _, err = _run(
+            capsys,
+            "--source",
+            f"http://127.0.0.1:{port}/artifacts.tar.gz",
+            "--manifest",
+            str(manifest),
+            "--workdir",
+            str(tmp_path / "work"),
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert code in {prep.EXIT_MISSING, prep.EXIT_INTEGRITY}
+    assert "BLOQUEADO" in err
+    assert "Traceback" not in err
+
+
+def test_metadata_size_cap(
+    artifact_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = _manifest_for(artifact_root, tmp_path / "manifest.json")
+    meta = artifact_root / "live" / "metrics" / "reconnect_metadata.json"
+    meta.write_text(json.dumps({"blob": "x" * (9 * 1024 * 1024)}), encoding="utf-8")
+    document = json.loads(manifest.read_text(encoding="utf-8"))
+    document["artifacts"]["meta_b"].update(
+        {"sha256": hashlib.sha256(meta.read_bytes()).hexdigest(), "size": meta.stat().st_size}
+    )
+    manifest.write_text(json.dumps(document), encoding="utf-8")
+
+    code, _, err = _run(capsys, "--source", str(artifact_root), "--manifest", str(manifest))
+    assert code == prep.EXIT_INTEGRITY
+    assert "tamanho maximo" in err
+
+
+def test_jsonl_and_line_count_are_streamed() -> None:
+    """Capturas reais têm centenas de MB: nada de read_text/read() em memória."""
+
+    import ast
+
+    script = (
+        Path(__file__).resolve().parents[2]
+        / "scripts"
+        / "continuity"
+        / "prepare_replay_artifacts.py"
+    )
+    tree = ast.parse(script.read_text(encoding="utf-8"))
+    watched = {"_verify_jsonl", "_count_jsonl_lines"}
+    offenders: list[str] = []
+    for func in (node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)):
+        if func.name not in watched:
+            continue
+        for node in ast.walk(func):
+            if isinstance(node, ast.Call):
+                attr = getattr(node.func, "attr", None)
+                if attr in {"read_text", "read_bytes", "readlines", "read"}:
+                    offenders.append(f"{func.name}:{attr}")
+    assert offenders == [], offenders

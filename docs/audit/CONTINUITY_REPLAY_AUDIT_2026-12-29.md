@@ -171,3 +171,118 @@ Riscos observados (nenhum exige mudança de código nesta tarefa):
 3. definir `CONTINUITY_REPLAY_{ENABLED,SOURCE,MANIFEST}` e disparar o workflow;
 4. investigar R4 (status L2 explícito em caso de exceção) e R5 antes de ligar
    `CONTINUOUS_L2` em qualquer ambiente.
+
+## 7. Revisão do PR #1 (antes de qualquer merge ou ativação)
+
+Revisão solicitada em 2026-12-29, sem merge, sem instalação do workflow e sem
+alteração da branch base.
+
+### 7.1 Base, head e diff
+
+| campo | valor (API `GET /repos/.../pulls/1`) |
+| --- | --- |
+| base | `feat/e14-isolamento-futures` @ `7b58af08cd2e018220149d873bea8ed0f1612a19` |
+| head | `arena/7ca48dbd-robo-sistema-binance-com-siste` @ `906b1e0931c24e72c6ef625023aa6c181112a461` |
+| commits | 1 |
+| arquivos | 6 (todos `added`) |
+| linhas | `+1964 / -0` |
+| estado | `mergeable=true`, `mergeable_state=clean` |
+
+`base.sha` continua exatamente `7b58af0` — a base **não** mudou e o head contém a base
+como ancestral (`git merge-base --is-ancestor` → verdadeiro).
+
+### 7.2 Por que a interface mostra ~+33257/−1633 e o relatório diz 6/+1964
+
+Não é divergência de conteúdo: são **bases diferentes**.
+
+```
+$ git diff --shortstat origin/feat/e14-isolamento-futures HEAD
+ 6 files changed, 1964 insertions(+)                    # diff do PR (three-dot vs base)
+$ git diff --shortstat origin/main origin/feat/e14-isolamento-futures
+ 141 files changed, 31293 insertions(+), 1633 deletions(-)
+$ git diff --shortstat origin/main HEAD
+ 147 files changed, 33257 insertions(+), 1633 deletions(-)
+```
+
+`31293 + 1964 = 33257` e as `1633` deleções são exatamente as de `main..feat`: o número
+grande é o diff **contra `main`** (branch padrão), não contra a base declarada do PR.
+Ou seja, a tela estava comparando `main...arena/...` (ou o PR foi aberto numa visão com
+base `main`), enquanto a API e `gh pr diff 1` mostram 6 arquivos porque a base real é
+`feat/e14-isolamento-futures`. `gh pr diff 1 --name-only` lista exatamente os 6 arquivos
+novos desta entrega. Nenhum arquivo do trabalho L2 da base aparece no diff do PR.
+
+### 7.3 Revisão de segurança do `prepare_replay_artifacts.py`
+
+Falhas encontradas e corrigidas nesta revisão:
+
+| # | falha (versão anterior) | impacto | correção |
+| --- | --- | --- | --- |
+| S1 | `zip`/`tar` extraídos sem limite de tamanho descompactado, número de membros ou razão de compressão | zip bomb / exaustão de disco no runner | `ArchiveLimits` + `--max-archive-bytes` (512 MiB), `--max-extracted-bytes` (2 GiB), `--max-single-file-bytes` (1 GiB), `--max-members` (200), `--max-compression-ratio` (200) |
+| S2 | download via `shutil.copyfileobj` sem teto | resposta enorme consumia o disco | streaming com corte em `--max-archive-bytes` + checagem de `Content-Length` |
+| S3 | redirecionamentos não validados | redirect para esquema inesperado | checagem do *final URL* (`geturl()`) restrita a `http`/`https`; `ValueError`/`HTTPError` mapeados para erro claro |
+| S4 | entradas de zip com bit de symlink não eram inspecionadas | link simbólico dentro do workdir | rejeição por `external_attr` (`S_IFLNK`) |
+| S5 | tar só bloqueava devices/symlink/hardlink; FIFO passava | membro especial criado no destino | rejeita `isfifo()` e qualquer tipo que não seja arquivo/diretório |
+| S6 | membros absolutos não eram checados em ZIP (só `..`) | escrita fora do destino | `_ensure_inside` cobre `..`, path absoluto e `C:\...` |
+| S7 | arquivo compactado corrompido estourava `BadZipFile`/`TarError` como traceback | falha opaca no CI | rc 3 com mensagem "invalido ou corrompido" |
+| S8 | validação JSONL usava `read_text()` (captura inteira em RAM) | OOM em captura de centenas de MB | leitura linha a linha (1ª/última linha + contagem), com teste AST que proíbe `read_text`/`read` nessas funções |
+| S9 | manifesto remoto e metadados sem teto de tamanho | JSON gigante em memória | limite de 8 MiB para metadados e `--max-single-file-bytes` para manifesto |
+| S10 | janela entre hash e parse | arquivo alterado após o hash | re-`stat` após validação estrutural (rc 3 se o tamanho mudou) |
+
+Confirmado como já correto: hash/`size` verificados **antes** do parse; manifesto com
+schema, caminhos relativos e `sha256` de 64 hex; nenhuma função escreve captura
+(`test_prepare_script_never_writes_artifacts`).
+
+Verificação manual complementar (fora do pytest):
+
+```
+tar com "../escape.txt"  -> rc=3  BLOQUEADO: membro suspeito no tar: '../escape.txt'
+zip com "/etc/evil.txt"  -> rc=3  BLOQUEADO: membro suspeito no zip: '/etc/evil.txt'
+arquivos escapados em /tmp: []  (nenhum)
+```
+
+Cobertura nova: 19 casos (`--max-members`, `--max-extracted-bytes`,
+`--max-compression-ratio`, symlink em zip, symlink/FIFO/char em tar, membro grande,
+arquivo corrompido, limite de arquivo local, valores inválidos de limite,
+`Content-Length` declarado, corte no streaming sem `Content-Length`, redirect para
+`file://`, teto de metadados, streaming de JSONL). Total do arquivo: **51 passed**.
+
+### 7.4 Limitações reais do GitHub Actions (confirmadas)
+
+Estado do repositório verificado via API: `default_branch=main`, repositório público,
+workflows registrados = `CI`, `Deploy to OCI`, `Tests` (o template **não** está
+registrado), e `.github/workflows/` nas branches `feat/...` e `arena/...` contém apenas
+esses três.
+
+Regras que valem para este job:
+
+* `workflow_dispatch` só é disparável se o workflow existir na **branch padrão**;
+* `schedule` só roda na **branch padrão**, no **último commit dela**, com cron em UTC,
+  intervalo mínimo de 5 min, atraso/descarte sob carga e desativação automática após
+  60 dias sem atividade em repositório público;
+* portanto copiar o arquivo para uma branch de feature **não habilita** nem dispatch nem
+  schedule — e, mesmo com o YAML em `main`, o schedule executaria o código de `main`,
+  que hoje não tem `scripts/continuity/*` nem o teste A/B.
+
+A correção da nota anterior ("instalação via `git mv` e nada mais") está registrada no
+cabeçalho do template e em `docs/continuity/REPLAY_ARTIFACTS.md` §3.1. Nada foi
+instalado neste PR.
+
+### 7.5 Fonte real de artefatos sem segredos
+
+O template não usa `secrets` (garantido por teste). Configuração possível, sem inventar
+fonte: (A) URL https de `.tar.gz`/`.zip` + manifesto (público ou URL assinada de curta
+duração); (B) diretório montado em runner **self-hosted**; (C) storage privado com
+credencial exigiria `secrets` — **não implementado** e não solicitado. Em runner
+GitHub-hosted não existe mount, então a opção B não se aplica lá.
+
+### 7.6 Riscos residuais (aceitos, documentados)
+
+| id | risco | mitigação atual |
+| --- | --- | --- |
+| R7 | manifesto obtido por URL: se a fonte do manifesto for comprometida, os hashes também são | fixar o manifesto em commit/variável (recomendado nas docs); URL remota é conveniência |
+| R8 | sem autenticação para storage privado | fora de escopo; exigiria `secrets` |
+| R9 | arquivos extras no pacote são extraídos (bounded pelos limites) e ficam no `--workdir` | workdir é temporário e fora do repositório |
+| R10 | colisão de nomes/case no zip sobrepõe membros | irrelevante para os 4 caminhos verificados por hash |
+| R11 | `vars` de repositório não são criptografadas | não são usadas como credencial aqui |
+| R12 | job em `ubuntu-latest` usa `requirements.txt` completo (instalação lenta, ~mais superfície) | aceitável; pode ser reduzido depois com um requirements mínimo do replay |
+
