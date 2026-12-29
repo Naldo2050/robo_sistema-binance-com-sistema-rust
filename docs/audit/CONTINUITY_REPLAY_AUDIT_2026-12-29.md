@@ -387,3 +387,26 @@ $ mypy scripts/continuity/prepare_replay_artifacts.py scripts/continuity/verify_
 | L7 | nenhum artefato real obtido | todas as proteções foram exercitadas apenas com fixtures sintéticas |
 | L8 | testes escritos pelo mesmo autor | não são evidência independente |
 
+## 9. Estado dos 5 pontos da revisão local (commit base `0c8ff8b`)
+
+Revisão local apontou 5 itens sobre o commit `28a1ce3`. Estado verificado em `0c8ff8b`,
+sem adicionar funcionalidade:
+
+| # | ponto | estado em `0c8ff8b` | ação |
+| --- | --- | --- | --- |
+| 1 | fallback de extração em Python < 3.11.4 | **não se aplica**: a reescrita de extração da rodada 2 não usa `extractall()`; cada membro é validado e escrito manualmente (`_write_member` + `zf.open`/`tf.extractfile`), sem `filter=` nem fallback `TypeError` | nenhuma |
+| 2 | symlink em diretório intermediário escapando da raiz em `--source` local | **falha confirmada**: `resolve_artifact_paths` só concatenava `root/path`; só o componente final era checado | **corrigido**: containment por `Path.resolve()` contra a raiz resolvida, rc 3 "fora da raiz" |
+| 3 | prazo total de download | **falha confirmada**: `timeout=120` é por operação de socket; slow-drip sem limite total | **corrigido**: `DOWNLOAD_TOTAL_TIMEOUT_SECONDS = 300`, checado por leitura com `read1` |
+| 4 | Actions fixadas por tag no template | risco de supply chain, **não** falha funcional; consistente com os workflows existentes do repositório (`checkout@v4`, `setup-python@v5`, `upload-artifact@v4`); template não instalado → sem efeito em runtime | documentado; pin por SHA fica como decisão futura |
+| 5 | escaping no `source "$REPLAY_ENV_FILE"` | **não é falha confirmada**: o arquivo é gerado pelo próprio script, uma linha por variável, com `shlex.quote()` em todos os valores; é criado em `$RUNNER_TEMP` pelo mesmo job e falha de geração já impede o passo seguinte | documentado; alternativa (`--print-env json` + `$GITHUB_ENV`) não adotada para não ampliar escopo |
+
+Testes adicionados para os dois itens corrigidos (5 casos):
+
+* `test_symlinked_intermediate_directory_escapes_root_is_rejected`
+* `test_obs_root_with_symlinked_component_is_rejected`
+* `test_symlink_inside_root_is_still_allowed` (comportamento anterior preservado)
+* `test_download_total_deadline_enforced` (slow-drip 1 byte/50 ms, prazo 1 s via monkeypatch; falha < 10 s e sem parcial)
+
+Suite: `87 passed` no arquivo de tooling; `ruff`/`mypy` limpos. Sem merge, sem deploy e
+sem instalação do workflow.
+

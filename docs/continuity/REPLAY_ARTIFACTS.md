@@ -151,6 +151,10 @@ escrita é abortada e o arquivo parcial é removido.
   (metadados de nuvem) e `::1`.
 * `--allow-private-host` libera **somente a origem configurada** e redirects para o
   **mesmo host**; um redirect para outro host privado continua bloqueado.
+* **Prazo total de download:** 300 s (`DOWNLOAD_TOTAL_TIMEOUT_SECONDS`), checado a cada
+  leitura. O `timeout` de socket é por operação, então um servidor *slow-drip* poderia
+  manter a transferência aberta indefinidamente sem esse prazo; a leitura usa `read1`
+  para que o limite seja verificado durante o recebimento, não só no fim.
 * **Limitação residual:** não existe pinagem de IP. Entre a resolução/checagem e a
   conexão TCP o DNS pode mudar (*DNS rebinding*); mitigação prática é usar HTTPS com
   host de confiança e, em runner self-hosted, restringir egress por firewall.
@@ -188,6 +192,13 @@ Cada membro passa por normalização **antes** da extração:
 Motivo: o comportamento depende do sistema de arquivos do runner (case-insensitive no
 macOS/Windows, normalização Unicode no APFS), então colisão é **rejeitada**, não
 "presumida irrelevante".
+
+### Fonte local: links em diretórios intermediários
+
+Quando a fonte é um diretório (`--source` ou `--obs-root`), cada `path` do manifesto é
+resolvido e precisa continuar **dentro** da raiz; um link em componente intermediário
+(ex.: `live -> /fora`) faz o script abortar com rc 3. O componente final continua
+sujeito à rejeição de symlink feita na verificação dos artefatos.
 
 ### TOCTOU: o que é detectado e o que não é
 
@@ -247,6 +258,7 @@ de ligar o job em produção.
 | L5 | `.tar.bz2`/`.tar.xz` não suportados | erro explícito; converter para `.tar.gz` |
 | L6 | verificação estrutural é amostral (1ª/última linha) | linha corrompida no meio só falha no harness |
 | L7 | ainda sem artefatos reais | nenhuma dessas proteções foi exercitada contra a fixture real |
+| L9 | prazo total de 300 s é constante de código (sem CLI) | ajuste exige edição/env futuro; valor atual é conservador |
 
 ### Anti-falso-verde
 

@@ -84,6 +84,7 @@ import stat
 import sys
 import tarfile
 import tempfile
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -126,6 +127,9 @@ UNSUPPORTED_ARCHIVE_SUFFIXES = (".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".7z", "
 
 MIB = 1024 * 1024
 MAX_REDIRECTS = 3
+# Prazo TOTAL de um download (o timeout de socket é por operação de leitura, então um
+# servidor "slow-drip" poderia manter a transferência indefinidamente sem este limite).
+DOWNLOAD_TOTAL_TIMEOUT_SECONDS = 300
 MAX_METADATA_BYTES = 8 * MIB
 
 DEFAULT_MAX_ARCHIVE_BYTES = 512 * MIB
@@ -339,6 +343,7 @@ def _download(
     opener = urllib.request.build_opener(handler)
     request = urllib.request.Request(url, headers={"User-Agent": "continuity-replay-artifacts/1"})
     total = 0
+    deadline = time.monotonic() + DOWNLOAD_TOTAL_TIMEOUT_SECONDS
 
     def _discard() -> None:
         """Remove download parcial (nunca deixa .part nem destino incompleto)."""
@@ -360,9 +365,19 @@ def _download(
                         f"BLOQUEADO: Content-Length {declared_bytes} excede o limite "
                         f"--max-archive-bytes ({limits.max_archive_bytes})."
                     )
+            # ``read1`` devolve assim que houver dados (uma leitura de socket), em vez de
+            # esperar o buffer/corpo inteiro: sem isso o prazo total nunca seria checado
+            # durante um servidor slow-drip.
+            reader = getattr(response, "read1", None) or response.read
             with partial.open("wb") as out:
                 while True:
-                    chunk = response.read(_CHUNK)
+                    if time.monotonic() > deadline:
+                        raise ArtifactError(
+                            f"BLOQUEADO: download de {url!r} excedeu o prazo total de "
+                            f"{DOWNLOAD_TOTAL_TIMEOUT_SECONDS}s (protecao contra slow-drip); "
+                            "transferencia abortada."
+                        )
+                    chunk = reader(_CHUNK)
                     if not chunk:
                         break
                     total += len(chunk)
@@ -911,7 +926,27 @@ def load_manifest(
 
 
 def resolve_artifact_paths(root: Path, manifest: Mapping[str, Any]) -> Dict[str, Path]:
-    return {name: root / str(entry["path"]) for name, entry in manifest["artifacts"].items()}
+    """Resolve os caminhos garantindo que ficam **dentro** da raiz (sem escape por link).
+
+    A checagem de symlink no componente final existe em ``verify_artifacts``; aqui o
+    alvo é o link em **diretório intermediário** (ex.: ``live -> /etc``), que faria o
+    hash/parse lerem arquivos fora da raiz quando a fonte é um diretório local ou
+    ``--obs-root``.
+    """
+
+    resolved_root = root.resolve()
+    paths: Dict[str, Path] = {}
+    for name, entry in manifest["artifacts"].items():
+        relative = str(entry["path"])
+        candidate = (root / relative).resolve()
+        if candidate != resolved_root and resolved_root not in candidate.parents:
+            raise ArtifactError(
+                f"BLOQUEADO: {name} ({relative}) resolve para fora da raiz dos artefatos "
+                f"({candidate} nao esta sob {resolved_root}); link simbolico em diretorio "
+                "intermediario nao e permitido."
+            )
+        paths[name] = root / relative
+    return paths
 
 
 def missing_artifacts(paths: Mapping[str, Path]) -> list[str]:

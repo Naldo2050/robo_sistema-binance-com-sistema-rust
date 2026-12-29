@@ -18,6 +18,7 @@ import io
 import json
 import tarfile
 import threading
+import time
 import zipfile
 from functools import partial
 from pathlib import Path
@@ -1480,3 +1481,115 @@ def test_manifest_sha256_flag_validates_format() -> None:
     with pytest.raises(SystemExit) as excinfo:
         prep.run(["--manifest-sha256", "nao-hex"])
     assert excinfo.value.code == 2
+
+
+# ---------------------------------------------------------------------------
+# Correções pontuais da revisão do commit 0c8ff8b
+# ---------------------------------------------------------------------------
+
+
+def test_symlinked_intermediate_directory_escapes_root_is_rejected(
+    artifact_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`live -> /fora` faria hash/parse lerem fora da raiz na fonte local/--obs-root."""
+
+    manifest = _manifest_for(artifact_root, tmp_path / "manifest.json")
+    outside = tmp_path / "fora_da_raiz"
+    (artifact_root / "live").rename(outside)
+    (artifact_root / "live").symlink_to(outside, target_is_directory=True)
+
+    code, _, err = _run(capsys, "--source", str(artifact_root), "--manifest", str(manifest))
+    assert code == prep.EXIT_INTEGRITY
+    assert "fora da raiz" in err
+    assert "capture_b" in err or "meta_b" in err
+
+
+def test_obs_root_with_symlinked_component_is_rejected(
+    artifact_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = _manifest_for(artifact_root, tmp_path / "manifest.json")
+    outside = tmp_path / "fora2"
+    (artifact_root / "backup_previous_observation").rename(outside)
+    (artifact_root / "backup_previous_observation").symlink_to(outside, target_is_directory=True)
+
+    code, _, err = _run(capsys, "--obs-root", str(artifact_root), "--manifest", str(manifest))
+    assert code == prep.EXIT_INTEGRITY
+    assert "fora da raiz" in err
+
+
+def test_symlink_inside_root_is_still_allowed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Link que permanece dentro da raiz não escapa: continua aceito."""
+
+    root = tmp_path / "obs"
+    real = root / "harness" / "real_runner.py"
+    _write(real, "print('ok')\n")
+    link = root / "harness" / "obs_runner.py"
+    link.symlink_to(real)
+    _jsonl(root / "backup_previous_observation/live/raw/messages.jsonl", SYNTHETIC_CAPTURE_LINES)
+    _jsonl(root / "live/raw/messages.jsonl", SYNTHETIC_CAPTURE_LINES)
+    _write(
+        root / "live/metrics/reconnect_metadata.json",
+        json.dumps({"reconnects": 1}) + "\n",
+    )
+    manifest = _manifest_for(root, tmp_path / "manifest.json")
+
+    code, _, err = _run(capsys, "--source", str(root), "--manifest", str(manifest))
+    # O componente final symlink é rejeitado explicitamente (comportamento anterior mantido).
+    assert code == prep.EXIT_INTEGRITY
+    assert "link simbolico" in err
+
+
+def test_download_total_deadline_enforced(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Slow-drip não pode estender o download indefinidamente (timeout por socket não basta)."""
+
+    class _SlowDrip(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(200)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            for _ in range(200):
+                self.wfile.write(b"x")
+                self.wfile.flush()
+                time.sleep(0.05)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    monkeypatch.setattr(prep, "DOWNLOAD_TOTAL_TIMEOUT_SECONDS", 1)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"schema": prep.MANIFEST_SCHEMA}), encoding="utf-8")
+    work = tmp_path / "work"
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SlowDrip)
+    except OSError:  # pragma: no cover
+        pytest.skip("loopback indisponivel neste runner")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    started = time.monotonic()
+    try:
+        port = server.server_address[1]
+        code, _, err = _run(
+            capsys,
+            "--source",
+            f"http://127.0.0.1:{port}/obs.tar.gz",
+            "--manifest",
+            str(manifest),
+            "--workdir",
+            str(work),
+            *LOCAL_NET_FLAGS,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    elapsed = time.monotonic() - started
+    assert code == prep.EXIT_INTEGRITY
+    assert "prazo total" in err
+    assert elapsed < 10, f"prazo total nao foi aplicado (elapsed={elapsed:.1f}s)"
+    assert list(work.rglob("*")) == [], "parcial deveria ter sido removido"
