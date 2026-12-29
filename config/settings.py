@@ -27,6 +27,10 @@ ORDERBOOK_REST_RETRY_BACKOFF = 2.0  # Fator de backoff exponencial
 ORDERBOOK_REST_JITTER_RANGE = 0.25  # Percentual de jitter (0.25 = 25%)
 ORDERBOOK_SYNC_TIMEOUT_SEC = 1.5   # Timeout para fetch síncrono no fechamento da janela (opção i)
 
+# L2 contínuo (microestrutura): opt-in explícito, default desligado.
+# Capability CONTINUOUS_L2 permanece False até validação live prolongada completa.
+ENABLE_CONTINUOUS_L2 = parse_env_bool("ENABLE_CONTINUOUS_L2", default=False)
+
 # CONFIGURAÇÕES DE WEBSOCKET ORDERBOOK (HABILITADO)
 ORDERBOOK_WS_ENABLED = True  # ✅ Habilitado para WebSocket
 ORDERBOOK_WS_ENDPOINT = "wss://fstream.binance.com/market/ws/{symbol}@depth20@100ms"  # futures; NÃO usar stream.binance.com

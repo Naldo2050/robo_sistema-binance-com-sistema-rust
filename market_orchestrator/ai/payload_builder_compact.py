@@ -703,10 +703,20 @@ def _build_flow(event_data: dict) -> dict:
         buyer_str = abs_data.get("buyer_strength")
         seller_exh = abs_data.get("seller_exhaustion")
         cont_prob = abs_data.get("continuation_probability")
+        q_status = abs_data.get("quality_status")
+        usable_abs = abs_data.get("usable_for_decision", True)
         if buyer_str is not None and seller_exh is not None:
             flow["abs_buy_str"] = round(buyer_str, 1)
             flow["abs_sell_exh"] = round(seller_exh, 1)
-        if cont_prob is not None and cont_prob > 0.1:
+        if q_status:
+            _q_map = {
+                "CALIBRATED": "CAL",
+                "UNCALIBRATED_FALLBACK": "UNCAL",
+                "LEGACY_FLOW_ONLY": "LEG",
+            }
+            flow["abs_q"] = _q_map.get(str(q_status), str(q_status)[:6])
+        # Bloqueia prob. de continuação não calibrada (fallback 10 bps / legado) de parecer confiável
+        if usable_abs is not False and cont_prob is not None and cont_prob > 0.1:
             flow["abs_cont"] = round(cont_prob, 2)
 
     flow_quality = _build_flow_quality(fluxo)
@@ -762,30 +772,104 @@ def _build_orderbook(event_data: dict) -> dict:
         if s_val is not None:
             ob["slip_s"] = round(s_val * 100, 2)
 
-    # Métricas L2 contínuas (somente quando realmente presentes; nunca fabricar 0.0)
-    l2_sync = event_data.get("l2_microstructure") or ob_data.get("l2_microstructure")
+    # Métricas L2 contínuas (somente quando realmente presentes E elegíveis;
+    # nunca fabricar 0.0). Dados experimentais/desabilitados NÃO são expostos à IA:
+    # apenas status explícito de não elegibilidade, segregado e marcado.
+    l2_sync = (
+        event_data.get("l2_microstructure")
+        or ob_data.get("l2_microstructure")
+        or event_data.get("l2_experimental")
+    )
     if isinstance(l2_sync, dict):
+        from orderbook_core.l2_contract import classify_l2_payload
+
+        l2_contract = classify_l2_payload(l2_sync)
+        l2_eligible = l2_contract.get("decision_eligible") is True
+        l2_classification = str(l2_contract.get("classification") or "")
         sync_info = l2_sync.get("l2_sync") if isinstance(l2_sync.get("l2_sync"), dict) else {}
         state = sync_info.get("state") or ("SYNCHRONIZED" if l2_sync.get("is_synchronized") else None)
         if state:
             ob["l2_sync_state"] = state
-        if l2_sync.get("is_synchronized") is True and l2_sync.get("fresh_for_decision", True):
+        if not l2_eligible:
+            unavail = (
+                l2_sync.get("unavailable_reason")
+                or l2_sync.get("eligibility_reason")
+                or sync_info.get("last_error")
+                or l2_contract.get("eligibility_reason")
+                or state
+            )
+            if unavail:
+                ob["l2_unavail"] = str(unavail)
+            ob["l2_eligible"] = False
+            if l2_classification:
+                ob["l2_class"] = l2_classification
+        else:
+            src = l2_sync.get("source")
+            if src:
+                ob["l2_src"] = str(src)
+            ts_ms = l2_sync.get("timestamp_ms")
+            if ts_ms is not None:
+                ob["l2_ts_ms"] = int(ts_ms)
+            age_ms = l2_sync.get("age_ms") if l2_sync.get("age_ms") is not None else sync_info.get("age_ms")
+            if age_ms is not None:
+                ob["l2_age_ms"] = int(age_ms)
+            dv = l2_sync.get("depth_validity")
+            if isinstance(dv, dict):
+                gb = dv.get("guaranteed_bid_levels")
+                ga = dv.get("guaranteed_ask_levels")
+                if gb is not None and ga is not None:
+                    ob["l2_g_lvl"] = [int(gb), int(ga)]
+            ob["l2_eligible"] = True
             mp_val = l2_sync.get("microprice")
             mp_bps = l2_sync.get("microprice_dev_bps")
             if mp_val is not None:
                 ob["microprice"] = round(float(mp_val), 4)
+            elif l2_sync.get("microprice_unavailable_reason"):
+                ob["l2_mp_unavail"] = str(l2_sync["microprice_unavailable_reason"])
             if mp_bps is not None:
                 ob["microprice_dev_bps"] = round(float(mp_bps), 4)
+            static_imb = l2_sync.get("static_book_imbalance")
+            if static_imb is not None and not isinstance(static_imb, bool):
+                ob["static_imb_t10"] = round(float(static_imb), 4)
             ofi_l2 = l2_sync.get("ofi_l2")
             if isinstance(ofi_l2, dict):
-                for depth_key, out_key in (("top_5", "ofi_l2_t5"), ("top_10", "ofi_l2_t10"), ("top_20", "ofi_l2_t20")):
+                used_win: str | None = None
+                degraded_depths: list[str] = []
+                for depth_key, out_key, short_d in (
+                    ("top_5", "ofi_l2_t5", "t5"),
+                    ("top_10", "ofi_l2_t10", "t10"),
+                    ("top_20", "ofi_l2_t20", "t20"),
+                ):
                     node = ofi_l2.get(depth_key)
                     if not isinstance(node, dict):
                         continue
+                    if node.get("is_depth_valid") is False:
+                        degraded_depths.append(short_d)
+                        continue
                     wins = node.get("windows") if isinstance(node.get("windows"), dict) else {}
-                    w5 = wins.get("5s") or node.get("last_delta")
-                    if isinstance(w5, dict) and w5.get("ofi_weighted_normalized") is not None:
+                    w5 = wins.get("5s")
+                    # Sem fallback silencioso de janela temporal para last_delta
+                    if (
+                        isinstance(w5, dict)
+                        and w5.get("is_valid", True) is not False
+                        and w5.get("ofi_weighted_normalized") is not None
+                    ):
                         ob[out_key] = round(float(w5["ofi_weighted_normalized"]), 4)
+                        used_win = "5s"
+                if used_win is not None:
+                    ob["l2_ofi_win"] = used_win
+                if degraded_depths:
+                    ob["l2_depth_deg"] = degraded_depths
+
+    # Liquidity Sweep com status de confirmação (somente se realmente presente)
+    ms_block = (event_data.get("institutional_analytics") or {}).get("market_structure")
+    if isinstance(ms_block, dict):
+        sw_block = ms_block.get("sweep")
+        if isinstance(sw_block, dict):
+            if sw_block.get("type"):
+                ob["sweep_type"] = str(sw_block["type"])
+            if sw_block.get("confirmation_status"):
+                ob["sweep_conf"] = str(sw_block["confirmation_status"])
 
     return ob
 
@@ -1897,6 +1981,20 @@ def _build_market_structure(event_data: dict) -> dict:
                     out["sw_exc"] = round(f, 4)
             except (ValueError, TypeError):
                 pass
+        conf_st = swp.get("confirmation_status")
+        if conf_st:
+            out["sw_conf"] = str(conf_st)
+        ft_val = swp.get("follow_through_confirmed")
+        if ft_val is True:
+            out["sw_ft"] = "CONF"
+        elif ft_val is False:
+            out["sw_ft"] = "FAIL"
+        else:
+            out["sw_ft"] = "PEND"
+        casc = swp.get("cascade_levels_swept")
+        if isinstance(casc, int) and not isinstance(casc, bool) and casc >= 2:
+            # Exposto explicitamente como hipótese de cascata multi-nível (nunca como fato provado)
+            out["sw_casc_hyp"] = True
 
     sh = ms.get("last_swing_high")
     if sh is not None and not isinstance(sh, bool):

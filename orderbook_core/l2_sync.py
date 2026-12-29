@@ -61,6 +61,10 @@ class ParsedDepthEvent:
     event_time_ms: Optional[int]
     transaction_time_ms: Optional[int]
     received_at_ms: int
+    prev_guaranteed_bid: Optional[int] = None
+    prev_guaranteed_ask: Optional[int] = None
+    curr_guaranteed_bid: Optional[int] = None
+    curr_guaranteed_ask: Optional[int] = None
 
 
 @dataclass
@@ -86,6 +90,12 @@ class SyncHealth:
     bid_levels: int
     ask_levels: int
     last_error: Optional[str] = None
+    guaranteed_bid_levels: int = 0
+    guaranteed_ask_levels: int = 0
+    bid_depth_truncated: bool = False
+    ask_depth_truncated: bool = False
+    needs_depth_refresh: bool = False
+    depth_resync_count: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -108,6 +118,12 @@ class SyncHealth:
             "bid_levels": self.bid_levels,
             "ask_levels": self.ask_levels,
             "last_error": self.last_error,
+            "guaranteed_bid_levels": self.guaranteed_bid_levels,
+            "guaranteed_ask_levels": self.guaranteed_ask_levels,
+            "bid_depth_truncated": self.bid_depth_truncated,
+            "ask_depth_truncated": self.ask_depth_truncated,
+            "needs_depth_refresh": self.needs_depth_refresh,
+            "depth_resync_count": self.depth_resync_count,
         }
 
 
@@ -160,6 +176,11 @@ def parse_futures_depth_event(
     # Suporta combined stream wrapper {"stream": "...", "data": {...}}
     data = raw.get("data") if isinstance(raw.get("data"), dict) else raw
     if not isinstance(data, dict):
+        return None
+
+    # Se o campo 'e' estiver presente, deve ser estritamente depthUpdate
+    evt_type = data.get("e")
+    if evt_type is not None and str(evt_type) != "depthUpdate":
         return None
 
     symbol = str(data.get("s") or expected_symbol or "").upper()
@@ -224,6 +245,9 @@ class OrderBookSyncManager:
         require_pu: bool = True,
         max_staleness_ms: int = 5000,
         callback_depth: int = 20,
+        snapshot_limit: Optional[int] = None,
+        target_guaranteed_depth: int = 20,
+        min_depth_resync_cooldown_ms: int = 10_000,
         on_synchronized_update: Optional[BookUpdateCallback] = None,
         on_resync_required: Optional[Callable[[str], None]] = None,
     ) -> None:
@@ -233,11 +257,15 @@ class OrderBookSyncManager:
         self.require_pu = bool(require_pu)
         self.max_staleness_ms = max(100, int(max_staleness_ms))
         self.callback_depth = max(1, int(callback_depth))
+        self.snapshot_limit = int(snapshot_limit) if (snapshot_limit is not None and snapshot_limit > 0) else None
+        self.target_guaranteed_depth = max(1, int(target_guaranteed_depth))
+        self.min_depth_resync_cooldown_ms = max(500, int(min_depth_resync_cooldown_ms))
         self._on_synchronized_update = on_synchronized_update
         self._on_resync_required = on_resync_required
 
         self._lock = threading.RLock()
         self._state: SyncState = SyncState.UNSYNCED
+        self._sync_epoch: int = 0
         self._buffer: Deque[ParsedDepthEvent] = deque(maxlen=self.max_buffer_size)
 
         self._last_snapshot_id: int = 0
@@ -245,17 +273,27 @@ class OrderBookSyncManager:
         self._last_event_time_ms: Optional[int] = None
         self._last_local_update_ms: Optional[int] = None
         self._needs_resync: bool = False
+        self._needs_depth_refresh: bool = False
+        self._last_depth_resync_ms: int = 0
+        self._depth_resync_count: int = 0
+        self._initial_snapshot_min_levels: int = 0
         self._last_error: Optional[str] = None
 
         # Contadores
         self._applied_events: int = 0
         self._dropped_stale_events: int = 0
         self._dropped_invalid_events: int = 0
+        self._dropped_stale_epoch_snapshots: int = 0
         self._gap_count: int = 0
         self._resync_count: int = 0
         self._reconnect_count: int = 0
 
     # --- Propriedades ---
+
+    @property
+    def sync_epoch(self) -> int:
+        with self._lock:
+            return self._sync_epoch
 
     @property
     def state(self) -> SyncState:
@@ -273,14 +311,22 @@ class OrderBookSyncManager:
             return self._needs_resync
 
     @property
+    def needs_depth_refresh(self) -> bool:
+        with self._lock:
+            return self._needs_depth_refresh
+
+    @property
     def can_compute_metrics(self) -> bool:
-        """Retorna True somente se o livro está sincronizado, válido e não obsoleto."""
+        """Retorna True somente se o livro está sincronizado, válido e com Top 1 garantido."""
         with self._lock:
             if self._state != SyncState.SYNCHRONIZED:
                 return False
             if not self.orderbook.is_valid():
                 return False
             if not self.orderbook.bids or not self.orderbook.asks:
+                return False
+            g_bid, g_ask = self.orderbook.get_guaranteed_depth_counts()
+            if g_bid < 1 or g_ask < 1:
                 return False
             return True
 
@@ -293,41 +339,51 @@ class OrderBookSyncManager:
 
     # --- Transições de ciclo de vida ---
 
-    def start_buffering(self) -> None:
-        """Inicia/reinicia o estado de buffer antes de buscar snapshot REST."""
+    def start_buffering(self) -> int:
+        """Inicia/reinicia o estado de buffer antes de buscar snapshot REST.
+
+        Retorna a nova época de sincronização (``sync_epoch``).
+        """
         with self._lock:
+            self._sync_epoch += 1
             self._buffer.clear()
             self._state = SyncState.BUFFERING
             self._needs_resync = False
             self._last_error = None
+            return self._sync_epoch
 
     def on_disconnect(self, reason: str = "disconnected") -> None:
         """Marca perda de conexão e invalida o estado sincronizado imediatamente."""
         with self._lock:
+            self._sync_epoch += 1
             self._state = SyncState.DISCONNECTED
             self._buffer.clear()
             self._needs_resync = True
             self._last_error = reason
             logger.warning("L2Sync [%s] DISCONNECTED: %s", self.symbol, reason)
 
-    def on_reconnect(self) -> None:
+    def on_reconnect(self) -> int:
         """Prepara máquina de estados para nova sincronização após reconexão."""
         with self._lock:
+            self._sync_epoch += 1
             self._reconnect_count += 1
             self._buffer.clear()
             self._state = SyncState.BUFFERING
             self._needs_resync = True
             self._last_error = None
             logger.info(
-                "L2Sync [%s] RECONNECT #%d -> BUFFERING",
+                "L2Sync [%s] RECONNECT #%d -> BUFFERING (epoch=%d)",
                 self.symbol,
                 self._reconnect_count,
+                self._sync_epoch,
             )
+            return self._sync_epoch
 
     def trigger_resync(self, reason: str) -> None:
         """Força transição para RESYNCING e notifica callback se configurado."""
         cb: Optional[Callable[[str], None]] = None
         with self._lock:
+            self._sync_epoch += 1
             self._state = SyncState.RESYNCING
             self._buffer.clear()
             self._needs_resync = True
@@ -335,9 +391,10 @@ class OrderBookSyncManager:
             self._last_error = reason
             cb = self._on_resync_required
             logger.warning(
-                "L2Sync [%s] RESYNCING (#%d): %s",
+                "L2Sync [%s] RESYNCING (#%d, epoch=%d): %s",
                 self.symbol,
                 self._resync_count,
+                self._sync_epoch,
                 reason,
             )
         if cb is not None:
@@ -348,12 +405,29 @@ class OrderBookSyncManager:
 
     # --- Ingestão de Snapshot REST ---
 
-    def apply_snapshot(self, snapshot: Dict[str, Any]) -> bool:
+    def apply_snapshot(
+        self,
+        snapshot: Dict[str, Any],
+        *,
+        expected_epoch: Optional[int] = None,
+        snapshot_limit: Optional[int] = None,
+    ) -> bool:
         """Aplica snapshot REST (`/fapi/v1/depth`) e tenta reconciliar eventos bufferizados.
 
-        Retorna True se conseguiu transitar para SYNCHRONIZED, ou False se o
-        snapshot for inválido ou incompatível com os eventos bufferizados.
+        Se ``expected_epoch`` for informado e não corresponder à época corrente,
+        o snapshot é descartado com segurança (resposta atrasada de sessão anterior).
         """
+        if expected_epoch is not None:
+            with self._lock:
+                if expected_epoch != self._sync_epoch:
+                    self._dropped_stale_epoch_snapshots += 1
+                    logger.debug(
+                        "L2Sync [%s] snapshot descartado (epoch=%d != current=%d)",
+                        self.symbol,
+                        expected_epoch,
+                        self._sync_epoch,
+                    )
+                    return False
         if not isinstance(snapshot, dict):
             self.trigger_resync("invalid_snapshot_type")
             return False
@@ -398,6 +472,15 @@ class OrderBookSyncManager:
                 is_snapshot=True,
             )
             self.orderbook.update(update)
+            eff_limit = snapshot_limit if snapshot_limit is not None else self.snapshot_limit
+            self.orderbook.apply_snapshot_bounds(
+                len(bids),
+                len(asks),
+                snapshot_limit=eff_limit,
+            )
+            g_b0, g_a0 = self.orderbook.get_guaranteed_depth_counts()
+            self._initial_snapshot_min_levels = min(g_b0, g_a0)
+            self._needs_depth_refresh = False
 
             self._last_snapshot_id = last_update_id
             self._last_u = last_update_id
@@ -595,6 +678,7 @@ class OrderBookSyncManager:
         ]
     ]:
         """Aplica delta ao OrderBook sob lock e valida integridade resultante."""
+        prev_g_bid, prev_g_ask = self.orderbook.get_guaranteed_depth_counts()
         prev_bids, prev_asks = self.orderbook.get_top_levels(self.callback_depth)
         new_bids_all, new_asks_all = self.orderbook.apply_validated_delta(
             bids_delta=event.bids,
@@ -609,11 +693,32 @@ class OrderBookSyncManager:
             )
             return None
 
+        curr_g_bid, curr_g_ask = self.orderbook.get_guaranteed_depth_counts()
+        event.prev_guaranteed_bid = prev_g_bid
+        event.prev_guaranteed_ask = prev_g_ask
+        event.curr_guaranteed_bid = curr_g_bid
+        event.curr_guaranteed_ask = curr_g_ask
+
         self._last_u = event.final_update_id
         self._last_local_update_ms = event.received_at_ms
         if event.event_time_ms is not None:
             self._last_event_time_ms = event.event_time_ms
         self._applied_events += 1
+
+        # Avalia necessidade de refresh de snapshot por erosão da profundidade garantida
+        # Anti-loop: só sinaliza refresh se o snapshot anterior tinha mais níveis do que restam agora
+        # E o cooldown mínimo entre refreshes por profundidade já expirou.
+        curr_min_g = min(curr_g_bid, curr_g_ask)
+        recoverable_cap = max(
+            self._initial_snapshot_min_levels,
+            self.snapshot_limit or 0,
+        )
+        effective_target = min(self.target_guaranteed_depth, recoverable_cap) if recoverable_cap > 0 else 0
+        if curr_min_g < effective_target:
+            if (event.received_at_ms - self._last_depth_resync_ms) >= self.min_depth_resync_cooldown_ms:
+                self._needs_depth_refresh = True
+        else:
+            self._needs_depth_refresh = False
 
         return (
             prev_bids,
@@ -622,6 +727,13 @@ class OrderBookSyncManager:
             new_asks_all[: self.callback_depth],
             event,
         )
+
+    def mark_depth_refresh_started(self, now_ms: Optional[int] = None) -> None:
+        """Registra início de um refresh de snapshot motivado por erosão de profundidade."""
+        with self._lock:
+            self._last_depth_resync_ms = int(now_ms) if now_ms is not None else int(time.time() * 1000)
+            self._depth_resync_count += 1
+            self._needs_depth_refresh = False
 
     # --- Saúde / Diagnóstico ---
 
@@ -634,6 +746,7 @@ class OrderBookSyncManager:
                 else None
             )
             is_valid = self.orderbook.is_valid()
+            g_bid, g_ask = self.orderbook.get_guaranteed_depth_counts()
             return SyncHealth(
                 state=self._state.value,
                 symbol=self.symbol,
@@ -653,5 +766,18 @@ class OrderBookSyncManager:
                 reconnect_count=self._reconnect_count,
                 bid_levels=len(self.orderbook.bids),
                 ask_levels=len(self.orderbook.asks),
-                last_error=self._last_error,
+                last_error=self.last_error_for_health_locked(g_bid, g_ask),
+                guaranteed_bid_levels=g_bid,
+                guaranteed_ask_levels=g_ask,
+                bid_depth_truncated=bool(getattr(self.orderbook, "_bid_depth_truncated", False)),
+                ask_depth_truncated=bool(getattr(self.orderbook, "_ask_depth_truncated", False)),
+                needs_depth_refresh=self._needs_depth_refresh,
+                depth_resync_count=self._depth_resync_count,
             )
+
+    def last_error_for_health_locked(self, g_bid: int, g_ask: int) -> Optional[str]:
+        if self._last_error:
+            return self._last_error
+        if self._state == SyncState.SYNCHRONIZED and (g_bid < 1 or g_ask < 1):
+            return f"top1_guaranteed_depth_exhausted:bid={g_bid},ask={g_ask}"
+        return None

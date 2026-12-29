@@ -1,4 +1,36 @@
-"""Testes de integração herméticos dos Replays A e B1/B2 (Fase 8: T18)."""
+"""Testes de integração herméticos dos Replays A e B1/B2 (Fase 8: T18).
+
+Artefatos externos (não versionados):
+- harness ``obs_runner.py``;
+- captura A (live sem reconexão) em
+  ``backup_previous_observation/live/raw/messages.jsonl``;
+- captura B (live com reconexão) em ``live/raw/messages.jsonl``;
+- metadados da reconexão B em ``live/metrics/reconnect_metadata.json``.
+
+Resolução de caminhos (sem caminho absoluto de ambiente no código):
+- ``CONTINUITY_OBS_ROOT``: raiz da observação (default:
+  ``<tempdir>/opencode/obs_reconnect_20261212``);
+- overrides individuais: ``CONTINUITY_REPLAY_HARNESS``,
+  ``CONTINUITY_REPLAY_CAPTURE_A``, ``CONTINUITY_REPLAY_CAPTURE_B``,
+  ``CONTINUITY_REPLAY_META_B``.
+
+Como obter os artefatos com o harness (somente leitura, rede pública):
+- Captura A (sem injeção de reconexão)::
+    python <obs_runner.py> --mode live --repo . --run-dir <root>/backup_previous_observation \
+      --duration-seconds 900 --stable-seconds 240 --post-reconnect-seconds 420 --git-sha <HEAD>
+- Captura B + metadados (com injeção de reconexão)::
+    python <obs_runner.py> --mode live --repo . --run-dir <root> \
+      --duration-seconds 900 --stable-seconds 240 --post-reconnect-seconds 420 \
+      --inject-reconnect --git-sha <HEAD>
+  O harness grava ``live/raw/messages.jsonl`` e
+  ``live/metrics/reconnect_metadata.json``.
+
+As asserções abaixo são ancoradas na captura histórica de 2026-12-12 (números
+de janelas, IDs e lacuna exatos). Se os artefatos originais não estiverem
+disponíveis, os testes são explicitamente marcados como BLOQUEADOS (skip);
+uma nova captura live não substitui silenciosamente a fixture sem recalibrar
+as expectativas.
+"""
 
 from __future__ import annotations
 
@@ -6,6 +38,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -18,19 +51,54 @@ from paper_trading.scorecard import scorecard
 from scripts.continuity.compare_replays import compare_projections
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-HARNESS_PATH = Path(
-    r"C:\Users\Micro\AppData\Local\Temp\opencode\obs_reconnect_20261212\harness\obs_runner.py"
-)
-CAPTURE_A_PATH = Path(
-    r"C:\Users\Micro\AppData\Local\Temp\opencode\obs_reconnect_20261212\backup_previous_observation\live\raw\messages.jsonl"
-)
-CAPTURE_B_PATH = Path(
-    r"C:\Users\Micro\AppData\Local\Temp\opencode\obs_reconnect_20261212\live\raw\messages.jsonl"
-)
-META_B_PATH = Path(
-    r"C:\Users\Micro\AppData\Local\Temp\opencode\obs_reconnect_20261212\live\metrics\reconnect_metadata.json"
-)
 BASELINE_SHA = "b57e0b76e42ef73225da2905e9e74bbde091ca90"
+
+
+def _obs_root() -> Path:
+    raw = os.environ.get("CONTINUITY_OBS_ROOT", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path(tempfile.gettempdir()) / "opencode" / "obs_reconnect_20261212"
+
+
+def _artifact(env_var: str, relative_path: str) -> Path:
+    raw = os.environ.get(env_var, "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return _obs_root() / relative_path
+
+
+def _harness_path() -> Path:
+    return _artifact("CONTINUITY_REPLAY_HARNESS", "harness/obs_runner.py")
+
+
+def _capture_a_path() -> Path:
+    return _artifact(
+        "CONTINUITY_REPLAY_CAPTURE_A",
+        "backup_previous_observation/live/raw/messages.jsonl",
+    )
+
+
+def _capture_b_path() -> Path:
+    return _artifact("CONTINUITY_REPLAY_CAPTURE_B", "live/raw/messages.jsonl")
+
+
+def _meta_b_path() -> Path:
+    return _artifact(
+        "CONTINUITY_REPLAY_META_B",
+        "live/metrics/reconnect_metadata.json",
+    )
+
+
+def _require_artifact(
+    path: Path, *, label: str, env_var: str, how_to: str
+) -> None:
+    if not path.is_file():
+        pytest.skip(
+            f"BLOQUEADO: {label} ausente em {path}. Defina {env_var} "
+            f"(ou CONTINUITY_OBS_ROOT) apontando para o artefato original. "
+            f"Procedimento: {how_to}"
+        )
 
 
 def _replay_env() -> Dict[str, str]:
@@ -66,6 +134,7 @@ def _replay_env() -> Dict[str, str]:
 
 def _run_harness(
     *,
+    harness_path: Path,
     run_dir: Path,
     raw_path: Path,
     meta_path: Path | None,
@@ -77,7 +146,7 @@ def _run_harness(
     proj_path = run_dir / "metrics" / "replay_projection.json"
     cmd: List[str] = [
         sys.executable,
-        str(HARNESS_PATH),
+        str(harness_path),
         "--mode",
         "replay",
         "--repo",
@@ -128,12 +197,30 @@ def _run_harness(
 @pytest.mark.integration
 @pytest.mark.timeout(180)
 def test_t18_replay_a_no_reconnect_regression_free(tmp_path: Path) -> None:
-    assert HARNESS_PATH.is_file()
-    assert CAPTURE_A_PATH.is_file()
+    harness_path = _harness_path()
+    capture_a_path = _capture_a_path()
+    _require_artifact(
+        harness_path,
+        label="harness obs_runner.py",
+        env_var="CONTINUITY_REPLAY_HARNESS",
+        how_to="copie/aponte o obs_runner.py arquivado da observação de 2026-12-12.",
+    )
+    _require_artifact(
+        capture_a_path,
+        label="captura A (live sem reconexão)",
+        env_var="CONTINUITY_REPLAY_CAPTURE_A",
+        how_to=(
+            "gere com `obs_runner.py --mode live --repo <repo> "
+            "--run-dir <root>/backup_previous_observation --stable-seconds 240 "
+            "--post-reconnect-seconds 420` (sem --inject-reconnect) ou forneça "
+            "a captura histórica arquivada; as asserções exigem a fixture original."
+        ),
+    )
 
     run_a = _run_harness(
+        harness_path=harness_path,
         run_dir=tmp_path / "A",
-        raw_path=CAPTURE_A_PATH,
+        raw_path=capture_a_path,
         meta_path=None,
         replay_speed=1.0,
         queue_capacity=4,
@@ -167,23 +254,50 @@ def test_t18_replay_a_no_reconnect_regression_free(tmp_path: Path) -> None:
 @pytest.mark.integration
 @pytest.mark.timeout(240)
 def test_t18_replay_b1_vs_b2_deterministic_end_to_end(tmp_path: Path) -> None:
-    assert HARNESS_PATH.is_file()
-    assert CAPTURE_B_PATH.is_file()
-    assert META_B_PATH.is_file()
+    harness_path = _harness_path()
+    capture_b_path = _capture_b_path()
+    meta_b_path = _meta_b_path()
+    _require_artifact(
+        harness_path,
+        label="harness obs_runner.py",
+        env_var="CONTINUITY_REPLAY_HARNESS",
+        how_to="copie/aponte o obs_runner.py arquivado da observação de 2026-12-12.",
+    )
+    _require_artifact(
+        capture_b_path,
+        label="captura B (live com reconexão)",
+        env_var="CONTINUITY_REPLAY_CAPTURE_B",
+        how_to=(
+            "gere com `obs_runner.py --mode live --repo <repo> --run-dir <root> "
+            "--stable-seconds 240 --post-reconnect-seconds 420 --inject-reconnect` "
+            "ou forneça a captura histórica arquivada; as asserções exigem a fixture original."
+        ),
+    )
+    _require_artifact(
+        meta_b_path,
+        label="metadados de reconexão B",
+        env_var="CONTINUITY_REPLAY_META_B",
+        how_to=(
+            "o modo live do obs_runner.py grava "
+            "<root>/live/metrics/reconnect_metadata.json na mesma execução da captura B."
+        ),
+    )
 
     run_b1 = _run_harness(
+        harness_path=harness_path,
         run_dir=tmp_path / "B1",
-        raw_path=CAPTURE_B_PATH,
-        meta_path=META_B_PATH,
+        raw_path=capture_b_path,
+        meta_path=meta_b_path,
         replay_speed=1.0,
         queue_capacity=4,
         queue_blocking=False,
         worker_delay_ms=0,
     )
     run_b2 = _run_harness(
+        harness_path=harness_path,
         run_dir=tmp_path / "B2",
-        raw_path=CAPTURE_B_PATH,
-        meta_path=META_B_PATH,
+        raw_path=capture_b_path,
+        meta_path=meta_b_path,
         replay_speed=4.0,
         queue_capacity=1,
         queue_blocking=True,

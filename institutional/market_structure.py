@@ -240,6 +240,13 @@ class MarketStructureDetector:
         last_ts = -1
         is_monotonic = True
 
+        try:
+            from orderbook_core.l2_contract import continuous_l2_capability_enabled
+
+            _l2_capability_ok = continuous_l2_capability_enabled()
+        except Exception:
+            _l2_capability_ok = False
+
         for c in candles:
             if isinstance(c, dict):
                 ts = int(c.get("open_time") or c.get("timestamp") or c.get("t", 0))
@@ -254,7 +261,12 @@ class MarketStructureDetector:
                 cvd_d = _opt_float(c, "cvd_delta", "delta")
                 if cvd_d is None and bvol is not None and svol is not None:
                     cvd_d = bvol - svol
-                ofi_n = _opt_float(c, "ofi_normalized", "l2_ofi_normalized")
+                # Evidência L2/OFI só existe com marcador explícito de elegibilidade
+                # decisória E capability CONTINUOUS_L2=True (fail-closed).
+                if _l2_capability_ok and c.get("l2_decision_eligible") is True:
+                    ofi_n = _opt_float(c, "ofi_normalized", "l2_ofi_normalized")
+                else:
+                    ofi_n = None
             elif isinstance(c, (list, tuple)) and len(c) >= 5:
                 ts = int(c[0])
                 h = float(c[2])
@@ -403,13 +415,28 @@ class MarketStructureDetector:
                     reasons.append("strong_wick_rejection")
 
                 flow_score = 0
+                # Baseline causal: apenas candles já fechados anteriores ao atual
+                prior_vols = [v for v in volumes[max(0, curr_idx - 20):curr_idx] if v is not None and v > 0]
+                if prior_vols and curr_vol is not None and curr_vol > 0:
+                    avg_prior_vol = sum(prior_vols) / len(prior_vols)
+                    if curr_vol >= avg_prior_vol * 1.2:
+                        reasons.append("elevated_volume_vs_baseline")
+                        flow_score += 1
+                elif curr_vol is not None and curr_vol > 0 and not prior_vols:
+                    reasons.append("no_volume_baseline")
+
                 if curr_bvol is not None and curr_svol is not None:
-                    if sweep_type == SweepType.BUY_SIDE and curr_bvol > 0:
-                        reasons.append("buy_side_aggression_present")
-                        flow_score += 1
-                    elif sweep_type == SweepType.SELL_SIDE and curr_svol > 0:
-                        reasons.append("sell_side_aggression_present")
-                        flow_score += 1
+                    tot_aggr = curr_bvol + curr_svol
+                    if tot_aggr > 0:
+                        buy_share = curr_bvol / tot_aggr
+                        sell_share = curr_svol / tot_aggr
+                        # Dominância direcional significativa (não basta > 0)
+                        if sweep_type == SweepType.BUY_SIDE and buy_share >= 0.55:
+                            reasons.append("buy_side_aggression_dominant")
+                            flow_score += 1
+                        elif sweep_type == SweepType.SELL_SIDE and sell_share >= 0.55:
+                            reasons.append("sell_side_aggression_dominant")
+                            flow_score += 1
 
                 if curr_cvd is not None:
                     # Após varrer topo, rejeição com CVD negativo/fraco confirma absorção/venda

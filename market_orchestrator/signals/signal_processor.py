@@ -98,6 +98,23 @@ def process_signals(
             "multi_tf": macro_context.get("mtf_trends", {}),
             "data_context": "real_time",
         })
+        _macro_l2 = macro_context.get("l2_microstructure")
+        if isinstance(_macro_l2, dict):
+            from orderbook_core.l2_contract import (
+                annotate_l2_payload,
+                is_l2_decision_eligible,
+                segregate_l2_diagnostic,
+            )
+
+            _macro_l2_ann = annotate_l2_payload(_macro_l2) or dict(_macro_l2)
+            if is_l2_decision_eligible(_macro_l2_ann):
+                trigger_signal["l2_microstructure"] = _macro_l2_ann
+                trigger_signal["l2_decision_eligible"] = True
+            else:
+                trigger_signal["l2_decision_eligible"] = False
+                _seg_l2 = segregate_l2_diagnostic(_macro_l2_ann)
+                if isinstance(_seg_l2, dict):
+                    trigger_signal["l2_experimental"] = _seg_l2
 
         if not signals:
             signals.append(trigger_signal)
@@ -341,7 +358,27 @@ def process_signals(
     bot._check_zone_touches(enriched, signals)
     # Captura volumes anteriores antes de _update_histories inserir a janela atual.
     prior_volume_history = list(bot.volume_history)
-    bot._update_histories(enriched, ml_payload)
+    try:
+        from orderbook_core.l2_contract import is_l2_decision_eligible
+        from orderbook_core.l2_runtime import extract_validated_l2_ofi
+
+        _hist_l2 = macro_context.get("l2_microstructure")
+        _hist_l2_eligible = is_l2_decision_eligible(_hist_l2)
+        _hist_ofi = (
+            extract_validated_l2_ofi(_hist_l2, depth=10, window="5s")
+            if _hist_l2_eligible
+            else None
+        )
+        bot._update_histories(
+            enriched,
+            ml_payload,
+            buy_volume=total_buy_volume,
+            sell_volume=total_sell_volume,
+            ofi_normalized=_hist_ofi,
+            l2_decision_eligible=bool(_hist_l2_eligible and _hist_ofi is not None),
+        )
+    except TypeError:
+        bot._update_histories(enriched, ml_payload)
     bot._log_ml_features(ml_payload)
     # Alertas acionáveis só para janelas elegíveis; warmup/parcial/unknown
     # continuam auditáveis via signal_audit, mas nunca geram alerta/paper.

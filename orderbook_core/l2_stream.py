@@ -109,13 +109,47 @@ class BinanceFuturesL2Stream:
             return None
 
     async def _resync_once(self, session: aiohttp.ClientSession) -> bool:
-        """Executa tentativa única de resincronização com snapshot REST."""
+        """Executa tentativa única de resincronização com snapshot REST e época."""
         if self.sync_manager.state not in (SyncState.BUFFERING, SyncState.RESYNCING):
             self.sync_manager.start_buffering()
+        epoch = self.sync_manager.sync_epoch
         snapshot = await self.fetch_snapshot(session)
         if snapshot is None:
             return False
-        return self.sync_manager.apply_snapshot(snapshot)
+        return self.sync_manager.apply_snapshot(
+            snapshot,
+            expected_epoch=epoch,
+            snapshot_limit=self.snapshot_limit,
+        )
+
+    async def _resync_with_backoff(
+        self,
+        session: aiohttp.ClientSession,
+        *,
+        initial_delay: float = 0.5,
+        max_delay: float = 15.0,
+        max_attempts: int = 10,
+    ) -> bool:
+        """Tenta resincronizar com backoff exponencial sem depender de nova desconexão."""
+        delay = max(0.05, float(initial_delay))
+        for attempt in range(1, max(1, int(max_attempts)) + 1):
+            if self._should_stop:
+                return False
+            ok = await self._resync_once(session)
+            if ok:
+                return True
+            if self._should_stop:
+                return False
+            logger.warning(
+                "L2Stream [%s] resync falhou (%d/%d); retry em %.2fs",
+                self.symbol,
+                attempt,
+                max_attempts,
+                delay,
+            )
+            await asyncio.sleep(delay)
+            delay = min(max_delay, delay * 1.5)
+        return False
 
     async def run(self, session: Optional[aiohttp.ClientSession] = None) -> None:
         """Loop principal contínuo com reconexão e resync automático."""
@@ -145,8 +179,8 @@ class BinanceFuturesL2Stream:
                         delay = self.reconnect_initial_delay
                         logger.info("L2Stream [%s] conectado: %s", self.symbol, self.stream_url)
 
-                        # Dispara resync em paralelo após abrir o stream para bufferizar deltas
-                        resync_task = asyncio.create_task(self._resync_once(active_session))
+                        # Dispara resync com backoff em paralelo após abrir o stream para bufferizar deltas
+                        resync_task = asyncio.create_task(self._resync_with_backoff(active_session))
 
                         async for msg in ws:
                             if self._should_stop:
@@ -162,9 +196,15 @@ class BinanceFuturesL2Stream:
                             elif msg.type in (aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSED):
                                 break
 
-                            if self._resync_event.is_set() and resync_task.done():
+                            if (
+                                self._resync_event.is_set()
+                                or self.sync_manager.needs_resync
+                                or self.sync_manager.needs_depth_refresh
+                            ) and resync_task.done():
                                 self._resync_event.clear()
-                                resync_task = asyncio.create_task(self._resync_once(active_session))
+                                if self.sync_manager.needs_depth_refresh and not self.sync_manager.needs_resync:
+                                    self.sync_manager.mark_depth_refresh_started()
+                                resync_task = asyncio.create_task(self._resync_with_backoff(active_session))
 
                         if not resync_task.done():
                             resync_task.cancel()

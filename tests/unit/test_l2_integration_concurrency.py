@@ -6,6 +6,7 @@ import time
 import pytest
 
 from orderbook_core.l2_runtime import L2MicrostructureService
+from market_orchestrator import capabilities as cap
 from market_orchestrator.ai.payload_builder_compact import build_compact_payload
 
 
@@ -32,7 +33,7 @@ def _delta(U: int, u: int, pu: int, e_ms: int, bids=None, asks=None):
     }
 
 
-def test_full_l2_to_compact_payload_and_unsynced_absence():
+def test_full_l2_to_compact_payload_and_unsynced_absence(monkeypatch):
     svc = L2MicrostructureService("BTCUSDT", ofi_depths=(5, 10, 20), ofi_windows_sec=(1.0, 5.0))
     now_ms = int(time.time() * 1000)
 
@@ -42,11 +43,13 @@ def test_full_l2_to_compact_payload_and_unsynced_absence():
     assert p_unsync["microprice"] is None
     assert p_unsync["microprice_dev_bps"] is None
     assert p_unsync["ofi_l2"] is None
+    assert p_unsync["decision_eligible"] is False
 
     # Sincroniza
     assert svc.apply_snapshot(_snap(1000)) is True
     assert svc.on_depth_update(_delta(999, 1002, 998, now_ms, bids=[["50000.0", "5.0"]], asks=[["50001.0", "1.0"]]), received_at_ms=now_ms) is True
 
+    # Capability CONTÍNUA default False: dados frescos são EXPERIMENTAIS e não elegíveis.
     l2_payload = svc.get_metrics_payload(now_ms=now_ms + 50)
     assert l2_payload["is_synchronized"] is True
     assert l2_payload["fresh_for_decision"] is True
@@ -56,8 +59,11 @@ def test_full_l2_to_compact_payload_and_unsynced_absence():
     assert "top_5" in l2_payload["ofi_l2"]
     assert "top_10" in l2_payload["ofi_l2"]
     assert "top_20" in l2_payload["ofi_l2"]
+    assert l2_payload["decision_eligible"] is False
+    assert l2_payload["classification"] == "EXPERIMENTAL_NON_ELIGIBLE"
+    assert l2_payload["eligibility_reason"] == "CAPABILITY_CONTINUOUS_L2_FALSE"
+    assert cap.CONTINUOUS_L2 is False
 
-    # Alimenta payload compacto da IA
     base_event = {
         "symbol": "BTCUSDT",
         "tipo_evento": "ANALYSIS_TRIGGER",
@@ -75,23 +81,47 @@ def test_full_l2_to_compact_payload_and_unsynced_absence():
         "ml_features": {},
         "multi_tf": {},
     }
+
+    # IA: sem capability não recebe microprice/OFI experimentais; só status explícito.
     compact = build_compact_payload(base_event)
     ob_sec = compact["ob"]
     assert ob_sec["l2_sync_state"] == "SYNCHRONIZED"
-    assert ob_sec["microprice"] == pytest.approx(l2_payload["microprice"], abs=1e-3)
-    assert ob_sec["microprice_dev_bps"] == pytest.approx(l2_payload["microprice_dev_bps"], abs=1e-3)
-    assert "ofi_l2_t5" in ob_sec
-    assert "ofi_l2_t10" in ob_sec
-    assert "ofi_l2_t20" in ob_sec
+    assert ob_sec["l2_eligible"] is False
+    assert ob_sec["l2_class"] == "EXPERIMENTAL_NON_ELIGIBLE"
+    assert ob_sec["l2_unavail"] == "CAPABILITY_CONTINUOUS_L2_FALSE"
+    assert "microprice" not in ob_sec
+    assert "microprice_dev_bps" not in ob_sec
+    assert "ofi_l2_t5" not in ob_sec
+    assert "ofi_l2_t10" not in ob_sec
+    assert "ofi_l2_t20" not in ob_sec
+
+    # Caminho elegível (capability True em teste): métricas L2 entram no payload.
+    monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
+    l2_payload_eligible = svc.get_metrics_payload(now_ms=now_ms + 50)
+    assert l2_payload_eligible["decision_eligible"] is True
+    assert l2_payload_eligible["classification"] == "DECISION_ELIGIBLE"
+    base_event["l2_microstructure"] = l2_payload_eligible
+    compact_eligible = build_compact_payload(base_event)
+    ob_elig = compact_eligible["ob"]
+    assert ob_elig["l2_eligible"] is True
+    assert ob_elig["l2_sync_state"] == "SYNCHRONIZED"
+    assert ob_elig["microprice"] == pytest.approx(l2_payload_eligible["microprice"], abs=1e-3)
+    assert ob_elig["microprice_dev_bps"] == pytest.approx(l2_payload_eligible["microprice_dev_bps"], abs=1e-3)
+    assert "ofi_l2_t5" in ob_elig
+    assert "ofi_l2_t10" in ob_elig
+    assert "ofi_l2_t20" in ob_elig
 
     # Após gap, payload compacto NÃO expõe microprice nem OFI antigos
     svc.on_depth_update(_delta(1010, 1012, 1009, now_ms + 100), received_at_ms=now_ms + 100)
     stale_l2 = svc.get_metrics_payload(now_ms=now_ms + 100)
     assert stale_l2["is_synchronized"] is False
     assert stale_l2["microprice"] is None
+    assert stale_l2["decision_eligible"] is False
     base_event["l2_microstructure"] = stale_l2
     compact_after_gap = build_compact_payload(base_event)
     assert compact_after_gap["ob"]["l2_sync_state"] == "RESYNCING"
+    assert compact_after_gap["ob"]["l2_eligible"] is False
+    assert compact_after_gap["ob"]["l2_unavail"] == "L2_STATE_RESYNCING"
     assert "microprice" not in compact_after_gap["ob"]
     assert "ofi_l2_t10" not in compact_after_gap["ob"]
 

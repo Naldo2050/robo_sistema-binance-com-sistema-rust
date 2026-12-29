@@ -31,9 +31,9 @@ from .constants import (
     ABSORPTION_INTENSITY_THRESHOLD,
     ABSORPTION_IMBALANCE_THRESHOLD,
 )
-from .effort_response import compute_effort_response
 from .validation import validate_ohlc, guard_absorcao
 from .utils import lazy_log, decimal_round, clamp
+from orderbook_core.l2_contract import continuous_l2_capability_enabled
 
 
 # ==============================================================================
@@ -298,6 +298,11 @@ class AbsorptionAnalysis:
     l2_defense_score: Optional[float] = None
     persistence_windows: int = 1
     insufficient_evidence: bool = False
+    reference_range_calibrated: bool = False
+    quality_status: str = "LEGACY_FLOW_ONLY"  # CALIBRATED | UNCALIBRATED_FALLBACK | LEGACY_FLOW_ONLY
+    usable_for_decision: bool = False
+    l2_evidence_used: bool = False
+    l2_evidence_status: str = "NOT_PROVIDED"
     
     def to_dict(self) -> Dict[str, Any]:
         """Converte para dicionário."""
@@ -321,6 +326,11 @@ class AbsorptionAnalysis:
             'l2_defense_score': self.l2_defense_score,
             'persistence_windows': self.persistence_windows,
             'insufficient_evidence': self.insufficient_evidence,
+            'reference_range_calibrated': self.reference_range_calibrated,
+            'quality_status': self.quality_status,
+            'usable_for_decision': self.usable_for_decision,
+            'l2_evidence_used': self.l2_evidence_used,
+            'l2_evidence_status': self.l2_evidence_status,
         }
 
 
@@ -351,13 +361,19 @@ class AbsorptionAnalyzer:
         price_range_bps: Optional[float] = None,
         reference_range_bps: Optional[float] = None,
         l2_ofi_normalized: Optional[float] = None,
+        l2_decision_eligible: bool = False,
         effort_response_metrics: Optional[Dict[str, Any]] = None,
         consecutive_windows: int = 1,
         min_effort_threshold: float = 0.15,
     ) -> Optional[AbsorptionAnalysis]:
         """
         Analisa absorção a partir de métricas de flow e resposta de preço.
-        
+
+        A evidência L2/OFI só é aplicada quando ``l2_decision_eligible=True``
+        E a capability ``CONTINUOUS_L2`` está ativa. Sem esse gate explícito o
+        valor escalar é ignorado (fail-closed), preservando o resultado legado
+        baseado apenas em fluxo/preço.
+
         Returns:
             AbsorptionAnalysis ou None se dados insuficientes
         """
@@ -391,12 +407,38 @@ class AbsorptionAnalyzer:
             price_response_ratio: Optional[float] = None
             event_type = "NEUTRAL"
             insufficient_evidence = False
+            ref_calibrated = False
+
+            l2_evidence_used = False
+            l2_evidence_status = "NOT_PROVIDED"
+            l2_value: Optional[float] = None
+            if l2_ofi_normalized is not None:
+                if l2_decision_eligible is not True or not continuous_l2_capability_enabled():
+                    l2_evidence_status = "IGNORED_NOT_ELIGIBLE"
+                else:
+                    try:
+                        if isinstance(l2_ofi_normalized, bool):
+                            raise TypeError("bool_not_valid_l2_ofi")
+                        parsed_l2 = float(l2_ofi_normalized)
+                        l2_value = parsed_l2 if math.isfinite(parsed_l2) else None
+                    except (TypeError, ValueError):
+                        l2_value = None
+                    l2_evidence_status = (
+                        "IGNORED_NOT_APPLIED" if l2_value is not None else "IGNORED_INVALID_VALUE"
+                    )
 
             if disp_bps is not None and math.isfinite(float(disp_bps)):
                 # --- Caminho v2: verdadeiro Effort vs. Response ---
                 index_method = "effort_response_v2"
                 disp = float(disp_bps)
-                ref_bps = max(float(reference_range_bps) if reference_range_bps else 10.0, 1.0)
+                if reference_range_bps is not None and math.isfinite(float(reference_range_bps)) and float(reference_range_bps) > 0:
+                    ref_bps = max(float(reference_range_bps), 1.0)
+                    ref_calibrated = True
+                    quality_status = "CALIBRATED"
+                else:
+                    ref_bps = 10.0  # fallback não calibrado — explicitamente bloqueado para decisões (usable_for_decision=False)
+                    ref_calibrated = False
+                    quality_status = "UNCALIBRATED_FALLBACK"
 
                 # Movimento alinhado com a agressão reduz absorção; movimento contrário reforça rejeição
                 aggression_sign = 1.0 if delta_v > 0 else (-1.0 if delta_v < 0 else 0.0)
@@ -410,13 +452,15 @@ class AbsorptionAnalyzer:
                     price_response_ratio = 0.0
                     containment = 1.0
 
-                # Evidência L2 opcional: defesa do lado passivo
+                # Evidência L2 opcional: SOMENTE com contrato decisório explícito
                 l2_adj = 0.0
-                if l2_ofi_normalized is not None and math.isfinite(float(l2_ofi_normalized)) and aggression_sign != 0.0:
-                    ofi_n = max(-1.0, min(1.0, float(l2_ofi_normalized)))
-                    # Se agressão é compra (+1) e OFI L2 está negativo (-), lado vendedor está defendendo/repondo ask
+                if l2_value is not None and aggression_sign != 0.0:
+                    ofi_n = max(-1.0, min(1.0, l2_value))
+                    # Agressão compra (+1) + OFI L2 negativo (-): vendedor defende/recompõe ask
                     l2_defense = clamp(-aggression_sign * ofi_n, -1.0, 1.0)
                     l2_adj = 0.15 * l2_defense
+                    l2_evidence_used = True
+                    l2_evidence_status = "USED"
 
                 # Bônus suave de persistência (máx +20%)
                 persist_factor = 1.0 + min(0.20, 0.07 * (persist_n - 1))
@@ -451,6 +495,7 @@ class AbsorptionAnalyzer:
                 # --- Fallback legado quando preço/OHLC não foi informado ---
                 # Mantém compatibilidade com chamadores antigos e testes de contrato
                 index_method = "legacy_flow_only"
+                quality_status = "LEGACY_FLOW_ONLY"
                 rel_delta = effort_score
                 abs_flow = min(1.0, abs(imb_v))
                 absorption_index = decimal_round(rel_delta * abs_flow, decimals=4)
@@ -495,6 +540,12 @@ class AbsorptionAnalyzer:
             else:
                 continuation_probability = decimal_round(absorption_index * 0.9, decimals=2)
             
+            usable_for_decision = bool(
+                index_method == "effort_response_v2"
+                and ref_calibrated
+                and not insufficient_evidence
+            )
+
             return AbsorptionAnalysis(
                 index=absorption_index,
                 classification=classification,
@@ -515,6 +566,11 @@ class AbsorptionAnalyzer:
                 l2_defense_score=(decimal_round(l2_defense, decimals=4) if l2_defense is not None else None),
                 persistence_windows=persist_n,
                 insufficient_evidence=insufficient_evidence,
+                reference_range_calibrated=ref_calibrated,
+                quality_status=quality_status,
+                usable_for_decision=usable_for_decision,
+                l2_evidence_used=l2_evidence_used,
+                l2_evidence_status=l2_evidence_status,
             )
             
         except Exception as e:

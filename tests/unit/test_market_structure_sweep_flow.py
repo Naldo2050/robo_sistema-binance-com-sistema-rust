@@ -9,6 +9,7 @@ from institutional.market_structure import (
     SweepConfirmationStatus,
     SweepType,
 )
+from market_orchestrator import capabilities as cap
 
 
 def _base_candles_with_swing_high(high_price: float = 110.0):
@@ -46,7 +47,8 @@ def test_buy_side_sweep_price_action_only():
     assert res.active_sweep.follow_through_confirmed is None
 
 
-def test_buy_side_sweep_flow_confirmed_with_follow_through():
+def test_buy_side_sweep_flow_confirmed_with_follow_through(monkeypatch):
+    monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
     candles = _base_candles_with_swing_high(110.0)
     candles.append({
         "open_time": 7000,
@@ -58,6 +60,7 @@ def test_buy_side_sweep_flow_confirmed_with_follow_through():
         "sell_volume": 300.0,
         "cvd_delta": -100.0,
         "ofi_normalized": -0.4,
+        "l2_decision_eligible": True,
     })
     # Candle seguinte fechado confirma continuidade para baixo
     candles.append({"open_time": 8000, "high": 106.0, "low": 100.0, "close": 101.0})
@@ -72,7 +75,8 @@ def test_buy_side_sweep_flow_confirmed_with_follow_through():
     assert "cvd_rejection_alignment" in sw.confirmation_reasons
 
 
-def test_sell_side_sweep_flow_confirmed():
+def test_sell_side_sweep_flow_confirmed(monkeypatch):
+    monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
     candles = _base_candles_with_swing_low(90.0)
     candles.append({
         "open_time": 7000,
@@ -84,6 +88,7 @@ def test_sell_side_sweep_flow_confirmed():
         "sell_volume": 140.0,
         "cvd_delta": 120.0,
         "ofi_normalized": 0.35,
+        "l2_decision_eligible": True,
     })
     det = MarketStructureDetector(left_bars=2, right_bars=2)
     res = det.analyze_candles(candles)
@@ -91,6 +96,46 @@ def test_sell_side_sweep_flow_confirmed():
     assert sw is not None
     assert sw.type == SweepType.SELL_SIDE
     assert sw.confirmation_status == SweepConfirmationStatus.FLOW_CONFIRMED.value
+    assert "l2_ofi_reversal_confirmed" in sw.confirmation_reasons
+
+
+def test_ofi_without_eligibility_marker_or_capability_is_ignored(monkeypatch):
+    def _run(ofi_val, marker, capability):
+        monkeypatch.setattr(cap, "CONTINUOUS_L2", capability)
+        candles = _base_candles_with_swing_high(110.0)
+        sweep_candle = {
+            "open_time": 7000,
+            "high": 114.0,
+            "low": 102.0,
+            "close": 105.0,
+            "volume": 500.0,
+            "buy_volume": 200.0,
+            "sell_volume": 300.0,
+            "cvd_delta": -100.0,
+            "ofi_normalized": ofi_val,
+        }
+        if marker:
+            sweep_candle["l2_decision_eligible"] = True
+        candles.append(sweep_candle)
+        return MarketStructureDetector(left_bars=2, right_bars=2).analyze_candles(candles).active_sweep
+
+    # OFI presente, porém sem marcador explícito: não pode confirmar sweep.
+    sw_no_marker = _run(-0.4, False, True)
+    assert sw_no_marker is not None
+    assert "l2_ofi_reversal_confirmed" not in sw_no_marker.confirmation_reasons
+    assert sw_no_marker.confirmation_status != SweepConfirmationStatus.FLOW_CONFIRMED.value
+
+    # Marcador presente, mas capability False: L2 experimental não decide.
+    sw_cap_false = _run(-0.4, True, False)
+    assert sw_cap_false is not None
+    assert "l2_ofi_reversal_confirmed" not in sw_cap_false.confirmation_reasons
+    assert sw_cap_false.confirmation_status != SweepConfirmationStatus.FLOW_CONFIRMED.value
+
+    # Contrato completo: OFI confirmado.
+    sw_ok = _run(-0.4, True, True)
+    assert sw_ok is not None
+    assert "l2_ofi_reversal_confirmed" in sw_ok.confirmation_reasons
+    assert sw_ok.confirmation_status == SweepConfirmationStatus.FLOW_CONFIRMED.value
 
 
 def test_breakout_with_close_above_is_bos_not_sweep():

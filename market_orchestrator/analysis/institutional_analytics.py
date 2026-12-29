@@ -158,6 +158,7 @@ class InstitutionalAnalyticsEngine:
         window_close_ms: Optional[int] = None,
         time_manager: Optional[Any] = None,
         positioning_data: Optional[Dict[str, Any]] = None,
+        current_closed_candle: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Calcula TODOS os indicadores institucionais de uma vez.
@@ -298,7 +299,9 @@ class InstitutionalAnalyticsEngine:
         # SEÇÃO 9: MARKET STRUCTURE — BOS & LIQUIDITY SWEEP (FASE P1.3 - CONTEXT-ONLY)
         # ═══════════════════════════════════════
         _t0 = time.monotonic()
-        result["market_structure"] = self._compute_market_structure(candles_df)
+        result["market_structure"] = self._compute_market_structure(
+            candles_df, current_closed_candle=current_closed_candle
+        )
         logger.debug("[TIMING] market_structure: %.0fms", (time.monotonic() - _t0) * 1000)
 
         logger.info("[TIMING] institutional_analytics.compute_all total: %.0fms",
@@ -635,10 +638,25 @@ class InstitutionalAnalyticsEngine:
         # #17 — Absorption Zones
         if self.absorption_mapper:
             try:
-                # Registrar evento de absorção atual (se houver)
+                # Registrar evento de absorção atual (se houver e for calibrado para decisão)
                 if absorption_data and isinstance(absorption_data, dict):
                     abs_inner = absorption_data.get("current_absorption", absorption_data)
-                    if isinstance(abs_inner, dict):
+                    _abs_l2_ok = True
+                    if isinstance(abs_inner, dict) and abs_inner.get("l2_evidence_used") is True:
+                        try:
+                            from orderbook_core.l2_contract import (
+                                continuous_l2_capability_enabled,
+                            )
+
+                            _abs_l2_ok = continuous_l2_capability_enabled()
+                        except Exception:
+                            _abs_l2_ok = False
+                    # Fail-closed: ausência explícita de usable_for_decision NÃO valida zona.
+                    if (
+                        isinstance(abs_inner, dict)
+                        and abs_inner.get("usable_for_decision") is True
+                        and _abs_l2_ok
+                    ):
                         classification = abs_inner.get("label", abs_inner.get("classification", ""))
                         index = abs_inner.get("index", 0)
                         if index > 0.1 and "Neutra" not in str(classification):
@@ -891,7 +909,11 @@ class InstitutionalAnalyticsEngine:
     # ═══════════════════════════════════════════════════════════
     # SEÇÃO 9: MARKET STRUCTURE — BOS & LIQUIDITY SWEEP (FASE P1.3 - CONTEXT-ONLY)
     # ═══════════════════════════════════════════════════════════
-    def _compute_market_structure(self, candles_df: Optional[pd.DataFrame]) -> dict:
+    def _compute_market_structure(
+        self,
+        candles_df: Optional[pd.DataFrame],
+        current_closed_candle: Optional[Dict[str, Any]] = None,
+    ) -> dict:
         """
         Calcula Break of Structure (BOS) e Liquidity Sweep via detector canônico.
         """
@@ -899,11 +921,26 @@ class InstitutionalAnalyticsEngine:
             return {"status": "ERROR", "error": "structure_detector_not_init"}
 
         try:
-            if candles_df is None or not isinstance(candles_df, pd.DataFrame) or candles_df.empty:
+            candles_list: List[Dict[str, Any]] = []
+            if candles_df is not None and isinstance(candles_df, pd.DataFrame) and not candles_df.empty:
+                candles_list = candles_df.to_dict(orient="records")
+
+            if isinstance(current_closed_candle, dict) and current_closed_candle.get("close", 0) > 0:
+                curr_ts = int(
+                    current_closed_candle.get("open_time")
+                    or current_closed_candle.get("timestamp")
+                    or 0
+                )
+                last_ts = -1
+                if candles_list:
+                    last_c = candles_list[-1]
+                    last_ts = int(last_c.get("open_time") or last_c.get("timestamp") or last_c.get("t") or 0)
+                if not candles_list or (curr_ts > 0 and curr_ts > last_ts):
+                    candles_list = list(candles_list) + [dict(current_closed_candle)]
+
+            if not candles_list:
                 return {"status": "INSUFFICIENT_DATA"}
 
-            # Converter DataFrame para lista de dicts
-            candles_list = candles_df.to_dict(orient="records")
             res = self.structure_detector.analyze_candles(candles_list)
             return res.to_dict()
         except Exception as e:

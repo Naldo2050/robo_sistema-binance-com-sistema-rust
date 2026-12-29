@@ -970,6 +970,49 @@ def process_window_snapshot(
                 return
             ob_event = fetch_orderbook_with_retry(bot, close_ms)
 
+            # Snapshot consistente e atômico do serviço L2 contínuo (quando presente no bot).
+            # Contrato explícito: coleta experimental NÃO é elegível para decisão sem
+            # capability CONTINUOUS_L2=True. Dados não elegíveis ficam segregados em
+            # ``l2_experimental`` (diagnóstico) e nunca entram em flow/macro/features.
+            l2_snapshot: Optional[Dict[str, Any]] = None
+            l2_ofi_t10_5s: Optional[float] = None
+            l2_decision_eligible: bool = False
+            l2_experimental: Optional[Dict[str, Any]] = None
+            try:
+                if hasattr(bot, "get_l2_microstructure_payload"):
+                    l2_snapshot = bot.get_l2_microstructure_payload(now_ms=close_ms)
+                elif getattr(bot, "l2_service", None) is not None:
+                    l2_snapshot = bot.l2_service.get_metrics_payload(now_ms=close_ms)
+                if isinstance(l2_snapshot, dict):
+                    from orderbook_core.l2_contract import (
+                        annotate_l2_payload,
+                        segregate_l2_diagnostic,
+                    )
+                    from orderbook_core.l2_runtime import extract_validated_l2_ofi
+
+                    l2_snapshot = annotate_l2_payload(l2_snapshot) or l2_snapshot
+                    l2_decision_eligible = bool(
+                        l2_snapshot.get("decision_eligible") is True
+                    )
+                    if l2_decision_eligible:
+                        l2_ofi_t10_5s = extract_validated_l2_ofi(
+                            l2_snapshot, depth=10, window="5s"
+                        )
+                    else:
+                        l2_ofi_t10_5s = None
+                        l2_experimental = segregate_l2_diagnostic(l2_snapshot)
+                        if isinstance(l2_experimental, dict):
+                            l2_experimental["experimental_ofi_t10_5s"] = (
+                                extract_validated_l2_ofi(
+                                    l2_snapshot,
+                                    depth=10,
+                                    window="5s",
+                                    allow_experimental=True,
+                                )
+                            )
+            except Exception as _l2_snap_err:
+                logging.debug(f"Falha ao obter snapshot L2 na janela {close_ms}: {_l2_snap_err}")
+
             # ----------------------------
             # Macro contexto + VP histórico
             # ----------------------------
@@ -1036,9 +1079,28 @@ def process_window_snapshot(
             # congelados no fechamento (flow_checkpoint). Rolling aggregates
             # usam reference_epoch_ms=close_ms; escalares CVD/whale nunca
             # leem o estado mutável posterior ao close.
-            flow_metrics = bot.flow_analyzer.get_flow_metrics(
-                reference_epoch_ms=close_ms
-            )
+            try:
+                flow_metrics = bot.flow_analyzer.get_flow_metrics(
+                    reference_epoch_ms=close_ms,
+                    l2_ofi_normalized=l2_ofi_t10_5s,
+                    l2_decision_eligible=l2_decision_eligible,
+                )
+            except TypeError:
+                flow_metrics = bot.flow_analyzer.get_flow_metrics(
+                    reference_epoch_ms=close_ms
+                )
+            if (
+                isinstance(flow_metrics, dict)
+                and isinstance(l2_snapshot, dict)
+                and l2_decision_eligible
+            ):
+                flow_metrics["l2_microstructure"] = dict(l2_snapshot)
+            if (
+                isinstance(macro_context, dict)
+                and isinstance(l2_snapshot, dict)
+                and l2_decision_eligible
+            ):
+                macro_context["l2_microstructure"] = dict(l2_snapshot)
             if isinstance(flow_metrics, dict) and quality is not None:
                 _cp = quality.flow_checkpoint
                 if isinstance(_cp, dict):
@@ -1196,6 +1258,12 @@ def process_window_snapshot(
 
             try:
                 final_features = pipeline.get_final_features()
+                if (
+                    isinstance(final_features, dict)
+                    and isinstance(l2_snapshot, dict)
+                    and l2_decision_eligible
+                ):
+                    final_features["l2_microstructure"] = dict(l2_snapshot)
                 if (
                     isinstance(final_features, dict)
                     and ob_freshness is not None
@@ -1373,6 +1441,12 @@ def process_window_snapshot(
                     )
                     if ob_freshness is not None:
                         _signal["orderbook_freshness"] = dict(ob_freshness)
+                    if isinstance(l2_snapshot, dict):
+                        _signal["l2_decision_eligible"] = bool(l2_decision_eligible)
+                        if l2_decision_eligible:
+                            _signal["l2_microstructure"] = dict(l2_snapshot)
+                        elif isinstance(l2_experimental, dict):
+                            _signal["l2_experimental"] = dict(l2_experimental)
                     _signal["decision_eligible"] = effective_eligible
                     if not effective_eligible:
                         _signal["publish_disposition"] = "AUDIT_ONLY"
@@ -1432,6 +1506,21 @@ def process_window_snapshot(
                                 "orderbook_age_at_consume_ms": ob_freshness.get("age_at_consume_ms"),
                                 "orderbook_fresh_for_decision": ob_freshness.get("fresh_for_decision"),
                                 "orderbook_stale_reason": ob_freshness.get("stale_reason"),
+                            }
+                        )
+                    if isinstance(l2_snapshot, dict):
+                        _l2_s = l2_snapshot.get("l2_sync") if isinstance(l2_snapshot.get("l2_sync"), dict) else {}
+                        _meta.update(
+                            {
+                                "l2_sync_state": _l2_s.get("state"),
+                                "l2_fresh_for_decision": l2_snapshot.get("fresh_for_decision"),
+                                "l2_unavailable_reason": l2_snapshot.get("unavailable_reason"),
+                                "l2_decision_eligible": bool(l2_decision_eligible),
+                                "l2_classification": l2_snapshot.get("classification"),
+                                "l2_eligibility_reason": l2_snapshot.get("eligibility_reason"),
+                                "l2_capability_continuous_l2": l2_snapshot.get(
+                                    "capability_continuous_l2"
+                                ),
                             }
                         )
                     feature_store.save_features(

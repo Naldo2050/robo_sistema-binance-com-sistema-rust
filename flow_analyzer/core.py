@@ -1111,13 +1111,22 @@ class FlowAnalyzer(IFlowAnalyzer):
     
     def get_flow_metrics(
         self,
-        reference_epoch_ms: Optional[int] = None
+        reference_epoch_ms: Optional[int] = None,
+        *,
+        l2_ofi_normalized: Optional[float] = None,
+        l2_decision_eligible: bool = False,
     ) -> Dict[str, Any]:
         """
         Retorna métricas de fluxo completas.
+
+        ``l2_ofi_normalized`` só é incorporado se ``l2_decision_eligible=True``
+        E a capability ``CONTINUOUS_L2`` estiver ativa. Caso contrário o valor
+        é ignorado (fail-closed) e não entra nas métricas de absorção.
         
         Args:
             reference_epoch_ms: Timestamp de referência (usa atual se None)
+            l2_ofi_normalized: OFI L2 normalizado (apenas com contrato explícito)
+            l2_decision_eligible: Elegibilidade decisória L2 declarada pelo produtor
             
         Returns:
             Dict com todas as métricas
@@ -1162,6 +1171,32 @@ class FlowAnalyzer(IFlowAnalyzer):
                     metrics["liquidity_heatmap"] = heatmap
             
             # Absorption analysis
+            if l2_ofi_normalized is not None:
+                from orderbook_core.l2_contract import continuous_l2_capability_enabled
+
+                l2_valid = False
+                l2_reason = "L2_NOT_DECISION_ELIGIBLE"
+                if l2_decision_eligible is True and continuous_l2_capability_enabled():
+                    try:
+                        if isinstance(l2_ofi_normalized, bool):
+                            raise TypeError("bool_not_valid_l2_ofi")
+                        parsed_l2 = float(l2_ofi_normalized)
+                        if parsed_l2 == parsed_l2 and parsed_l2 not in (
+                            float("inf"),
+                            float("-inf"),
+                        ):
+                            l2_valid = True
+                            metrics["l2_ofi_normalized"] = parsed_l2
+                        else:
+                            l2_reason = "L2_OFI_INVALID"
+                    except (TypeError, ValueError):
+                        l2_reason = "L2_OFI_INVALID"
+                elif l2_decision_eligible is not True:
+                    l2_reason = "L2_NOT_DECISION_ELIGIBLE"
+                else:
+                    l2_reason = "CAPABILITY_CONTINUOUS_L2_FALSE"
+                metrics["l2_decision_eligible"] = l2_valid
+                metrics["l2_eligibility_reason"] = None if l2_valid else l2_reason
             if self._check_time_budget(start_time, "heatmap"):
                 absorption = self._compute_absorption_analysis(metrics)
                 if absorption:
@@ -1382,6 +1417,8 @@ class FlowAnalyzer(IFlowAnalyzer):
          order_flow = {}
          absorcao_por_janela = {}
          smallest_window = min(self.net_flow_windows_min)
+         smallest_ohlc: Optional[Dict[str, float]] = None
+         smallest_ref_range_bps: Optional[float] = None
          # P01: totais USD por janela para imbalance normalizado (net_X/total_X).
          window_totals_usd: Dict[int, float] = {}
          
@@ -1429,6 +1466,42 @@ class FlowAnalyzer(IFlowAnalyzer):
              
              # Detalhes para menor janela
              if window_min == smallest_window:
+                 if validate_ohlc(w_open, w_high, w_low, w_close) and w_open > 0:
+                     smallest_ohlc = {
+                         "open": float(w_open),
+                         "high": float(w_high),
+                         "low": float(w_low),
+                         "close": float(w_close),
+                     }
+                     # Baseline causal de range em bps: usa ATR se disponível, senão mediana
+                     # de pelo menos 3 janelas anteriores fechadas em flow_trades.
+                     atr_p = getattr(self._absorption_classifier, "_atr_price", None)
+                     if isinstance(atr_p, (int, float)) and atr_p > 0 and w_close > 0:
+                         smallest_ref_range_bps = max(1.0, (float(atr_p) / float(w_close)) * 10000.0)
+                     else:
+                         prior_ranges: List[float] = []
+                         for k in range(1, 21):
+                             p_end = start_ms - (k - 1) * window_ms
+                             p_start = p_end - window_ms
+                             p_trades = [
+                                 t["price"]
+                                 for t in snapshot["flow_trades"]
+                                 if p_start <= t["ts"] < p_end and t.get("price", 0) > 0
+                             ]
+                             if len(p_trades) >= 2:
+                                 p_o = float(p_trades[0])
+                                 if p_o > 0:
+                                     prior_ranges.append(((max(p_trades) - min(p_trades)) / p_o) * 10000.0)
+                         if len(prior_ranges) >= 3:
+                             prior_ranges.sort()
+                             mid_idx = len(prior_ranges) // 2
+                             med = (
+                                 prior_ranges[mid_idx]
+                                 if len(prior_ranges) % 2 == 1
+                                 else 0.5 * (prior_ranges[mid_idx - 1] + prior_ranges[mid_idx])
+                             )
+                             smallest_ref_range_bps = max(1.0, float(med))
+
                  self._compute_detailed_window(
                      order_flow, snapshot, window_min, start_ms, now_ms,
                      total_delta_btc, start_time
@@ -1476,10 +1549,15 @@ class FlowAnalyzer(IFlowAnalyzer):
              ratio_result = calculate_buy_sell_ratios(flow_data)
              order_flow["buy_sell_ratio"] = ratio_result
          
-         return {
+         res_flow: Dict[str, Any] = {
              "order_flow": order_flow,
              "tipo_absorcao": absorcao_por_janela.get(smallest_window, "Neutra"),
          }
+         if smallest_ohlc is not None:
+             res_flow["ohlc"] = smallest_ohlc
+         if smallest_ref_range_bps is not None:
+             res_flow["reference_range_bps"] = smallest_ref_range_bps
+         return res_flow
     
     def _calc_from_trades(
         self,
@@ -1734,6 +1812,29 @@ class FlowAnalyzer(IFlowAnalyzer):
         if buy_pct is None or sell_pct is None:
             return None
         
+        # Extrai métricas de esforço vs. resposta quando disponíveis (sem fabricar preço)
+        er_metrics = metrics.get("effort_response") if isinstance(metrics.get("effort_response"), dict) else None
+        disp_bps = metrics.get("price_displacement_bps")
+        range_bps = metrics.get("price_range_bps")
+        ref_range_bps = metrics.get("reference_range_bps")
+        l2_ofi_norm = metrics.get("l2_ofi_normalized")
+        l2_decision_eligible = (
+            metrics.get("l2_decision_eligible") is True
+            and l2_ofi_norm is not None
+        )
+        consecutive_win = metrics.get("consecutive_absorption_windows", 1)
+
+        ohlc = metrics.get("ohlc") if isinstance(metrics.get("ohlc"), dict) else None
+        if er_metrics is None and disp_bps is None and ohlc is not None:
+            o_p = _finite_pct(ohlc.get("open"))
+            h_p = _finite_pct(ohlc.get("high"))
+            l_p = _finite_pct(ohlc.get("low"))
+            c_p = _finite_pct(ohlc.get("close"))
+            if o_p is not None and o_p > 0 and c_p is not None and c_p > 0:
+                disp_bps = ((c_p - o_p) / o_p) * 10000.0
+                if h_p is not None and l_p is not None and h_p >= l_p:
+                    range_bps = ((h_p - l_p) / o_p) * 10000.0
+
         analysis = self._absorption_analyzer.analyze(
             delta_usd=delta_usd,
             total_volume_usd=total_usd,
@@ -1742,6 +1843,13 @@ class FlowAnalyzer(IFlowAnalyzer):
             sell_pct=sell_pct,
             absorption_label=metrics.get("tipo_absorcao", "Neutra"),
             window_min=window_min,
+            price_displacement_bps=disp_bps,
+            price_range_bps=range_bps,
+            reference_range_bps=ref_range_bps,
+            l2_ofi_normalized=l2_ofi_norm,
+            l2_decision_eligible=l2_decision_eligible,
+            effort_response_metrics=er_metrics,
+            consecutive_windows=int(consecutive_win or 1),
         )
         
         if analysis:

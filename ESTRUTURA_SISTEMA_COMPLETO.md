@@ -1,5 +1,8 @@
 # Estrutura Completa do Sistema - Robo Binance API
 
+**Última atualização:** 26/12/2026  
+**Base de referência:** HEAD `28ae5f5`
+
 ## Visao Geral do Projeto
 
 Sistema de trading automatizado para Binance com analise de fluxo de ordens, suporte/resistencia, deteccao de regime de mercado e integracao com IA.
@@ -200,6 +203,8 @@ common/
 ├── runtime_lock.py            # Trava operacional de runtime e prevencao de concorrencia destrutiva
 ├── backfill_guard.py          # Protecao e guardrail contra backfill descontrolado
 ├── signal_direction.py        # Inferidor canonico de direcao (LONG/SHORT/NEUTRAL/UNKNOWN)
+├── continuity_quality.py      # Contrato puro de continuidade/qualidade por janela (schema v1: FULL/WARMUP/PARTIAL/UNKNOWN; coortes CLEAN/CONTAMINATED)
+├── backend_status.py          # Status em runtime das extensoes nativas Rust (ATIVO/PARCIAL/FALLBACK), logado no startup
 ├── twap_validator.py          # Validador de TWAP
 ├── yfinance_cache.py          # Cache de ativos yfinance
 ├── ai_payload_types.py        # Tipos tipados de payload
@@ -278,8 +283,13 @@ flow_analyzer/
 ```
 market_orchestrator/
 ├── __init__.py
+├── adapters.py
+├── capabilities.py         # Capability Contract (microestrutura CONTINUOUS_L2/SPOOFING/ICEBERG = False)
+├── continuity.py           # ContinuityTracker, WindowEnvelope/build_envelope e carimbo de qualidade por janela
 ├── market_orchestrator.py  # Orquestrador principal (87KB)
 ├── orchestrator.py         # Orquestrador base (26KB)
+├── protocols.py
+├── trade_dedup.py          # TradeDeduplicator por (symbol, source, trade_id) com janela FIFO por stream
 ├── ai/
 │   ├── __init__.py
 │   ├── ai_enrichment_context.py   # Contexto de enriquecimento
@@ -306,6 +316,8 @@ market_orchestrator/
 │   ├── __init__.py
 │   └── institutional_analytics.py
 ├── connection/
+│   ├── __init__.py
+│   ├── continuity_tracker.py      # Re-exportacao publica de ContinuityTracker/TickContinuity
 │   └── robust_connection.py       # Conexao robusta com reconnect
 ├── flow/
 │   ├── __init__.py
@@ -325,6 +337,7 @@ market_orchestrator/
 │   └── price_fetcher.py
 └── windows/
     ├── __init__.py
+    ├── window_envelope.py         # Re-exportacao publica de WindowEnvelope/build_envelope
     └── window_processor.py        # Processador de janelas
 ```
 
@@ -484,19 +497,33 @@ paper_trading/
 ├── execution_sink.py          # Sink de despacho de execucao virtual
 ├── executor.py                # Executor de paper trading
 ├── factory.py                 # Factory hermetica (create_shadow_runtime) com zero network I/O
-├── ledger.py                  # Livro-razao contabil de balancos e posicoes
-├── positions.py               # Gestor de posicoes abertas/fechadas
+├── ledger.py                  # Livro-razao contabil de balancos e posicoes (+ coortes de qualidade, window_quality, continuity_incidents)
+├── positions.py               # Gestor de posicoes abertas/fechadas (+ quality_cohort, data gaps e incidentes cruzados)
 ├── prediction.py              # Modelos de predicao
 ├── prediction_tracker.py      # Rastreador de acuracia de predicoes
 ├── replay.py                  # Mecanismo de replay offline de mercado
-├── scorecard.py               # Scorecard estatistico e metricas de assertividade
-├── shadow_runtime.py          # Runtime Shadow desacoplado (ShadowPaperRuntime)
+├── scorecard.py               # Scorecard estatistico e metricas de assertividade (estratificado por coorte de qualidade)
+├── shadow_runtime.py          # Runtime Shadow desacoplado (ShadowPaperRuntime) com gate de elegibilidade/continuidade
 ├── tape.py                    # Gravador de fita de operacoes
 └── adapters/
     ├── __init__.py
     ├── risk_adapter.py        # Adaptador de risco para ambiente shadow
     └── signal_adapter.py      # Adaptador de sinais de trading
 ```
+
+---
+
+### `rust/` - Extensao Nativa PyO3/Maturin (NOVO - 11/2026 a 12/2026)
+```
+rust/
+├── Cargo.toml                 # Crate robo-sistema-binance-native v0.1.1 (pyo3 0.29, cdylib)
+├── Cargo.lock
+├── pyproject.toml             # Build maturin >=1.9.4,<2 (bindings pyo3, locked = true)
+└── src/
+    ├── lib.rs                 # Modulo robo_sistema_binance_native: orderbook_microstructure (VWAP e distancia media ponderada bid/ask; rejeita nao finitos/overflow)
+    └── liquidity_heatmap.rs   # liquidity_heatmap_groups: agrupamento estavel de trades por cluster de preco
+```
+Fallbacks Python: `orderbook_analyzer/core.py` (`_rust_microstructure`) e `market_analysis/liquidity_heatmap.py` (`_rust_heatmap_groups`). Build artifacts (`target/`) sao omitidos da arvore.
 
 ---
 
@@ -591,7 +618,7 @@ src/
 
 ## Diretorios de Suporte
 
-### `tests/` - Suite de Testes (~107 arquivos, organizado)
+### `tests/` - Suite de Testes (382 arquivos `test_*.py` / 411 `.py` rastreados, organizado)
 ```
 tests/
 ├── conftest.py                    # Fixtures globais + Prometheus cleanup
@@ -991,9 +1018,9 @@ docs/
 ## Estatisticas do Projeto
 
 - **Arquivos .py na raiz**: ~25 (29 proxies + 4 modulos de producao + config/main)
-- **Pacotes organizados**: 8 novos + 12 pre-existentes
-- **Total de arquivos Python**: ~250+
-- **Testes**: ~161 arquivos em tests/ (unit/79, integration/55, e2e/10, payload/17)
+- **Pacotes organizados**: 8 novos + 12 pre-existentes (+ `paper_trading/`, `audit_live/`, `rust/`)
+- **Total de arquivos Python**: 989 arquivos `.py` rastreados (26/12/2026)
+- **Testes**: 382 arquivos `test_*.py` rastreados em `tests/` (411 `.py` no total: unit/231 diretos + subpastas, integration/61, e2e/13, events/14, payload/27, golden/8, entre outros)
 - **Dados de features**: 34+ datas
 
 ---
@@ -1101,7 +1128,7 @@ docs/
 
 ---
 
-*Ultima atualizacao: 2026-04-04 (novos arquivos: flow_analyzer.py completo, testes adicionais, atualizacoes support_resistance)*
+*Nota da etapa (2026-04-04): flow_analyzer.py completo, testes adicionais, atualizacoes support_resistance*
 
 ---
 
@@ -1120,7 +1147,7 @@ docs/
 
 ---
 
-*Ultima atualizacao: 2026-04-06 (novos arquivos: agentes IA, validacao final, tipos payload, adapters orchestrator)*
+*Nota da etapa (2026-04-06): agentes IA, validacao final, tipos payload, adapters orchestrator*
 
 ---
 
@@ -1165,7 +1192,7 @@ docs/
 
 ---
 
-*✅ Ultima atualizacao REAL: 2026-08-06 | Fase 1 concluida — suites completas: 1557 passed, 0 failed*
+*✅ Nota da etapa (2026-08-06): Fase 1 concluida — suites completas: 1557 passed, 0 failed*
 
 ---
 
@@ -1196,7 +1223,7 @@ docs/
 
 **Arquivos modificados pendentes (working tree):** `docs/audit/ETAPA_6_MACRO_NAN_FRED_CACHE_2026-08-11.md`
 
-*Ultima atualizacao: 2026-08-16 (novos arquivos: common/json_safe.py, check_integrity.py, AUDIT_REPORT.md, 14 scripts de diagnostico, 15 testes unitarios, 8 docs de auditoria; HEAD `72951ca`)*
+*Nota da etapa (2026-08-16): common/json_safe.py, check_integrity.py, AUDIT_REPORT.md, 14 scripts de diagnostico, 15 testes unitarios, 8 docs de auditoria; HEAD `72951ca`*
 
 ---
 
@@ -1336,7 +1363,7 @@ accept_futures_migration, audit_capabilities_deep, audit_data_attrition, audit_d
 ### Pendentes em working tree (SEM commit em 2026-09-15)
 `docs/audit/FASE1_DEPRECATION_MECHANISM_FAILURE_2026-09.md`, `ORDERBOOK_LAG_EMPIRICAL_RECONCILIATION_2026-09.md`, `SIGNOFF_AUDITORIA_FUTURES_2026-09.md`, `query`, ~30 scripts `scripts/diagnostics/` (analyze_orderbook_sync_session, audit_c1_contamination, audit_latency_spikes, audit_val2, benchmark_dump_raw_trades_overhead, check_r4_citations, check_validations_data, decompose_london_ny_trades, detailed_volume_spike_audit, find_recent_files, generate_r4b_markdown, inspect_121201_log, inspect_all_dbs, inspect_latency_context, inspect_run_log, inspect_schema_real, inspect_snapshot_moment_trades, inspect_window97, investigate_asia_event, multi_day_stratified_audit, run_3_validation_scripts, run_all_validations, run_r4b_full, stratified_trade_sampling, test_store_init, val0_integrity, val2_check, validate_memory_and_latency_health, validate_ml_stale_neutralization, validate_signals_orderbook_schema, validate_volume_spike_dual_gate, validate_whale_threshold), `tests/unit/test_dump_raw_trades.py` + 6 modificados (klines_accept_futures.json, TEST_DEBT.md, orderbook_wrapper.py, collect_2h.ps1, test_ml_stale_real_event_pipeline.py, test_orderbook_sync_snapshot.py)
 
-*Ultima atualizacao anterior: 2026-09-15 (HEAD `4c8335c`)*
+*Nota da etapa anterior (2026-09-15, HEAD `4c8335c`)*
 
 ---
 
@@ -1434,10 +1461,157 @@ Implementacao de blindagem contra corrupcao de dados, poison pills e falhas de i
 ---
 
 ### EVOLUCAO DA SUITE DE TESTES
-* **Total de Arquivos de Teste:** **355 arquivos** `test_*.py` rastreados em `tests/` (`git ls-files -- tests`, sendo 2 arquivos diretamente na raiz de `tests/` e 353 em subpastas; 384 arquivos `.py` rastreados ao todo em `tests/`).
+* **Total de Arquivos de Teste:** **382 arquivos** `test_*.py` rastreados em `tests/` (`git ls-files -- tests`, sendo 2 arquivos diretamente na raiz de `tests/` e 380 em subpastas; 411 arquivos `.py` rastreados ao todo em `tests/`, atualizado em 26/12/2026).
 * **Isolamento nos Testes Unitarios:** O job `test-unit` em `.github/workflows/ci.yml` executa `tests/unit/` com `-m "not network"` e sem segredos; os jobs `test-integration` e `test-all-with-coverage` executam apenas em `push` e recebem segredos do repositorio quando configurados.
 * **EventBus Sincrono / Sem Flakes:** Metodo `EventBus.wait_idle()` implementado com rastreamento assincrono in-flight, eliminando loops de polling e condicoes de corrida.
 
 ---
 
-*Ultima atualizacao documental: 2026-11-12 (reconciliacao R39) | Base de referencia: HEAD `46cf134` (CI remoto: branch 43234499401 sucesso, main 43247491086 [CI] e 43247490812 [Tests] sucesso, Deploy 43251577136 [skipped, steps vazios; causa do pulo nao discriminada no log]; ambiente de CI: Linux, nao ha CI em Windows; Crash Matrix validada localmente no Windows)*
+---
+
+## Atualizacoes Posteriores (2026-11-13 ate 26/12/2026) — Rust Nativo, Continuidade/Qualidade, Coortes Paper e CI Quality (HEAD `28ae5f5`)
+
+> **Data base anterior:** 2026-11-12 (commit `46cf134`)
+> **HEAD atual:** `28ae5f5` (26/12/2026, `fix: derivativos ausentes viram None em vez de zero`)
+> **Escopo:** 29 commits (2026-11-13 a 26/12/2026) — extensao nativa Rust, contrato de continuidade/qualidade, deduplicacao de trades, coortes de continuidade no paper trading, `SharedSignalWindow` opt-in, fundacao de CI/qualidade, wrappers de diagnostico e fixes de runtime/shutdown/alertas/derivativos.
+
+---
+
+### NOVO PACOTE `rust/` — Extensao Nativa (PyO3/Maturin)
+
+| Arquivo | Descricao |
+|---------|-----------|
+| `rust/Cargo.toml` | Crate `robo-sistema-binance-native` v0.1.1, edition 2024, `pyo3 = "0.29"`, `crate-type = ["cdylib"]`. |
+| `rust/Cargo.lock` | Lockfile da extensao nativa. |
+| `rust/pyproject.toml` | Build `maturin >=1.9.4,<2`, `bindings = "pyo3"`, `requires-python = ">=3.11"`, `locked = true`. |
+| `rust/src/lib.rs` | Modulo Python `robo_sistema_binance_native`: expoe `orderbook_microstructure` (VWAP e distancia media ponderada em bps para bids/asks; valida finitos e rejeita overflow). |
+| `rust/src/liquidity_heatmap.rs` | Expoe `liquidity_heatmap_groups` (agrupamento por cluster de preco com ordenacao estavel preservando a ordem de acumulacao em precos iguais). |
+
+* **Commits:** `68b062e` (microestrutura em Rust), `0c30ddd` (agrupamento de trades do heatmap em Rust), `35df244` (ajustes de performance em `lib.rs` e `liquidity_heatmap.rs`).
+* **Integracao com fallback Python:** `orderbook_analyzer/core.py` (`_rust_microstructure`) e `market_analysis/liquidity_heatmap.py` (`_rust_heatmap_groups`); se a extensao faltar, permanece o caminho Python puro.
+* **Status no startup:** `common/backend_status.py` (`get_native_backend_status`) + `main.py` registram no log `ATIVO`, `PARCIAL` ou `FALLBACK` conforme os modulos nativos carregados.
+* **Build/CI:** `Dockerfile`, `.dockerignore`, `.gitignore` e `.github/workflows/ci.yml` atualizados para compilar/testar a extensao (commit `68b062e`). `rust/rust/target/` e artefato de build ignorado.
+
+---
+
+### NOVO SUBSISTEMA DE CONTINUIDADE E QUALIDADE DE DADOS (commits `d7ded1b`, `d2238e1`, `3c666d2`)
+
+| Modulo | Pacote | Papel no Sistema |
+| :--- | :--- | :--- |
+| `continuity_quality.py` | `common/` | Contrato aditivo puro (sem I/O) de continuidade/qualidade de dados: `ContinuityQuality` schema v1, status `FULL`/`WARMUP`/`PARTIAL`/`UNKNOWN` (precedencia `UNKNOWN > PARTIAL > WARMUP > FULL`), reasons canonicos, `coverage_ratio` nunca fabricado, `decision_eligible` derivado por predicado central, coortes `CLEAN`/`CONTAMINATED` e classes de contaminacao. |
+| `continuity.py` | `market_orchestrator/` | `ContinuityTracker`, `TickContinuity`, `WindowEnvelope`, `build_envelope`: mantem epoca/segmento, warmup inicial/reconexao, high-water de IDs separado do `TradeDeduplicator`, lacunas por `aggTrade`/sequencia bruta, incidentes e marcacao de janelas afetadas por descarte de fila (`queue_drop`). |
+| `continuity_tracker.py` | `market_orchestrator/connection/` | Re-exportacao publica de `ContinuityTracker`, `TickContinuity` e constantes de flush/warmup. |
+| `window_envelope.py` | `market_orchestrator/windows/` | Re-exportacao publica de `WindowEnvelope` e `build_envelope`. |
+| `trade_dedup.py` | `market_orchestrator/` | `TradeDeduplicator` (identidade `(symbol, source, trade_id)`; `fut_agg` vs `spot_trade`): janela FIFO deterministica por stream (`DEFAULT_MAX_IDS_PER_STREAM = 20_000`), metricas `missing_id`/`invalid_id`, estado em memoria; nao altera ordem nem timestamps e nao reinicia em reconexao. |
+| `compare_replays.py` | `scripts/continuity/` | Comparador de replay A/B (integracao `test_continuity_replay_ab.py`). |
+
+* **Consumidores modificados:** `market_orchestrator/market_orchestrator.py` (ingestao com dedup + carimbo de qualidade/continuidade), `market_orchestrator/windows/window_processor.py`, `market_orchestrator/windows/__init__.py`, `market_orchestrator/signals/signal_processor.py` (gate de qualidade/elegibilidade), `market_orchestrator/orderbook/orderbook_wrapper.py`, `market_orchestrator/ai/ai_runner.py`, `data_processing/feature_store.py` (colunas de qualidade/coorte/segmento), `ml/generate_dataset.py` (coortes/continuidade no dataset), `events/event_bus.py` (preserva `bool` e o dict `continuity` sem normalizacao numerica).
+* **Configuracao nova em `config/settings.py`:** `WARMUP_INITIAL_WINDOWS = 3`, `GAP_REORDER_GRACE_MS = 5_000`, `CRITICAL_FLOW_WINDOWS = ("1m", "5m", "15m")`, `CONTINUITY_QUALITY_STRICT = True`, `PAPER_REQUIRE_ELIGIBLE_SIGNAL = True`, `ORDERBOOK_DECISION_MAX_AGE_SEC = 15.0`, `AI_ENABLED` opt-in (`parse_env_bool`, default `False`; valor invalido falha na importacao).
+* **Fix de fila (`d2238e1`):** janelas seguintes passam a ser marcadas apos descarte na fila.
+* **Testes novos:** `test_continuity_quality_contract.py`, `test_continuity_tracker.py`, `test_continuity_warmup.py`, `test_continuity_signal_gate.py`, `test_continuity_queue_drop.py`, `test_continuity_feature_dataset.py`, `test_trade_dedup.py`, `test_trade_dedup_ingestion.py`, `tests/integration/test_continuity_replay_ab.py`.
+
+---
+
+### PAPER TRADING — COORTES DE CONTINUIDADE, GATE, LEDGER E SCORECARD (commit `3c666d2`)
+
+* **Arquivos alterados:** `paper_trading/contracts.py`, `paper_trading/execution_sink.py`, `paper_trading/executor.py`, `paper_trading/ledger.py`, `paper_trading/positions.py`, `paper_trading/scorecard.py`, `paper_trading/shadow_runtime.py`, `scripts/analytics/run_paper_scorecard.py`.
+* **Ledger:** novas tabelas `window_quality` e `continuity_incidents`; colunas de coorte/qualidade em `orders`, `fills`, `positions`, `closed_trades` e `signal_observations` (`window_uid`, `connection_epoch`, `segment_id`, `quality_json`, `decision_eligible`, `quality_cohort`, `contamination_class_json`, `crossed_incident_ids_json`, `data_gap_reasons_json`).
+* **Estados de observacao de sinal:** `SKIPPED_WARMUP`, `SKIPPED_CONTAMINATED`, `SKIPPED_QUALITY_UNKNOWN`.
+* **Scorecard:** metricas estratificadas por coorte de qualidade (`CLEAN`/`CONTAMINATED`) e por janela/segmento.
+* **Testes novos:** `tests/unit/paper_trading/test_continuity_ledger_cohorts.py`, `tests/unit/paper_trading/test_continuity_paper_gate.py`; testes de integracao/shadow runtime atualizados para o gate de continuidade.
+
+---
+
+### PERFORMANCE — HEATMAP, MICROESTRUTURA RUST E `SharedSignalWindow`
+
+* **`market_analysis/liquidity_heatmap.py`:** agrupamento de trades acelerado em Rust (`0c30ddd`), ajustes de runtime (`ca359a3`) e `add_trade` sem renormalizacao (`bfcc156`).
+* **`orderbook_analyzer/core.py`:** metricas de microestrutura aceleradas em Rust com fallback (`68b062e`, `ca359a3`).
+* **`scripts/benchmarks/benchmark_market_window.py`:** benchmark do fechamento de janelas de mercado (`0c30ddd`).
+* **`SharedSignalWindow` (opt-in):** `data_processing/data_handler.py`, `data_pipeline/pipeline.py` e `market_orchestrator/windows/window_processor.py` compartilham a preparacao de records/arrays/validacao/perfil dinamico entre os detectores de absorcao e exaustao somente quando `WINDOW_SHARE_SIGNAL_DATA=1` (valor exato; ausente ou `0` mantem o caminho de referencia, desligado por padrao). Equivalencia e resultados em `docs/audit/FECHAMENTO_INCREMENTAL_20261122.txt` e `docs/audit/REVISAO_SHARED_SIGNAL_WINDOW_20261122.txt`.
+* **Testes novos:** `test_orderbook_rust_microstructure.py`, `test_heatmap_skip_renorm_equivalence.py`, `test_shared_signal_window.py`, `test_native_backend_status.py`; `test_heatmap_golden_semantics.py` atualizado.
+
+---
+
+### CI/QUALIDADE — FUNDACAO DE CI, RUFF INCREMENTAL E COBERTURA (commit `b2ef757`)
+
+* **Documento:** `docs/quality/CI_QUALITY_FOUNDATION.md` (NOVO diretorio `docs/quality/`).
+* **Workflows:** `.github/workflows/ci.yml` e `.github/workflows/tests.yml` ajustados (escopo de triggers/benchmark; jobs obrigatorios do deploy gate preservados: `lint`, `test-unit`, `test-integration`, `test-all-with-coverage`).
+* **Ruff:** `pyproject.toml` como fonte unica das regras (config residual de Black removida); `scripts/ci/check_diff_ruff.py` herda `pyproject.toml` quando `--select`/`--ignore` nao sao passados; gate incremental bloqueante no job `lint`; `ruff format --check .` e Mypy permanecem informativos (`continue-on-error: true`).
+* **Cobertura:** gate efetivo de **10%** alinhado em `pytest.ini`, workflows, `.coveragerc` e `scripts/run_tests_with_coverage.sh`; meta futura documental de 65% (nao bloqueante). `scripts/setup_test_environment.sh` alinhado ao gate 10.
+* **Dependencias:** `requirements-dev.txt` atualizado.
+* **Teste novo:** `tests/unit/meta/test_check_diff_ruff.py`.
+
+---
+
+### RUNTIME, SHUTDOWN, ALERTAS, DERIVATIVOS E DIAGNOSTICO
+
+| Commit | Mudanca |
+|--------|---------|
+| `ca359a3` | Fix de runtime/shutdown: `HealthMonitor` e `HeartbeatManager` usam `Event.wait` cooperativo; `main.py` encerra `pipeline_health` e servidor HTTP de metricas/health no shutdown; `events/event_bus.py`, `event_memory.py`, `event_saver.py` (diagnostico de shutdown), `flow_analyzer/core.py`, `market_analysis/levels_registry.py`, `liquidity_heatmap.py`, `monitoring/pipeline_health.py`, `trading/outcome_tracker.py`, `trading/trade_buffer.py`, `orderbook_analyzer/core.py`, `config/settings.py` (`AI_ENABLED` opt-in e `ORDERBOOK_DECISION_MAX_AGE_SEC`). Testes: `test_ai_enabled_gate.py`, `test_health_loopback_and_shutdown.py`, `test_event_saver_shutdown_diagnostics.py`, `test_numeric_fail_closed_contract.py`, `test_orderbook_scheduling_order.py`, `test_trade_buffer_integrity.py`, entre outros. |
+| `b57e0b7` | `market_orchestrator/market_orchestrator.py` e `market_orchestrator/signals/signal_processor.py`: media de volume dos alertas institucionais usa somente janelas anteriores (`prior_volumes`), sem incluir a janela avaliada. Teste: `test_alert_avg_volume_prior_windows.py`. |
+| `4494796` | `common/backend_status.py` + `main.py`: log do status do backend nativo Rust no startup. Teste: `test_native_backend_status.py`. |
+| `28ae5f5` | `fetchers/context_collector.py`: derivativos ausentes viram `None` em vez de zero (fail-closed sem fabricacao). Testes: `test_context_collector_derivatives_none.py`, `test_derivatives_consumers_none.py`. |
+| `3c64732` | Novos scripts de diagnostico/execucao de sessoes paper: `scripts/diagnostics/audit_session.py`, `engineering_watchdog.py`, `engineering_wrapper.py`, `run_engineering_session.ps1`; ajustes em testes de thread pool, trade buffer e janela. |
+| `b8dd40a` | `scripts/diagnostics/engineering_wrapper.py`: gate `same_loop` por fence; testes `test_engineering_wrapper_same_loop_gate.py`, `test_audit_session_same_loop_integration.py`. |
+| `1181b65` | `scripts/diagnostics/engineering_wrapper.py`: captura bruta de orderbook e derivativos; teste `test_engineering_wrapper_raw_capture.py`. |
+| `a93b61a`, `916d8c7` | Estabilizacao dos testes de eventos/fallback (concorrencia, paths temporarios, crash matrix). |
+| `eb88d6d` | `tests/unit/test_time_manager_async.py`: `periodic_sync` espera evento em vez de sleep fixo. |
+| `7e30717`, `74563cf` | Testes de integracao hermeticos (mock de camada de transporte para cross-asset, macro provider e cloud hardening; isolamento de `test_updated_correlations` sob `__main__`). |
+| `0f66b76` | Correcao de 16 violacoes novas do Ruff no diff. |
+
+**Novos scripts/diagnostico em `scripts/diagnostics/` (+4):** `audit_session.py`, `engineering_watchdog.py`, `engineering_wrapper.py`, `run_engineering_session.ps1`. **Novo diretorio:** `scripts/continuity/` (`compare_replays.py`).
+
+---
+
+### TESTES ADICIONADOS NO PERIODO (27 arquivos novos)
+
+* **Continuidade/qualidade:** `test_continuity_quality_contract.py`, `test_continuity_tracker.py`, `test_continuity_warmup.py`, `test_continuity_signal_gate.py`, `test_continuity_queue_drop.py`, `test_continuity_feature_dataset.py`, `test_trade_dedup.py`, `test_trade_dedup_ingestion.py`, `tests/integration/test_continuity_replay_ab.py`.
+* **Paper trading:** `test_continuity_ledger_cohorts.py`, `test_continuity_paper_gate.py`.
+* **Rust/heatmap/orderbook:** `test_orderbook_rust_microstructure.py`, `test_heatmap_skip_renorm_equivalence.py`, `test_native_backend_status.py`, `test_orderbook_scheduling_order.py`, `test_numeric_fail_closed_contract.py`.
+* **Runtime/eventos:** `test_ai_enabled_gate.py`, `test_health_loopback_and_shutdown.py`, `test_event_saver_shutdown_diagnostics.py`.
+* **Alertas/derivativos:** `test_alert_avg_volume_prior_windows.py`, `test_context_collector_derivatives_none.py`, `test_derivatives_consumers_none.py`.
+* **Sinais/CI/diagnostico:** `test_shared_signal_window.py`, `tests/unit/meta/test_check_diff_ruff.py`, `test_engineering_wrapper_same_loop_gate.py`, `test_engineering_wrapper_raw_capture.py`, `test_audit_session_same_loop_integration.py`.
+
+**Contagens atuais (26/12/2026):** 382 arquivos `test_*.py` rastreados em `tests/` (411 `.py` no total): `unit/` 231 diretos (+ subpastas `meta/` 6 e `paper_trading/` 24), `integration/` 61 (+ `paper_trading/` 5), `e2e/` 13, `events/` 14, `payload/` 27, `golden/` 8. `scripts/` 32 arquivos diretos (`diagnostics/` 98, `analytics/` 26, `migration/` 15, etc.). `common/` 30 arquivos, `market_orchestrator/` 8 diretos.
+
+**Documentacao nova:** `docs/quality/CI_QUALITY_FOUNDATION.md`, `docs/audit/FECHAMENTO_INCREMENTAL_20261122.txt`, `docs/audit/REVISAO_SHARED_SIGNAL_WINDOW_20261122.txt`.
+
+**Estado do working tree (nao commitado em 26/12/2026):** 8 arquivos removidos em `dados/` (`dados/audit/compact_J21.json`, `klines_accept_futures.json`, `klines_fut_s1.json`, `klines_spot_s1.json`, `r4b_tabela_75_janelas.csv`, `windows_flat.csv`, `dados/o1_cohort_manifest.json`, `dados/r1_cohort_manifest.json`); arquivos nao rastreados: `ESTRUTURA_PASTAS.md`, 2 `.docx` novos em `Regras/` (`Relatorio_Tecnico_Evolucao_Quantitativa_Binance_Futures.docx`, `economia de tokens .docx`) e `desktop.ini`.
+
+---
+
+*Ultima atualizacao documental: 26/12/2026 (reconciliacao pos-`46cf134`; 29 commits ate HEAD `28ae5f5`) | Base de referencia: HEAD `28ae5f5`*
+
+---
+
+## Contrato de Integridade L2 Contínuo, OFI e Gates de Decisão (working tree 2026-12-27)
+
+> Alteracoes locais ainda nao commitadas sobre HEAD `2a2e1f2`. `CONTINUOUS_L2` permanece `False` em `market_orchestrator/capabilities.py` e o servico so e inicializado com `config.ENABLE_CONTINUOUS_L2` opt-in; sem opt-in o payload L2 e explicito `DISABLED`/fail-closed.
+
+* **Profundidade garantida por lado e por nivel (`orderbook_core/orderbook.py`):** o snapshot registra fronteira de cobertura (`_snapshot_bid_floor`/`_snapshot_ask_ceiling`) quando pode haver niveis ocultos na exchange; a poda local (`hard_cap = 2 * max_depth`) registra `_pruned_bid_max`/`_pruned_ask_min` e as flags `_bid_depth_truncated`/`_ask_depth_truncated`. `get_guaranteed_depth_counts()` conta apenas niveis acima da fronteira podada e dentro da cobertura do snapshot; `is_depth_guaranteed(N)`/`get_depth_validity()` retornam validade por lado e por profundidade com motivo explicito (`*_SNAPSHOT_BOUNDARY_BREACHED`, `*_PRUNED_FRONTIER_BREACHED`, `*_GUARANTEED_DEPTH_INSUFFICIENT`). Top 1 garantido e requisito minimo para Microprice/snapshot fresco; Top 5/10/20 sao bloqueados individualmente quando a fronteira e violada.
+* **Resync e refresh anti-loop (`orderbook_core/l2_sync.py`, `orderbook_core/l2_stream.py`):** cada snapshot carrega `sync_epoch` e respostas de epoca obsoleta sao descartadas; falhas de sequencia/`pu`/livro cruzado levam a `RESYNCING` com backoff exponencial; refresh por erosao de profundidade respeita `min_depth_resync_cooldown_ms` (default 10 s), `needs_depth_refresh` e limitado por `min(target_guaranteed_depth, capacidade_recuperavel_do_snapshot)` para nao entrar em loop quando o `snapshot_limit` e menor que a profundidade OFI pedida.
+* **OFI L2 rank-based (`orderbook_core/microstructure.py`):** semantica explicita `semantics="rank_based_l2_queue_ofi"` (Cont, Kukanov & Stoikov 2014 / Xu et al. 2019): compara fila na mesma posicao ordenada entre estados consecutivos, pondera por `w_i = 1/(1+alpha*i)` e normaliza pelo depth medio; reducoes de fila em Diff Depth nao sao rotuladas como execucao agressiva. `is_valid` exige profundidade visivel e garantida em ambos os lados/estados; com `require_full_depth=True`, campos numericos sao `None` quando invalido. Janela temporal ausente/invalida nunca e substituida por `last_delta` silenciosamente; o payload expoe `unavailable_reason` e `window_status`.
+* **Absorcao calibrada (`flow_analyzer/absorption.py`, `flow_analyzer/core.py`):** `reference_range_bps` usa ATR ou mediana causal de janelas anteriores fechadas; o fallback legado de 10 bps e marcado `quality_status="UNCALIBRATED_FALLBACK"`, `reference_range_calibrated=False` e `usable_for_decision=False`, bloqueando continuacao/zonas/IA; modo antigo sem OHLC fica `LEGACY_FLOW_ONLY` e tambem nao e decisorio. O payload compacto expoe `abs_q` e omite `abs_cont` quando nao usavel.
+* **Liquidity Sweep causal (`institutional/market_structure.py`, `market_orchestrator/analysis/institutional_analytics.py`):** baseline de volume usa apenas candles fechados anteriores; dominancia direcional exige >=55%; follow-through sem candle posterior permanece `PEND` (`follow_through_confirmed=None`) e so confirma em janela seguinte fechada (sem lookahead); cascata multi-nivel e exposta apenas como hipotese (`sw_casc_hyp`).
+* **Transporte ao quant/IA (`orderbook_core/l2_runtime.py`, `market_orchestrator/windows/window_processor.py`, payload):** snapshot L2 e lido sob lock do sync manager no fechamento da janela, propagado a `flow_metrics`, `macro_context`, `final_features`, FeatureStore (metadata de sync) e payload compacto (`l2_src`, `l2_sync_state`, `l2_ts_ms`, `l2_age_ms`, `l2_g_lvl`, `l2_unavail`, `microprice`, `ofi_l2_t5/t10/t20`, `l2_ofi_win`, `l2_depth_deg`). Livro stale/desincronizado/desabilitado retorna campos `None` com motivo explicito.
+* **Evidencias de teste:** `tests/unit/test_l2_hardening.py`, `tests/unit/test_l2_microstructure.py`, `tests/unit/test_l2_sync.py`, `tests/unit/test_l2_integration_concurrency.py`, `tests/integration/test_l2_e2e_window_pipeline.py` (transporte WS+REST Binance Futures simulado localmente, L2 desabilitado/stale/gap/shutdown) e suites de absorcao/sweep/payload/golden.
+
+---
+
+## Segregacao Experimental L2 e Validacao Pre-Commit (2026-12-28)
+
+> `CONTINUOUS_L2` permanece `False` em `market_orchestrator/capabilities.py` e `ENABLE_CONTINUOUS_L2` permanece `False` por padrao em `config/settings.py`.
+
+* **Contrato de segregacao (`orderbook_core/l2_contract.py`, nao rastreado ate commit):** classifica payloads L2 em `DISABLED`, `EXPERIMENTAL_NON_ELIGIBLE` e `DECISION_ELIGIBLE`. Exige `enabled=True`, `CONTINUOUS_L2=True` (lida dinamicamente), `is_synchronized=True`, `fresh_for_decision=True`, `unavailable_reason` ausente e `diagnostic_only != True`. Quando `CONTINUOUS_L2=False`, dados coletados em modo opt-in sao segregados em `l2_experimental` (`diagnostic_only=True`) e nao alimentam `l2_microstructure`, `FeatureStore`, absorcao, zonas, sweep ou payload da IA.
+* **Precedencia de motivo no payload compacto (`market_orchestrator/ai/payload_builder_compact.py`):** preserva `eligibility_reason` (ex.: `CAPABILITY_CONTINUOUS_L2_FALSE`) em vez de mascarar com `L2_DIAGNOSTIC_ONLY`, sem expor `microprice`/`ofi_l2` quando inelegivel.
+* **Novos arquivos L2 desta etapa:**
+  * `orderbook_core/l2_contract.py` — contrato central de elegibilidade e segregacao diagnostica L2.
+  * `tests/unit/test_l2_hardening.py` — testes de profundidade garantida, epoca de snapshot, anti-loop de resync e invariantes de livro.
+  * `tests/integration/test_l2_e2e_window_pipeline.py` — integracao E2E com transporte Binance simulado ate `window_processor` e `payload_builder_compact`.
+  * `tests/integration/test_l2_ab_isolation.py` — teste comparativo A/B (mesmos trades/janelas, L2 desligado vs experimental com `CONTINUOUS_L2=False`), cobrindo absorcao, zonas, sweep, sinais, `FeatureStore`, `build_compact_payload`, `build_ai_input`, `compress_payload_v3`, `build_semantic_payload_v3` e `guardrail_rewrap`.
+* **Auditoria de consumidores do evento `signal`:** `signal_adapter.py` (paper trading), `FeatureStore`, `export_signals.py` (CSV/MT5), `ai_payload_builder.py`, `payload_compressor_v3.py`, `semantic_payload_builder_v3.py` e `guardrail_rewrap` nao consomem nem vazam `l2_experimental`. `EventSaver`/`EventStore` persistem o dict bruto com `classification="EXPERIMENTAL_NON_ELIGIBLE"` e `diagnostic_only=True` apenas para diagnostico.
+* **Smoke live read-only (`BTCUSDT`, 300 s, harness fora do repo):** `status=PASSED`, `trades_accepted=3900`, `trades_processed=3900`, `trades_dropped=0`, `window_count_final=6`, `signals_written=2`, `l2_applied_events=2878`, `gaps=0`, `resyncs=0`, `reconnects=0`, `age_ms` P50=`53 ms`/P95=`99 ms`/P99=`108 ms`, `isolation_violations=0`. Nas 6 linhas do Parquet gerado: `l2_defense_score=None`, `l2_evidence_used=False`, `l2_evidence_status='NOT_PROVIDED'`, `l2_decision_eligible=False`, `l2_classification='EXPERIMENTAL_NON_ELIGIBLE'`.
+* **Pendencias (nao concluidas):**
+  * Soak prolongado (ex.: 2–6 h) com `event_origin=live_only` e validacao live separada de gaps, resyncs, reconexoes e sweeps (`fault_injected`).
+  * Replays A/B historicos em `tests/integration/test_continuity_replay_ab.py`: artefatos `messages.jsonl` / `reconnect_metadata.json` de 2026-12-12 estao ausentes (apenas `harness/obs_runner.py` existe no diretorio default).
+  * Execucao completa da suite geral sob carga controlada (investigacao anterior isolada nao reproduziu o timeout em `test_trade_buffer_integrity.py` nem o p99 > 500 us em `test_forced_liquidation_benchmark.py`).

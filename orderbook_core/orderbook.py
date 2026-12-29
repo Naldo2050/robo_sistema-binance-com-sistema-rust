@@ -255,6 +255,19 @@ class OrderBook:
         self.last_update_time: datetime = datetime.now()
         self._bids_dict: Dict[float, float] = {}  # price -> quantity
         self._asks_dict: Dict[float, float] = {}  # price -> quantity
+        self._bid_depth_truncated: bool = False
+        self._ask_depth_truncated: bool = False
+        # Fronteiras de profundidade garantida:
+        # - _snapshot_bid_floor / _snapshot_ask_ceiling: limite conhecido do snapshot REST
+        #   quando o snapshot pode não conter o livro inteiro da exchange.
+        # - _pruned_bid_max / _pruned_ask_min: preço extremo já descartado localmente
+        #   pelo hard_cap (qualquer preço <= _pruned_bid_max ou >= _pruned_ask_min
+        #   pode conter níveis existentes na exchange que não receberam novo delta).
+        self._snapshot_limit: Optional[int] = None
+        self._snapshot_bid_floor: Optional[float] = None
+        self._snapshot_ask_ceiling: Optional[float] = None
+        self._pruned_bid_max: Optional[float] = None
+        self._pruned_ask_min: Optional[float] = None
         self._lock = threading.RLock()
         self.circuit_breaker = None
 
@@ -469,11 +482,17 @@ class OrderBook:
     ) -> Tuple[List[Tuple[float, float]], List[Tuple[float, float]]]:
         """Aplica delta já validado pelo sincronizador L2 (Binance USD-M Futures).
 
-        Atualiza os dicionários internos e reconstrói listas ordenadas sob lock.
-        Retorna ``(prev_top_bids, prev_top_asks)`` antes da alteração? Não —
-        para máxima eficiência em OFI, o chamador deve ler ``snapshot_top_levels``
-        antes ou usar o retorno ``(new_bids, new_asks)`` após aplicar.
+        - Evita realocar objetos ``Order`` existentes: reutiliza instâncias por
+          preço e só reordena o lado efetivamente alterado.
+        - Aplica política de memória limitada com rastreamento explícito de
+          truncamento (``_bid_depth_truncated`` / ``_ask_depth_truncated``):
+          mantém margem de ``2 * max_depth`` antes de podar níveis muito
+          distantes para evitar que níveis temporariamente fora do top sejam
+          perdidos sem novo delta.
         """
+        hard_cap = self.max_depth * 2
+        ts_val = (event_time_ms / 1000.0) if (event_time_ms is not None and event_time_ms > 0) else time.time()
+
         with self._lock:
             bids_changed = False
             for p, q in bids_delta:
@@ -498,16 +517,52 @@ class OrderBook:
                         asks_changed = True
 
             if bids_changed:
+                existing_bids = {o.price: o for o in self.bids}
                 sorted_bids = sorted(self._bids_dict.items(), key=lambda x: x[0], reverse=True)
-                if len(sorted_bids) > self.max_depth:
-                    sorted_bids = sorted_bids[: self.max_depth]
-                self.bids = [Order(price=p, quantity=q) for p, q in sorted_bids]
+                if len(sorted_bids) > hard_cap:
+                    pruned_bids = sorted_bids[hard_cap:]
+                    max_pruned_b = max(p for p, _ in pruned_bids)
+                    if self._pruned_bid_max is None or max_pruned_b > self._pruned_bid_max:
+                        self._pruned_bid_max = max_pruned_b
+                    for stale_p, _ in pruned_bids:
+                        self._bids_dict.pop(stale_p, None)
+                    sorted_bids = sorted_bids[:hard_cap]
+                    self._bid_depth_truncated = True
+                top_bids = sorted_bids[: self.max_depth]
+                new_bids: List[Order] = []
+                for p, q in top_bids:
+                    ord_obj = existing_bids.get(p)
+                    if ord_obj is not None:
+                        ord_obj.quantity = q
+                        ord_obj.timestamp = ts_val
+                        new_bids.append(ord_obj)
+                    else:
+                        new_bids.append(Order(price=p, quantity=q, timestamp=ts_val))
+                self.bids = new_bids
 
             if asks_changed:
+                existing_asks = {o.price: o for o in self.asks}
                 sorted_asks = sorted(self._asks_dict.items(), key=lambda x: x[0])
-                if len(sorted_asks) > self.max_depth:
-                    sorted_asks = sorted_asks[: self.max_depth]
-                self.asks = [Order(price=p, quantity=q) for p, q in sorted_asks]
+                if len(sorted_asks) > hard_cap:
+                    pruned_asks = sorted_asks[hard_cap:]
+                    min_pruned_a = min(p for p, _ in pruned_asks)
+                    if self._pruned_ask_min is None or min_pruned_a < self._pruned_ask_min:
+                        self._pruned_ask_min = min_pruned_a
+                    for stale_p, _ in pruned_asks:
+                        self._asks_dict.pop(stale_p, None)
+                    sorted_asks = sorted_asks[:hard_cap]
+                    self._ask_depth_truncated = True
+                top_asks = sorted_asks[: self.max_depth]
+                new_asks: List[Order] = []
+                for p, q in top_asks:
+                    ord_obj = existing_asks.get(p)
+                    if ord_obj is not None:
+                        ord_obj.quantity = q
+                        ord_obj.timestamp = ts_val
+                        new_asks.append(ord_obj)
+                    else:
+                        new_asks.append(Order(price=p, quantity=q, timestamp=ts_val))
+                self.asks = new_asks
 
             self.last_update_id = int(final_update_id)
             if event_time_ms is not None and event_time_ms > 0:
@@ -532,6 +587,222 @@ class OrderBook:
                 [(o.price, o.quantity) for o in self.bids[:n]],
                 [(o.price, o.quantity) for o in self.asks[:n]],
             )
+
+    def apply_snapshot_bounds(
+        self,
+        raw_bid_count: int,
+        raw_ask_count: int,
+        *,
+        snapshot_limit: Optional[int] = None,
+    ) -> None:
+        """Registra as fronteiras de conhecimento estabelecidas pelo snapshot REST.
+
+        - Se ``snapshot_limit`` foi informado e o lado trouxe estritamente menos
+          níveis que ``snapshot_limit``, sabemos que não existiam níveis ocultos
+          além do último nível retornado pela exchange naquele instante.
+        - Caso contrário (modo conservador fail-closed: ``len >= snapshot_limit``
+          ou ``snapshot_limit is None``), qualquer nível além do extremo do
+          snapshot pode existir na exchange sem jamais ter emitido delta.
+        - Se o próprio snapshot excedeu ``max_depth``, ``self.bids`` foi truncado
+          em ``max_depth``; nesse caso a fronteira visível garantida também é
+          limitada por ``self.bids[-1].price`` / ``self.asks[-1].price``.
+        """
+        with self._lock:
+            self._snapshot_limit = int(snapshot_limit) if (snapshot_limit is not None and snapshot_limit > 0) else None
+            self._pruned_bid_max = None
+            self._pruned_ask_min = None
+            self._bid_depth_truncated = False
+            self._ask_depth_truncated = False
+
+            # Se _bids_dict excedeu hard_cap no snapshot, poda e marca fronteira
+            hard_cap = self.max_depth * 2
+            if len(self._bids_dict) > hard_cap:
+                sb = sorted(self._bids_dict.keys(), reverse=True)
+                pruned_b = sb[hard_cap:]
+                self._pruned_bid_max = max(pruned_b)
+                for sp in pruned_b:
+                    self._bids_dict.pop(sp, None)
+                self._bid_depth_truncated = True
+
+            if len(self._asks_dict) > hard_cap:
+                sa = sorted(self._asks_dict.keys())
+                pruned_a = sa[hard_cap:]
+                self._pruned_ask_min = min(pruned_a)
+                for sp in pruned_a:
+                    self._asks_dict.pop(sp, None)
+                self._ask_depth_truncated = True
+
+            if (
+                self._snapshot_limit is not None
+                and raw_bid_count < self._snapshot_limit
+                and len(self.bids) == len(self._bids_dict)
+            ):
+                self._snapshot_bid_floor = None
+            else:
+                # Fronteira inferior conhecida dos bids visíveis/retidos
+                self._snapshot_bid_floor = min(self._bids_dict.keys()) if self._bids_dict else None
+
+            if (
+                self._snapshot_limit is not None
+                and raw_ask_count < self._snapshot_limit
+                and len(self.asks) == len(self._asks_dict)
+            ):
+                self._snapshot_ask_ceiling = None
+            else:
+                self._snapshot_ask_ceiling = max(self._asks_dict.keys()) if self._asks_dict else None
+
+    def _is_bid_price_guaranteed_locked(self, price: float) -> bool:
+        if self._snapshot_bid_floor is not None and price < self._snapshot_bid_floor:
+            return False
+        if self._pruned_bid_max is not None and price <= self._pruned_bid_max:
+            return False
+        return True
+
+    def _is_ask_price_guaranteed_locked(self, price: float) -> bool:
+        if self._snapshot_ask_ceiling is not None and price > self._snapshot_ask_ceiling:
+            return False
+        if self._pruned_ask_min is not None and price >= self._pruned_ask_min:
+            return False
+        return True
+
+    def get_guaranteed_depth_counts(self) -> Tuple[int, int]:
+        """Retorna ``(guaranteed_bid_levels, guaranteed_ask_levels)`` entre os níveis visíveis.
+
+        Um nível visível ``self.bids[i]`` só é garantido se estiver estritamente
+        acima de qualquer preço podado localmente (``> _pruned_bid_max``) e dentro
+        da cobertura inicial do snapshot (``>= _snapshot_bid_floor``). Como todo
+        preço desconhecido na exchange está fora dessa zona (logo estritamente
+        pior que todos os níveis garantidos), ter ``g >= N`` níveis visíveis
+        nessa zona prova matematicamente que nenhum nível desconhecido ou
+        descartado poderia pertencer ao Top ``N``.
+        """
+        with self._lock:
+            g_bid = 0
+            for o in self.bids:
+                if self._is_bid_price_guaranteed_locked(o.price):
+                    g_bid += 1
+                else:
+                    break
+
+            g_ask = 0
+            for o in self.asks:
+                if self._is_ask_price_guaranteed_locked(o.price):
+                    g_ask += 1
+                else:
+                    break
+
+            return g_bid, g_ask
+
+    def _side_breach_reason_locked(self, side: str, guaranteed_count: int, required: int) -> Optional[str]:
+        if guaranteed_count >= required:
+            return None
+        s = side.upper()
+        if s == "BID":
+            if not self.bids:
+                return "BID_EMPTY"
+            if self._pruned_bid_max is not None and (
+                len(self.bids) <= guaranteed_count
+                or any(o.price <= self._pruned_bid_max for o in self.bids)
+                or self._bid_depth_truncated
+            ):
+                if self._snapshot_bid_floor is None or (
+                    self._pruned_bid_max >= self._snapshot_bid_floor
+                ):
+                    return "BID_PRUNED_FRONTIER_BREACHED"
+            if self._snapshot_bid_floor is not None:
+                return "BID_SNAPSHOT_BOUNDARY_BREACHED"
+            if len(self.bids) < required:
+                return "BID_INSUFFICIENT_VISIBLE_LEVELS"
+            return "BID_GUARANTEED_DEPTH_INSUFFICIENT"
+        else:
+            if not self.asks:
+                return "ASK_EMPTY"
+            if self._pruned_ask_min is not None and (
+                len(self.asks) <= guaranteed_count
+                or any(o.price >= self._pruned_ask_min for o in self.asks)
+                or self._ask_depth_truncated
+            ):
+                if self._snapshot_ask_ceiling is None or (
+                    self._pruned_ask_min <= self._snapshot_ask_ceiling
+                ):
+                    return "ASK_PRUNED_FRONTIER_BREACHED"
+            if self._snapshot_ask_ceiling is not None:
+                return "ASK_SNAPSHOT_BOUNDARY_BREACHED"
+            if len(self.asks) < required:
+                return "ASK_INSUFFICIENT_VISIBLE_LEVELS"
+            return "ASK_GUARANTEED_DEPTH_INSUFFICIENT"
+
+    def is_depth_guaranteed(self, levels: int) -> Tuple[bool, Optional[str]]:
+        """Verifica se o Top ``levels`` é matematicamente garantido em ambos os lados."""
+        req = max(1, int(levels))
+        with self._lock:
+            g_bid, g_ask = self.get_guaranteed_depth_counts()
+            b_reason = self._side_breach_reason_locked("BID", g_bid, req)
+            a_reason = self._side_breach_reason_locked("ASK", g_ask, req)
+            if b_reason is None and a_reason is None:
+                return True, None
+            if b_reason and a_reason:
+                return False, f"{b_reason};{a_reason}"
+            return False, (b_reason or a_reason)
+
+    def get_depth_validity(
+        self,
+        requested_depths: Tuple[int, ...] = (1, 5, 10, 20),
+    ) -> Dict[str, Any]:
+        """Retorna estado detalhado de validade por lado e por profundidade solicitada."""
+        with self._lock:
+            g_bid, g_ask = self.get_guaranteed_depth_counts()
+            max_req = max(requested_depths) if requested_depths else 20
+            b_max_reason = self._side_breach_reason_locked("BID", g_bid, max_req)
+            a_max_reason = self._side_breach_reason_locked("ASK", g_ask, max_req)
+            depths_map: Dict[str, Dict[str, Any]] = {}
+            for d in sorted({max(1, int(x)) for x in requested_depths}):
+                b_r = self._side_breach_reason_locked("BID", g_bid, d)
+                a_r = self._side_breach_reason_locked("ASK", g_ask, d)
+                valid_d = b_r is None and a_r is None
+                reason_d = None if valid_d else (f"{b_r};{a_r}" if (b_r and a_r) else (b_r or a_r))
+                depths_map[f"top_{d}"] = {
+                    "levels": d,
+                    "is_valid": valid_d,
+                    "bid_valid": b_r is None,
+                    "ask_valid": a_r is None,
+                    "reason": reason_d,
+                }
+            return {
+                "guaranteed_bid_levels": g_bid,
+                "guaranteed_ask_levels": g_ask,
+                "guaranteed_min_levels": min(g_bid, g_ask),
+                "visible_bid_levels": len(self.bids),
+                "visible_ask_levels": len(self.asks),
+                "known_bid_dict_levels": len(self._bids_dict),
+                "known_ask_dict_levels": len(self._asks_dict),
+                "snapshot_limit": self._snapshot_limit,
+                "snapshot_bid_floor": self._snapshot_bid_floor,
+                "snapshot_ask_ceiling": self._snapshot_ask_ceiling,
+                "pruned_bid_max": self._pruned_bid_max,
+                "pruned_ask_min": self._pruned_ask_min,
+                "sides": {
+                    "bid": {
+                        "guaranteed_levels": g_bid,
+                        "visible_levels": len(self.bids),
+                        "truncated": self._bid_depth_truncated,
+                        "snapshot_boundary": self._snapshot_bid_floor,
+                        "pruned_boundary": self._pruned_bid_max,
+                        "status_for_max_requested": "VALID" if b_max_reason is None else "DEGRADED",
+                        "reason": b_max_reason,
+                    },
+                    "ask": {
+                        "guaranteed_levels": g_ask,
+                        "visible_levels": len(self.asks),
+                        "truncated": self._ask_depth_truncated,
+                        "snapshot_boundary": self._snapshot_ask_ceiling,
+                        "pruned_boundary": self._pruned_ask_min,
+                        "status_for_max_requested": "VALID" if a_max_reason is None else "DEGRADED",
+                        "reason": a_max_reason,
+                    },
+                },
+                "depths": depths_map,
+            }
 
     # --- Basic accessors ---
 
@@ -901,6 +1172,13 @@ class OrderBook:
             self.asks = []
             self._bids_dict = {}
             self._asks_dict = {}
+            self._bid_depth_truncated = False
+            self._ask_depth_truncated = False
+            self._snapshot_limit = None
+            self._snapshot_bid_floor = None
+            self._snapshot_ask_ceiling = None
+            self._pruned_bid_max = None
+            self._pruned_ask_min = None
             self.last_update_id = 0
             self.last_update_time = datetime.now()
 

@@ -80,6 +80,12 @@ class EventBus:
         'T', 'E', 'time', 'created_at',  # Campos de timestamp da Binance
     }
     
+    # 🆕 Durações/idades em ms (precisão crítica intacta, mas NUNCA são epoch timestamps)
+    DURATION_PRECISION_FIELDS = {
+        'age_ms', 'duration_ms', 'cluster_duration_ms',
+        'age_at_consume_ms', 'cache_age_ms', 'decision_max_age_ms',
+        'snapshot_offset_ms', 'window_duration_ms', 'processing_time_ms',
+    }
     # 🆕 Campos que precisam de 8 casas decimais (volumes BTC)
     BTC_PRECISION_FIELDS = {
         'volume', 'qty', 'q', 'delta', 'delta_btc', 'cvd',
@@ -282,8 +288,13 @@ class EventBus:
         """
         key_lower = key.lower()
         
-        # Timestamps: NUNCA normalizar (preservar milissegundos)
-        if key in self.CRITICAL_PRECISION_FIELDS or 'timestamp' in key_lower or 'epoch' in key_lower:
+        # Timestamps e durações: NUNCA normalizar (preservar milissegundos)
+        if (
+            key in self.CRITICAL_PRECISION_FIELDS
+            or key in self.DURATION_PRECISION_FIELDS
+            or 'timestamp' in key_lower
+            or 'epoch' in key_lower
+        ):
             return None  # Não normalizar
         
         # Volumes BTC: 8 casas decimais
@@ -354,8 +365,20 @@ class EventBus:
             if cleaned in preserve_strings:
                 return value  # ✅ Retorna string original sem normalizar
         
-        # 🆕 Tenta normalizar timestamp se for campo de tempo
-        if key in self.CRITICAL_PRECISION_FIELDS or 'timestamp' in key.lower() or 'time' in key.lower():
+        # 🆕 Tenta normalizar timestamp apenas se for campo real de epoch/data-hora
+        # (nunca converter durações/idades em ms como age_ms, duration_ms ou timeframe)
+        key_l = key.lower()
+        is_duration_or_non_epoch = (
+            key in self.DURATION_PRECISION_FIELDS
+            or 'age' in key_l
+            or 'duration' in key_l
+            or 'offset_ms' in key_l
+            or 'processing_time' in key_l
+            or key_l == 'timeframe'
+        )
+        if not is_duration_or_non_epoch and (
+            key in self.CRITICAL_PRECISION_FIELDS or 'timestamp' in key_l or 'time' in key_l
+        ):
             normalized_ts = self._normalize_timestamp(value)
             if normalized_ts is not None:
                 return normalized_ts

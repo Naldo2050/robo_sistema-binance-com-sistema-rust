@@ -454,6 +454,23 @@ class EnhancedMarketBot:
         )
         self._async_loop_thread.start()
 
+        # Serviço L2 contínuo (opt-in via config.ENABLE_CONTINUOUS_L2; default False
+        # para preservar contratos fail-closed até validação live).
+        self.l2_service: Optional[Any] = None
+        self._l2_task: Optional[asyncio.Task] = None
+        if getattr(config, "ENABLE_CONTINUOUS_L2", False):
+            try:
+                from orderbook_core.l2_runtime import L2MicrostructureService
+                self.l2_service = L2MicrostructureService(
+                    symbol=self.symbol,
+                    max_depth=int(getattr(config, "L2_MAX_DEPTH", 1000)),
+                    update_speed=str(getattr(config, "L2_UPDATE_SPEED", "100ms")),
+                )
+                logging.info(f"📘 L2MicrostructureService inicializado (opt-in) para {self.symbol}")
+            except Exception as _l2_err:
+                self.l2_service = None
+                logging.warning(f"⚠️ Falha ao inicializar L2MicrostructureService: {_l2_err}")
+
         self.last_valid_vp: Optional[Dict[str, Any]] = None
         self.last_valid_vp_time: float = 0.0
 
@@ -2222,11 +2239,13 @@ class EnhancedMarketBot:
             ob = event_data.get("orderbook_data", {}) or {}
             sr = event_data.get("zone_context", {}) or {}
             volume_ratio = float(flow.get("volume_ratio", 0) or 0)
-            absorption_score = abs(float(
-                flow.get("absorption_analysis", {}).get(
-                    "current_absorption", {}
-                ).get("index", 0) or 0
-            ))
+            cur_abs = (
+                flow.get("absorption_analysis", {}).get("current_absorption", {}) or {}
+            )
+            if isinstance(cur_abs, dict) and cur_abs.get("usable_for_decision") is False:
+                absorption_score = 0.0
+            else:
+                absorption_score = abs(float(cur_abs.get("index", 0) or 0 if isinstance(cur_abs, dict) else 0))
             whale_activity = abs(float(flow.get("whale_delta", 0) or 0)) > 0.5
             near_sr = bool(sr) or bool(event_data.get("near_level"))
             ob_imbalance = abs(float(ob.get("imbalance", 0) or 0)) > 0.7
@@ -2727,6 +2746,34 @@ class EnhancedMarketBot:
 
         EnhancedMarketBot._enrich_orderbook_metrics(signal, ob_event)
 
+        # Propaga snapshot L2 SOMENTE se decisoriamente elegível pelo contrato.
+        # Coleta experimental/desabilitada fica segregada em l2_experimental.
+        _l2_payload = (
+            signal.get("l2_microstructure")
+            or macro_context.get("l2_microstructure")
+            or (flow_metrics.get("l2_microstructure") if isinstance(flow_metrics, dict) else None)
+        )
+        if _l2_payload is None and hasattr(self, "get_l2_microstructure_payload"):
+            _l2_payload = self.get_l2_microstructure_payload(now_ms=close_ms)
+        if isinstance(_l2_payload, dict):
+            from orderbook_core.l2_contract import (
+                annotate_l2_payload,
+                is_l2_decision_eligible,
+                segregate_l2_diagnostic,
+            )
+
+            _l2_ann = annotate_l2_payload(_l2_payload) or _l2_payload
+            if is_l2_decision_eligible(_l2_ann):
+                signal["l2_microstructure"] = _l2_ann
+                signal["l2_decision_eligible"] = True
+            else:
+                signal.pop("l2_microstructure", None)
+                signal["l2_decision_eligible"] = False
+                if not isinstance(signal.get("l2_experimental"), dict):
+                    _l2_seg = segregate_l2_diagnostic(_l2_ann)
+                    if isinstance(_l2_seg, dict):
+                        signal["l2_experimental"] = _l2_seg
+
         # ====== Institutional Analytics ======
         if self.institutional_analytics is not None:
             try:
@@ -2773,13 +2820,69 @@ class EnhancedMarketBot:
                         if mme and mme > 0:
                             _emas[f"ema_21_{tf_name}"] = mme
 
-                # Construir candles_df do histórico OHLC
+                # Construir candles_df do histórico OHLC (preservando contrato SessionVWAP)
                 _candles_df = None
-                if self.pattern_ohlc_history and len(self.pattern_ohlc_history) >= 5:
+                if self.pattern_ohlc_history and len(self.pattern_ohlc_history) >= 4:
                     try:
                         _candles_df = pd.DataFrame(list(self.pattern_ohlc_history))
                     except Exception:
                         pass
+
+                # Construir candle fechado da janela atual com métricas de fluxo e L2
+                # (consumido exclusivamente por MarketStructureDetector sem alterar SessionVWAP)
+                _current_closed_candle = None
+                try:
+                    from orderbook_core.l2_runtime import extract_validated_l2_ofi
+                    _curr_ohlc = (
+                        (enriched_snapshot or {}).get("ohlc")
+                        or signal.get("contextual_snapshot", {}).get("ohlc")
+                        or {}
+                    )
+                    if isinstance(_curr_ohlc, dict) and float(_curr_ohlc.get("close", 0) or 0) > 0:
+                        _ts_open = int(
+                            _curr_ohlc.get("open_time")
+                            or _curr_ohlc.get("timestamp")
+                            or (close_ms - 60_000)
+                        )
+                        _vol_tot = float(
+                            (enriched_snapshot or {}).get("volume_total")
+                            or (total_buy_volume + total_sell_volume)
+                            or 0.0
+                        )
+                        from orderbook_core.l2_contract import is_l2_decision_eligible
+
+                        _l2_for_candle = signal.get("l2_microstructure")
+                        _l2_candle_eligible = bool(
+                            is_l2_decision_eligible(_l2_for_candle)
+                        )
+                        _ofi_5s = (
+                            extract_validated_l2_ofi(
+                                _l2_for_candle, depth=10, window="5s"
+                            )
+                            if _l2_candle_eligible
+                            else None
+                        )
+                        _current_closed_candle = {
+                            "timestamp": _ts_open,
+                            "open_time": _ts_open,
+                            "close_time": int(close_ms),
+                            "open": float(_curr_ohlc.get("open", _curr_ohlc.get("close", 0.0))),
+                            "high": float(_curr_ohlc.get("high", 0.0)),
+                            "low": float(_curr_ohlc.get("low", 0.0)),
+                            "close": float(_curr_ohlc.get("close", 0.0)),
+                            "volume": _vol_tot,
+                            "buy_volume": float(total_buy_volume),
+                            "sell_volume": float(total_sell_volume),
+                            "cvd_delta": float(total_buy_volume - total_sell_volume),
+                            "ofi_normalized": _ofi_5s,
+                            "l2_decision_eligible": bool(
+                                _l2_candle_eligible and _ofi_5s is not None
+                            ),
+                            "timeframe": "1m",
+                            "is_closed": True,
+                        }
+                except Exception as _cc_err:
+                    logging.debug(f"Falha ao construir current_closed_candle: {_cc_err}")
 
                 # Construir trades_df da janela
                 _trades_df = None
@@ -2823,6 +2926,7 @@ class EnhancedMarketBot:
                     window_close_ms=close_ms,
                     time_manager=self.time_manager,
                     positioning_data=_positioning,
+                    current_closed_candle=_current_closed_candle,
                 )
                 _t_inst_ms = (time.perf_counter() - _t_inst_start) * 1000
 
@@ -3346,8 +3450,32 @@ class EnhancedMarketBot:
             except Exception as e:
                 logging.error(f"Erro ao verificar toques em zonas: {e}")
 
+    def get_l2_microstructure_payload(
+        self, now_ms: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """Retorna snapshot consistente de microestrutura L2 (ativo ou explicitamente desabilitado)."""
+        from orderbook_core.l2_contract import annotate_l2_payload
+        from orderbook_core.l2_runtime import build_disabled_l2_payload
+
+        l2_svc = getattr(self, "l2_service", None)
+        if l2_svc is None:
+            return build_disabled_l2_payload(
+                getattr(self, "symbol", "UNKNOWN"),
+                now_ms=now_ms,
+                reason="L2_SERVICE_DISABLED",
+            )
+        payload = l2_svc.get_metrics_payload(now_ms=now_ms)
+        return annotate_l2_payload(payload) or payload
+
     def _update_histories(
-        self, enriched: Dict[str, Any], ml_payload: Dict[str, Any]
+        self,
+        enriched: Dict[str, Any],
+        ml_payload: Dict[str, Any],
+        *,
+        buy_volume: Optional[float] = None,
+        sell_volume: Optional[float] = None,
+        ofi_normalized: Optional[float] = None,
+        l2_decision_eligible: bool = False,
     ) -> None:
         window_volume = enriched.get("volume_total", 0.0)
         window_delta = enriched.get("delta_fechamento", 0.0)
@@ -3412,20 +3540,30 @@ class EnhancedMarketBot:
                 except (TypeError, ValueError):
                     candle_volume = 0.0
                 with self._history_lock:
-                    self.pattern_ohlc_history.append(
-                        {
-                            "timestamp": ts_open,
-                            "open_time": ts_open,
-                            "close_time": ts_close,
-                            "open": float(ohlc.get("open", ohlc.get("close", 0.0))),
-                            "high": float(ohlc.get("high", 0.0)),
-                            "low": float(ohlc.get("low", 0.0)),
-                            "close": float(ohlc.get("close", 0.0)),
-                            "volume": candle_volume,
-                            "timeframe": "1m",
-                            "is_closed": True,
-                        }
-                    )
+                    candle_entry: Dict[str, Any] = {
+                        "timestamp": ts_open,
+                        "open_time": ts_open,
+                        "close_time": ts_close,
+                        "open": float(ohlc.get("open", ohlc.get("close", 0.0))),
+                        "high": float(ohlc.get("high", 0.0)),
+                        "low": float(ohlc.get("low", 0.0)),
+                        "close": float(ohlc.get("close", 0.0)),
+                        "volume": candle_volume,
+                        "timeframe": "1m",
+                        "is_closed": True,
+                    }
+                    b_vol = buy_volume if buy_volume is not None else enriched.get("volume_compra")
+                    s_vol = sell_volume if sell_volume is not None else enriched.get("volume_venda")
+                    if b_vol is not None:
+                        candle_entry["buy_volume"] = float(b_vol)
+                    if s_vol is not None:
+                        candle_entry["sell_volume"] = float(s_vol)
+                    if b_vol is not None and s_vol is not None:
+                        candle_entry["cvd_delta"] = float(b_vol) - float(s_vol)
+                    if ofi_normalized is not None and l2_decision_eligible is True:
+                        candle_entry["ofi_normalized"] = float(ofi_normalized)
+                        candle_entry["l2_decision_eligible"] = True
+                    self.pattern_ohlc_history.append(candle_entry)
         except Exception as e:
             logging.warning(
                 f"Falha ao registrar OHLC em pattern_ohlc_history: {e!r}"
@@ -4352,7 +4490,23 @@ class EnhancedMarketBot:
                 except Exception as e:
                     logging.warning(f"Falha ao parar EventSaver: {e}")
 
-            # 4) Encerrar loop asyncio dedicado do OrderBookAnalyzer + executor
+            # 4) Encerrar serviço L2 contínuo cooperativamente (se habilitado)
+            try:
+                l2_svc = getattr(self, "l2_service", None)
+                if l2_svc is not None:
+                    await l2_svc.stream.stop()
+                l2_task = getattr(self, "_l2_task", None)
+                if l2_task is not None and not l2_task.done():
+                    l2_task.cancel()
+                    try:
+                        await asyncio.wait_for(l2_task, timeout=2.0)
+                    except (asyncio.CancelledError, asyncio.TimeoutError):
+                        pass
+                self._l2_task = None
+            except Exception as e:
+                logging.debug(f"Falha ao parar L2MicrostructureService: {e}")
+
+            # 5) Encerrar loop asyncio dedicado do OrderBookAnalyzer + executor
             try:
                 if (
                     hasattr(self, "orderbook_analyzer")
@@ -4439,6 +4593,13 @@ class EnhancedMarketBot:
                 "(modo assíncrono, refatorado em módulos)..."
             )
             print("═" * 80)
+
+            # Inicia stream L2 contínuo cooperativo apenas quando opt-in habilitado
+            if getattr(self, "l2_service", None) is not None and getattr(self, "_l2_task", None) is None:
+                self._l2_task = asyncio.create_task(
+                    self.l2_service.stream.run(),
+                    name=f"l2_stream_{self.symbol}",
+                )
 
             # RobustConnectionManager agora é totalmente assíncrono (aiohttp)
             await self.connection_manager.connect()

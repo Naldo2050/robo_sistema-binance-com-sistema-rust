@@ -128,18 +128,80 @@ def compute_level_ofi_delta(
     *,
     levels: int = 10,
     distance_weight_alpha: float = 0.5,
+    prev_guaranteed_bid: Optional[int] = None,
+    prev_guaranteed_ask: Optional[int] = None,
+    curr_guaranteed_bid: Optional[int] = None,
+    curr_guaranteed_ask: Optional[int] = None,
+    require_full_depth: bool = False,
 ) -> Dict[str, Any]:
-    """Calcula o delta OFI multinível entre dois estados consecutivos do livro L2.
+    """Calcula o delta OFI multinível (rank-based) entre dois estados consecutivos L2.
 
-    Args:
-        prev_bids / curr_bids: listas ordenadas decrescente por preço [(p, q), ...]
-        prev_asks / curr_asks: listas ordenadas crescente por preço [(p, q), ...]
-        levels: número de níveis (ex.: 5, 10, 20)
-        distance_weight_alpha: fator de decaimento w_i = 1 / (1 + alpha * i).
-            Use 0.0 para pesos iguais.
+    Semântica rank-based (Cont, Kukanov & Stoikov 2014 / Xu et al. 2019):
+    Compara a fila na posição ordenada ``i in [0, levels - 1]`` entre ``t-1`` e ``t``:
+    - Bid ``e^b_i``: ``+q_curr`` se ``p_curr > p_prev``; ``q_curr - q_prev`` se
+      ``p_curr == p_prev``; ``-q_prev`` se ``p_curr < p_prev``.
+    - Ask ``e^a_i``: ``+q_curr`` se ``p_curr < p_prev``; ``q_curr - q_prev`` se
+      ``p_curr == p_prev``; ``-q_prev`` se ``p_curr > p_prev``.
+    - ``OFI_i = e^b_i - e^a_i``, ponderado por ``w_i = 1 / (1 + alpha * i)``.
+
+    Integridade de profundidade:
+    ``is_valid`` só é ``True`` quando ambos os estados (``prev`` e ``curr``) e
+    ambos os lados (``bid`` e ``ask``) possuem pelo menos ``levels`` níveis
+    visíveis E dentro da fronteira matematicamente garantida do book. Quando
+    ``require_full_depth=True`` e ``not is_valid``, os campos numéricos de OFI
+    retornam ``None`` para impedir uso de resultado parcial/contaminado.
     """
     n_levels = max(1, int(levels))
     alpha = max(0.0, float(distance_weight_alpha))
+
+    vis_prev_ok = (len(prev_bids) >= n_levels) and (len(prev_asks) >= n_levels)
+    vis_curr_ok = (len(curr_bids) >= n_levels) and (len(curr_asks) >= n_levels)
+    sufficient_depth = vis_prev_ok and vis_curr_ok
+
+    p_gb = len(prev_bids) if prev_guaranteed_bid is None else int(prev_guaranteed_bid)
+    p_ga = len(prev_asks) if prev_guaranteed_ask is None else int(prev_guaranteed_ask)
+    c_gb = len(curr_bids) if curr_guaranteed_bid is None else int(curr_guaranteed_bid)
+    c_ga = len(curr_asks) if curr_guaranteed_ask is None else int(curr_guaranteed_ask)
+
+    bid_guaranteed_ok = (p_gb >= n_levels) and (c_gb >= n_levels)
+    ask_guaranteed_ok = (p_ga >= n_levels) and (c_ga >= n_levels)
+    depth_guaranteed = bid_guaranteed_ok and ask_guaranteed_ok
+    is_valid = bool(sufficient_depth and depth_guaranteed)
+
+    reasons: List[str] = []
+    if not bid_guaranteed_ok:
+        reasons.append(f"BID_GUARANTEED_DEPTH_INSUFFICIENT(prev={p_gb},curr={c_gb},req={n_levels})")
+    elif len(prev_bids) < n_levels or len(curr_bids) < n_levels:
+        reasons.append(f"BID_VISIBLE_DEPTH_INSUFFICIENT(prev={len(prev_bids)},curr={len(curr_bids)},req={n_levels})")
+    if not ask_guaranteed_ok:
+        reasons.append(f"ASK_GUARANTEED_DEPTH_INSUFFICIENT(prev={p_ga},curr={c_ga},req={n_levels})")
+    elif len(prev_asks) < n_levels or len(curr_asks) < n_levels:
+        reasons.append(f"ASK_VISIBLE_DEPTH_INSUFFICIENT(prev={len(prev_asks)},curr={len(curr_asks)},req={n_levels})")
+    unavailable_reason = ";".join(reasons) if reasons else None
+
+    if require_full_depth and not is_valid:
+        return {
+            "levels": n_levels,
+            "is_valid": False,
+            "sufficient_depth": sufficient_depth,
+            "depth_guaranteed": depth_guaranteed,
+            "bid_guaranteed_ok": bid_guaranteed_ok,
+            "ask_guaranteed_ok": ask_guaranteed_ok,
+            "unavailable_reason": unavailable_reason or "INSUFFICIENT_GUARANTEED_DEPTH",
+            "available_bid_levels": len(curr_bids),
+            "available_ask_levels": len(curr_asks),
+            "guaranteed_bid_levels": c_gb,
+            "guaranteed_ask_levels": c_ga,
+            "ofi_raw": None,
+            "ofi_weighted": None,
+            "ofi_normalized": None,
+            "ofi_weighted_normalized": None,
+            "bid_queue_delta": None,
+            "ask_queue_delta": None,
+            "norm_depth": 0.0,
+            "weighted_norm_depth": 0.0,
+            "semantics": "rank_based_l2_queue_ofi",
+        }
 
     raw_ofi = 0.0
     weighted_ofi = 0.0
@@ -224,6 +286,16 @@ def compute_level_ofi_delta(
 
     return {
         "levels": n_levels,
+        "is_valid": is_valid,
+        "sufficient_depth": sufficient_depth,
+        "depth_guaranteed": depth_guaranteed,
+        "bid_guaranteed_ok": bid_guaranteed_ok,
+        "ask_guaranteed_ok": ask_guaranteed_ok,
+        "unavailable_reason": unavailable_reason,
+        "available_bid_levels": len(curr_bids),
+        "available_ask_levels": len(curr_asks),
+        "guaranteed_bid_levels": c_gb,
+        "guaranteed_ask_levels": c_ga,
         "ofi_raw": raw_ofi,
         "ofi_weighted": weighted_ofi,
         "ofi_normalized": max(-1.0, min(1.0, ofi_norm)) if ofi_norm is not None else None,
@@ -233,6 +305,8 @@ def compute_level_ofi_delta(
         "bid_queue_delta": bid_flow_sum,
         "ask_queue_delta": ask_flow_sum,
         "norm_depth": norm_depth,
+        "weighted_norm_depth": weighted_norm_depth,
+        "semantics": "rank_based_l2_queue_ofi",
     }
 
 
@@ -272,8 +346,12 @@ class L2MicrostructureTracker:
             d: deque(maxlen=max_ofi_samples) for d in self.depths
         }
         self._last_delta: Dict[int, Dict[str, Any]] = {}
+        self._depth_currently_valid: Dict[int, bool] = {d: False for d in self.depths}
+        self._last_invalid_depth_ts: Dict[int, Optional[int]] = {d: None for d in self.depths}
+        self._last_invalid_reason: Dict[int, Optional[str]] = {d: "NO_UPDATES" for d in self.depths}
         self._microprice_history: Deque[MicropricePoint] = deque(maxlen=max_microprice_history)
         self._last_microprice: Optional[MicropricePoint] = None
+        self._microprice_unavailable_reason: Optional[str] = "NO_UPDATES"
         self._last_update_ms: Optional[int] = None
         self._updates_count: int = 0
         self._is_synchronized: bool = False
@@ -293,6 +371,10 @@ class L2MicrostructureTracker:
         *,
         timestamp_ms: Optional[int] = None,
         is_synchronized: bool = True,
+        prev_guaranteed_bid: Optional[int] = None,
+        prev_guaranteed_ask: Optional[int] = None,
+        curr_guaranteed_bid: Optional[int] = None,
+        curr_guaranteed_ask: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Processa atualização validada do Order Book L2 e atualiza OFI e Microprice."""
         if not is_synchronized:
@@ -308,9 +390,22 @@ class L2MicrostructureTracker:
         else:
             ts_ms = int(time.time() * 1000)
 
-        # Calcula Microprice
+        p_gb = prev_guaranteed_bid if prev_guaranteed_bid is not None else getattr(event, "prev_guaranteed_bid", None)
+        p_ga = prev_guaranteed_ask if prev_guaranteed_ask is not None else getattr(event, "prev_guaranteed_ask", None)
+        c_gb = curr_guaranteed_bid if curr_guaranteed_bid is not None else getattr(event, "curr_guaranteed_bid", None)
+        c_ga = curr_guaranteed_ask if curr_guaranteed_ask is not None else getattr(event, "curr_guaranteed_ask", None)
+
+        top1_guaranteed = (
+            (c_gb is None or int(c_gb) >= 1)
+            and (c_ga is None or int(c_ga) >= 1)
+            and bool(curr_bids)
+            and bool(curr_asks)
+        )
+
+        # Calcula Microprice somente se Top 1 é matematicamente garantido nos dois lados
         mp: Optional[MicropricePoint] = None
-        if curr_bids and curr_asks:
+        mp_reason: Optional[str] = None
+        if top1_guaranteed:
             mp = compute_microprice(
                 curr_bids[0][0],
                 curr_bids[0][1],
@@ -319,8 +414,12 @@ class L2MicrostructureTracker:
                 is_synchronized=True,
                 timestamp_ms=ts_ms,
             )
+            if mp is None:
+                mp_reason = "INVALID_TOP_OF_BOOK_VALUES"
+        else:
+            mp_reason = f"TOP1_GUARANTEED_DEPTH_INSUFFICIENT(bid={c_gb},ask={c_ga})"
 
-        # Calcula OFI por profundidade configurada
+        # Calcula OFI estrito por profundidade configurada
         deltas: Dict[int, Dict[str, Any]] = {}
         for d in self.depths:
             deltas[d] = compute_level_ofi_delta(
@@ -330,6 +429,11 @@ class L2MicrostructureTracker:
                 curr_asks,
                 levels=d,
                 distance_weight_alpha=self.distance_weight_alpha,
+                prev_guaranteed_bid=p_gb,
+                prev_guaranteed_ask=p_ga,
+                curr_guaranteed_bid=c_gb,
+                curr_guaranteed_ask=c_ga,
+                require_full_depth=True,
             )
 
         cutoff_ms = ts_ms - self.max_window_ms
@@ -341,39 +445,65 @@ class L2MicrostructureTracker:
             if mp is not None:
                 self._last_microprice = mp
                 self._microprice_history.append(mp)
+                self._microprice_unavailable_reason = None
+            else:
+                self._last_microprice = None
+                self._microprice_unavailable_reason = mp_reason
 
             for d, info in deltas.items():
                 self._last_delta[d] = info
                 q = self._ofi_samples[d]
-                w_norm_d = sum(
-                    (1.0 / (1.0 + self.distance_weight_alpha * i))
-                    * 0.5
-                    * (
-                        (float(prev_bids[i][1]) if i < len(prev_bids) else 0.0)
-                        + (float(curr_bids[i][1]) if i < len(curr_bids) else 0.0)
-                        + (float(prev_asks[i][1]) if i < len(prev_asks) else 0.0)
-                        + (float(curr_asks[i][1]) if i < len(curr_asks) else 0.0)
-                    )
-                    for i in range(min(d, max(len(prev_bids), len(curr_bids), len(prev_asks), len(curr_asks))))
-                )
-                q.append(
-                    _OFISample(
-                        ts_ms=ts_ms,
-                        ofi_raw=float(info["ofi_raw"]),
-                        ofi_weighted=float(info["ofi_weighted"]),
-                        norm_depth=float(info["norm_depth"]),
-                        weighted_norm_depth=w_norm_d,
-                    )
-                )
                 while q and q[0].ts_ms < cutoff_ms:
                     q.popleft()
+                if info.get("is_valid") is True:
+                    self._depth_currently_valid[d] = True
+                    q.append(
+                        _OFISample(
+                            ts_ms=ts_ms,
+                            ofi_raw=float(info["ofi_raw"]),
+                            ofi_weighted=float(info["ofi_weighted"]),
+                            norm_depth=float(info["norm_depth"]),
+                            weighted_norm_depth=float(info["weighted_norm_depth"]),
+                        )
+                    )
+                else:
+                    self._depth_currently_valid[d] = False
+                    self._last_invalid_depth_ts[d] = ts_ms
+                    self._last_invalid_reason[d] = str(info.get("unavailable_reason") or "INSUFFICIENT_GUARANTEED_DEPTH")
 
         return {
             "status": "VALID",
             "timestamp_ms": ts_ms,
             "microprice": mp.to_dict() if mp is not None else None,
+            "microprice_unavailable_reason": mp_reason,
             "ofi": {f"top_{d}": deltas[d] for d in self.depths},
         }
+
+    def explain_ofi_window_status(
+        self,
+        *,
+        levels: int = 10,
+        window_sec: float = 5.0,
+        now_ms: Optional[int] = None,
+    ) -> Tuple[bool, Optional[str]]:
+        """Explica por que uma janela OFI está válida ou indisponível."""
+        with self._lock:
+            if not self._is_synchronized:
+                return False, "UNSYNCHRONIZED"
+            if levels not in self._ofi_samples:
+                return False, "UNCONFIGURED_DEPTH"
+            if not self._depth_currently_valid.get(levels, False):
+                return False, self._last_invalid_reason.get(levels) or "INSUFFICIENT_GUARANTEED_DEPTH"
+            ref = int(now_ms) if now_ms is not None else (self._last_update_ms or int(time.time() * 1000))
+            cutoff = ref - int(window_sec * 1000)
+            last_bad = self._last_invalid_depth_ts.get(levels)
+            if last_bad is not None and last_bad >= cutoff:
+                return False, f"DEPTH_BREACHED_IN_WINDOW:{self._last_invalid_reason.get(levels)}"
+            samples = self._ofi_samples[levels]
+            has_sample = any(s.ts_ms >= cutoff for s in reversed(samples))
+            if not has_sample:
+                return False, "NO_SAMPLES_IN_WINDOW"
+            return True, None
 
     def get_ofi_window_metrics(
         self,
@@ -382,15 +512,12 @@ class L2MicrostructureTracker:
         window_sec: float = 5.0,
         now_ms: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Retorna OFI agregado na janela temporal para a profundidade especificada."""
+        """Retorna OFI agregado na janela temporal somente se a profundidade foi garantida em toda a janela."""
         with self._lock:
-            if not self._is_synchronized:
-                return None
-            if levels not in self._ofi_samples:
+            ok, _ = self.explain_ofi_window_status(levels=levels, window_sec=window_sec, now_ms=now_ms)
+            if not ok:
                 return None
             samples = self._ofi_samples[levels]
-            if not samples:
-                return None
             ref = int(now_ms) if now_ms is not None else (self._last_update_ms or int(time.time() * 1000))
             cutoff = ref - int(window_sec * 1000)
 
@@ -418,12 +545,14 @@ class L2MicrostructureTracker:
 
             return {
                 "levels": levels,
+                "is_valid": True,
                 "window_sec": window_sec,
                 "sample_count": count,
                 "ofi_raw": raw_sum,
                 "ofi_weighted": weighted_sum,
                 "ofi_normalized": ofi_norm,
                 "ofi_weighted_normalized": w_norm,
+                "semantics": "rank_based_l2_queue_ofi",
                 "attribution_note": "depth_queue_change_only_not_execution_confirmed",
             }
 
@@ -436,6 +565,7 @@ class L2MicrostructureTracker:
                     "is_synchronized": False,
                     "timestamp_ms": self._last_update_ms,
                     "microprice": None,
+                    "microprice_unavailable_reason": "UNSYNCHRONIZED",
                     "ofi_l2": None,
                     "updates_count": self._updates_count,
                 }
@@ -444,12 +574,28 @@ class L2MicrostructureTracker:
             ofi_by_depth: Dict[str, Dict[str, Any]] = {}
             for d in self.depths:
                 win_map: Dict[str, Any] = {}
+                win_status: Dict[str, Any] = {}
                 for w in self.windows_sec:
                     key = f"{int(w)}s" if float(w).is_integer() else f"{w}s"
-                    win_map[key] = self.get_ofi_window_metrics(levels=d, window_sec=w, now_ms=now_ms)
+                    metrics_w = self.get_ofi_window_metrics(levels=d, window_sec=w, now_ms=now_ms)
+                    ok_w, reason_w = self.explain_ofi_window_status(levels=d, window_sec=w, now_ms=now_ms)
+                    win_map[key] = metrics_w
+                    win_status[key] = {
+                        "is_valid": ok_w,
+                        "unavailable_reason": reason_w,
+                        "window_sec": w,
+                    }
                 ofi_by_depth[f"top_{d}"] = {
+                    "levels": d,
+                    "is_depth_valid": bool(self._depth_currently_valid.get(d, False)),
+                    "unavailable_reason": (
+                        None
+                        if self._depth_currently_valid.get(d, False)
+                        else self._last_invalid_reason.get(d)
+                    ),
                     "last_delta": self._last_delta.get(d),
                     "windows": win_map,
+                    "window_status": win_status,
                 }
 
             return {
@@ -458,8 +604,10 @@ class L2MicrostructureTracker:
                 "timestamp_ms": self._last_update_ms,
                 "updates_count": self._updates_count,
                 "microprice": mp,
+                "microprice_unavailable_reason": self._microprice_unavailable_reason,
                 "ofi_l2": ofi_by_depth,
                 "metric_type": "l2_queue_ofi",
+                "semantics": "rank_based_l2_queue_ofi",
                 "attribution_note": "Diff depth changes do not isolate cancellations from executions.",
             }
 
@@ -472,9 +620,14 @@ class L2MicrostructureTracker:
         with self._lock:
             for q in self._ofi_samples.values():
                 q.clear()
+            for d in self.depths:
+                self._depth_currently_valid[d] = False
+                self._last_invalid_depth_ts[d] = None
+                self._last_invalid_reason[d] = "NO_UPDATES"
             self._last_delta.clear()
             self._microprice_history.clear()
             self._last_microprice = None
+            self._microprice_unavailable_reason = "NO_UPDATES"
             self._last_update_ms = None
             self._updates_count = 0
             self._is_synchronized = False
