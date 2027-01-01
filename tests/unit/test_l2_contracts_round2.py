@@ -28,7 +28,11 @@ from market_orchestrator.continuity import WindowEnvelope
 from market_orchestrator.market_orchestrator import EnhancedMarketBot
 from market_orchestrator.windows.window_processor import process_window_snapshot
 from orderbook_core.l2_contract import annotate_l2_payload, segregate_l2_diagnostic
-from orderbook_core.l2_runtime import L2MicrostructureService, build_disabled_l2_payload
+from orderbook_core.l2_runtime import (
+    L2MicrostructureService,
+    build_disabled_l2_payload,
+    build_unavailable_l2_payload,
+)
 
 
 def _make_snapshot(last_u: int, ts_ms: int, base_bid: float = 50000.0, depth: int = 25) -> Dict[str, Any]:
@@ -378,9 +382,16 @@ async def test_window_pipeline_delivers_microprice_series_to_quant_and_handles_i
         assert "l2_microstructure" not in sig_err
         assert "l2_microstructure" not in features[-1]["features"]
         assert "microprice_dynamics" not in (sig_err.get("institutional_analytics") or {})
+        # F5: falha operacional distingue-se de serviço desabilitado (enabled=True, state=ERROR)
+        assert sig_err["l2_experimental"]["enabled"] is True
+        assert sig_err["l2_experimental"]["l2_sync"]["state"] == "ERROR"
+        assert sig_err["l2_experimental"]["classification"] == "EXPERIMENTAL_NON_ELIGIBLE"
         assert sig_err["l2_experimental"]["unavailable_reason"] == "L2_SNAPSHOT_ERROR"
+        assert sig_err["l2_experimental"]["is_synchronized"] is False
+        assert sig_err["l2_experimental"]["fresh_for_decision"] is False
         assert sig_err["l2_experimental"]["microprice"] is None
         assert sig_err["l2_experimental"]["microprice_series"] is None
+        assert sig_err["l2_experimental"]["ofi_l2"] is None
 
         compact_err = build_compact_payload(sig_err)
         assert compact_err["ob"]["l2_eligible"] is False
@@ -692,6 +703,418 @@ def test_skill_bridge_abs_cont_distinguishes_missing_none_and_zero():
     for bad in (True, False, float("nan"), float("inf"), "abc"):
         r_bad = skill.execute({"trigger": "ABS", "regime": {"mode": "RB"}, "flow": {**base_flow, "abs_cont": bad}})
         assert r_bad["cont_prob"] is None
+
+
+def test_f1_l2_runtime_mid_price_not_overwritten_by_history_and_missing_microprice(monkeypatch):
+    ts = int(time.time() * 1000) - 500
+    svc = L2MicrostructureService(symbol="BTCUSDT", snapshot_limit=100, max_depth=100)
+    svc.sync_manager.start_buffering()
+    assert svc.apply_snapshot(_make_snapshot(100, ts - 2000, base_bid=50000.0, depth=25)) is True
+    # Atualiza no nível ~50000.5 (grava ponto histórico com mid_price=50000.5)
+    assert svc.on_depth_update(
+        _make_update(99, 101, 98, ts - 1000, "4.0", "2.0", base_bid=50000.0),
+        received_at_ms=ts - 1000,
+    ) is True
+    # Move o book atual para ~50100.5 (como 25 < snapshot_limit=100, não há fronteira oculta)
+    assert svc.on_depth_update(
+        {
+            "e": "depthUpdate",
+            "s": "BTCUSDT",
+            "U": 102,
+            "u": 102,
+            "pu": 101,
+            "E": ts - 200,
+            "T": ts - 200,
+            "b": [[f"{50100.0:.1f}", "3.0"]],
+            "a": [[f"{50001.0 + i:.1f}", "0"] for i in range(25)]
+                 + [[f"{50101.0 + i:.1f}", "2.0"] for i in range(25)],
+        },
+        received_at_ms=ts - 200,
+    ) is True
+    assert svc.orderbook.get_mid_price() == pytest.approx(50100.5)
+
+    monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
+    payload_now = svc.get_metrics_payload(now_ms=ts)
+    assert payload_now["mid_price"] == pytest.approx(50100.5)
+    assert payload_now["microprice_series"][0]["mid_price"] == pytest.approx(50000.5)
+
+    # Caso com microprice atual ausente (mp=None): mid_price vem do orderbook atual, nunca do histórico
+    monkeypatch.setattr(
+        svc.tracker,
+        "get_snapshot",
+        lambda now_ms=None: {
+            "microprice": None,
+            "microprice_unavailable_reason": "ZERO_QTY",
+            "ofi_l2": None,
+            "timestamp_ms": ts - 200,
+        },
+    )
+    payload_no_mp = svc.get_metrics_payload(now_ms=ts)
+    assert payload_no_mp["microprice"] is None
+    assert payload_no_mp["microprice_unavailable_reason"] == "ZERO_QTY"
+    assert payload_no_mp["mid_price"] == pytest.approx(50100.5)
+    assert payload_no_mp["microprice_series"][0]["mid_price"] == pytest.approx(50000.5)
+
+
+def test_f2_ai_runner_build_payload_to_groq_summary_mp_series_and_mp_dyn(monkeypatch):
+    from market_orchestrator.ai.ai_runner import AIRunner
+    from market_orchestrator.ai.analyzer_qwen import AIAnalyzer
+
+    ts = int(time.time() * 1000) - 500
+    l2_base = {
+        "symbol": "BTCUSDT",
+        "source": "binance_futures_l2_ws",
+        "enabled": True,
+        "is_synchronized": True,
+        "fresh_for_decision": True,
+        "unavailable_reason": None,
+        "microprice": 50000.6,
+        "microprice_dev_bps": 0.2,
+        "microprice_series": [
+            {"ts_ms": ts - 200, "microprice": 50000.4, "mid_price": 50000.5, "dev_bps": -0.2},
+            {"ts_ms": ts - 100, "microprice": 50000.6, "mid_price": 50000.5, "dev_bps": 0.2},
+        ],
+    }
+    mp_dyn = {
+        "decision_eligible": True,
+        "count": 2,
+        "latest_microprice": 50000.6,
+        "latest_dev_bps": 0.2,
+        "mean_dev_bps": 0.0,
+        "slope_dev_bps": 0.4,
+        "max_abs_dev_bps": 0.2,
+        "span_ms": 100,
+        "timestamp_ms": ts - 100,
+        "unit": "usd_and_bps",
+        "source": "binance_futures_l2_ws",
+    }
+    runner = AIRunner.create()
+
+    # 1) Experimental (CONTINUOUS_L2=False): nada L2 contínuo sobrevive até _build_groq_payload_summary
+    monkeypatch.setattr(cap, "CONTINUOUS_L2", False)
+    compact_exp = runner.build_payload({
+        "symbol": "BTCUSDT",
+        "epoch_ms": ts,
+        "l2_experimental": l2_base,
+        "institutional_analytics": {"microprice_dynamics": mp_dyn},
+    })
+    groq_exp = AIAnalyzer._build_groq_payload_summary(compact_exp)
+    for k in ("microprice", "microprice_dev_bps", "mp_series", "mp_series_unit", "mp_dyn"):
+        assert k not in compact_exp["ob"]
+        assert k not in groq_exp.get("ob", {})
+
+    # 2) Elegível simulado (CONTINUOUS_L2=True): mp_series e mp_dyn sobrevivem até _build_groq_payload_summary
+    monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
+    compact_elig = runner.build_payload({
+        "symbol": "BTCUSDT",
+        "epoch_ms": ts,
+        "l2_microstructure": l2_base,
+        "institutional_analytics": {"microprice_dynamics": mp_dyn},
+    })
+    groq_elig = AIAnalyzer._build_groq_payload_summary(compact_elig)
+    assert len(groq_elig["ob"]["mp_series"]) == 2
+    assert groq_elig["ob"]["mp_series_unit"] == "ts_ms,usd,bps"
+    assert groq_elig["ob"]["mp_dyn"]["n"] == 2
+    assert groq_elig["ob"]["mp_dyn"]["unit"] == "bps"
+    assert groq_elig["ob"]["microprice"] == pytest.approx(50000.6)
+    assert groq_elig["ob"]["microprice_dev_bps"] == pytest.approx(0.2)
+
+    # 3) Defesa em profundidade: se l2_eligible=False, _build_groq_payload_summary bloqueia mp_series/mp_dyn
+    tampered = {
+        **compact_elig,
+        "ob": {**compact_elig["ob"], "l2_eligible": False},
+    }
+    groq_tampered = AIAnalyzer._build_groq_payload_summary(tampered)
+    for k in ("microprice", "microprice_dev_bps", "mp_series", "mp_series_unit", "mp_dyn"):
+        assert k not in groq_tampered.get("ob", {})
+
+
+def test_f3_microstructure_depth_breach_does_not_contaminate_new_epoch_after_resync():
+    from orderbook_core.l2_sync import ParsedDepthEvent
+    from orderbook_core.microstructure import L2MicrostructureTracker
+
+    tracker = L2MicrostructureTracker(depths=(5, 10), windows_sec=(5.0,))
+    t0 = 1_798_500_000_000
+
+    # Época 1: profundidade garantida insuficiente em top_10 causa breach
+    ev1 = ParsedDepthEvent(
+        symbol="BTCUSDT",
+        first_update_id=101,
+        final_update_id=101,
+        prev_final_update_id=100,
+        event_time_ms=t0,
+        transaction_time_ms=t0,
+        bids=(),
+        asks=(),
+        received_at_ms=t0,
+    )
+    bids_small = [(50000.0 - i, 1.0) for i in range(6)]
+    asks_small = [(50001.0 + i, 1.0) for i in range(6)]
+    tracker.on_book_update(
+        bids_small,
+        asks_small,
+        bids_small,
+        asks_small,
+        event=ev1,
+        is_synchronized=True,
+        prev_guaranteed_bid=6,
+        prev_guaranteed_ask=6,
+        curr_guaranteed_bid=6,
+        curr_guaranteed_ask=6,
+    )
+    ok_e1, reason_e1 = tracker.explain_ofi_window_status(levels=10, window_sec=5.0, now_ms=t0 + 100)
+    assert ok_e1 is False and "INSUFFICIENT" in str(reason_e1)
+
+    # Perda de sincronização limpa _last_invalid_depth_ts e amostras da época 1
+    tracker.mark_unsynchronized()
+    ok_unsync, reason_unsync = tracker.explain_ofi_window_status(levels=10, window_sec=5.0, now_ms=t0 + 500)
+    assert ok_unsync is False and reason_unsync == "UNSYNCHRONIZED"
+
+    # Nova época (dentro dos mesmos 5s do breach da época 1) com profundidade válida e 1 amostra
+    t1 = t0 + 1000
+    ev2 = ParsedDepthEvent(
+        symbol="BTCUSDT",
+        first_update_id=201,
+        final_update_id=201,
+        prev_final_update_id=200,
+        event_time_ms=t1,
+        transaction_time_ms=t1,
+        bids=(),
+        asks=(),
+        received_at_ms=t1,
+    )
+    bids_full = [(51000.0 - i, 2.0) for i in range(12)]
+    asks_full = [(51001.0 + i, 2.0) for i in range(12)]
+    tracker.on_book_update(
+        bids_full,
+        asks_full,
+        bids_full,
+        asks_full,
+        event=ev2,
+        is_synchronized=True,
+        prev_guaranteed_bid=12,
+        prev_guaranteed_ask=12,
+        curr_guaranteed_bid=12,
+        curr_guaranteed_ask=12,
+    )
+    # Com amostras válidas na época 2, NÃO deve herdar DEPTH_BREACHED_IN_WINDOW da época 1
+    ok_e2, reason_e2 = tracker.explain_ofi_window_status(levels=10, window_sec=5.0, now_ms=t1 + 100)
+    assert ok_e2 is True and reason_e2 is None
+
+    # Mas se a época 2 for consultada numa janela sem amostras (ou após mark_unsynchronized), continua inválida
+    tracker.mark_unsynchronized()
+    tracker._is_synchronized = True
+    tracker._depth_currently_valid[10] = True
+    ok_empty, reason_empty = tracker.explain_ofi_window_status(levels=10, window_sec=5.0, now_ms=t1 + 200)
+    assert ok_empty is False and reason_empty == "NO_SAMPLES_IN_WINDOW"
+
+
+def test_f5_operational_error_distinguished_from_disabled_service():
+    ts = int(time.time() * 1000) - 500
+    disabled = build_disabled_l2_payload("BTCUSDT", now_ms=ts)
+    assert disabled["enabled"] is False
+    assert disabled["l2_sync"]["state"] == "DISABLED"
+    assert disabled["classification"] == "DISABLED"
+    assert disabled["decision_eligible"] is False
+
+    err = build_unavailable_l2_payload("BTCUSDT", now_ms=ts, reason="L2_SNAPSHOT_ERROR")
+    assert err["enabled"] is True
+    assert err["l2_sync"]["state"] == "ERROR"
+    assert err["classification"] == "EXPERIMENTAL_NON_ELIGIBLE"
+    assert err["decision_eligible"] is False
+    assert err["is_synchronized"] is False
+    assert err["fresh_for_decision"] is False
+    assert err["unavailable_reason"] == "L2_SNAPSHOT_ERROR"
+    assert err["microprice"] is None
+    assert err["microprice_series"] is None
+    assert err["ofi_l2"] is None
+
+
+def test_f6_prompt_and_payloads_distinguish_legacy_unavailable_and_eligible_abs_idx():
+    from market_orchestrator.ai.analyzer_qwen import SYSTEM_PROMPT
+
+    assert "flow.abs_idx" in SYSTEM_PROMPT
+    assert "abs_idx_usable=false" in SYSTEM_PROMPT
+    assert "btc_per_usdt_range" in SYSTEM_PROMPT
+    assert "0.0" in SYSTEM_PROMPT
+
+    # Elegível (0.0 e 0.72), indisponível e legado no payload otimizado (sem envio à IA)
+    opt_elig_zero = AIPayloadOptimizer.optimize({
+        "symbol": "BTCUSDT",
+        "indice_absorcao": 15.0,
+        "fluxo_continuo": {"absorption_analysis": {"current_absorption": {"index": 0.0, "usable_for_decision": True}}},
+    })
+    assert opt_elig_zero["flow"]["abs_idx"] == 0.0
+    assert opt_elig_zero["flow"]["abs_idx_usable"] is True
+
+    opt_unavail = AIPayloadOptimizer.optimize({
+        "symbol": "BTCUSDT",
+        "indice_absorcao": 15.0,
+        "fluxo_continuo": {"absorption_analysis": {"current_absorption": {"index": 0.72, "usable_for_decision": False}}},
+    })
+    assert "abs_idx" not in opt_unavail["flow"]
+    assert opt_unavail["flow"]["abs_idx_usable"] is False
+
+    opt_legacy_only = AIPayloadOptimizer.optimize({
+        "symbol": "BTCUSDT",
+        "indice_absorcao": 15.0,
+        "fluxo_continuo": {"order_flow": {"flow_imbalance": 0.1}},
+    })
+    assert "abs_idx" not in opt_legacy_only["flow"]
+    assert opt_legacy_only["flow"]["abs_idx_usable"] is False
+
+
+def test_h1_l2_runtime_rejects_future_seconds_string_and_float_timestamps(monkeypatch):
+    ts = int(time.time() * 1000) - 500
+    svc = L2MicrostructureService(symbol="BTCUSDT", snapshot_limit=50, max_depth=50)
+    svc.sync_manager.start_buffering()
+    assert svc.apply_snapshot(_make_snapshot(100, ts - 1000, base_bid=50000.0, depth=25)) is True
+    assert svc.on_depth_update(
+        _make_update(99, 101, 98, ts - 100, "4.0", "2.0", base_bid=50000.0),
+        received_at_ms=ts - 100,
+    ) is True
+
+    # Injeta timestamps inválidos no histórico retornado pelo tracker (fronteira defensiva)
+    monkeypatch.setattr(
+        svc.tracker,
+        "get_microprice_history",
+        lambda limit=10: [
+            {"timestamp_ms": 1_798_500_000, "microprice": 50000.4, "mid_price": 50000.5, "deviation_bps": -0.2},  # segundos
+            {"timestamp_ms": ts + 60_000, "microprice": 50000.9, "mid_price": 50000.5, "deviation_bps": 0.8},     # futuro > +5s
+            {"timestamp_ms": str(ts - 100), "microprice": 50000.6, "mid_price": 50000.5, "deviation_bps": 0.2},   # string
+            {"timestamp_ms": float(ts - 100), "microprice": 50000.6, "mid_price": 50000.5, "deviation_bps": 0.2}, # float
+            {"timestamp_ms": ts - 100, "microprice": 50000.7, "mid_price": 50000.5, "deviation_bps": 0.4},        # válido
+        ],
+    )
+    monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
+    payload = svc.get_metrics_payload(now_ms=ts)
+    assert payload["microprice_series"] == [
+        {"ts_ms": ts - 100, "microprice": 50000.7, "mid_price": 50000.5, "dev_bps": 0.4}
+    ]
+
+
+def test_h2_compact_payload_drops_stale_mp_dyn_when_signal_reused(monkeypatch):
+    ts = int(time.time() * 1000) - 500
+    monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
+
+    l2_new = {
+        "symbol": "BTCUSDT",
+        "source": "binance_futures_l2_ws",
+        "enabled": True,
+        "is_synchronized": True,
+        "fresh_for_decision": True,
+        "unavailable_reason": None,
+        "microprice": 50010.6,
+        "microprice_dev_bps": 0.2,
+        "microprice_series": [
+            {"ts_ms": ts - 100, "microprice": 50010.6, "mid_price": 50010.5, "dev_bps": 0.2},
+        ],
+    }
+    stale_mp_dyn = {
+        "decision_eligible": True,
+        "count": 2,
+        "mean_dev_bps": 1.5,
+        "slope_dev_bps": 3.0,
+        "max_abs_dev_bps": 3.0,
+        "span_ms": 100,
+        "timestamp_ms": ts - 60_000,  # janela antiga reutilizada
+    }
+    compact_stale = build_compact_payload({
+        "symbol": "BTCUSDT",
+        "epoch_ms": ts,
+        "l2_microstructure": l2_new,
+        "institutional_analytics": {"microprice_dynamics": stale_mp_dyn},
+    })
+    assert "mp_series" in compact_stale["ob"]
+    assert "mp_dyn" not in compact_stale["ob"]
+
+    fresh_mp_dyn = {**stale_mp_dyn, "timestamp_ms": ts - 100}
+    compact_fresh = build_compact_payload({
+        "symbol": "BTCUSDT",
+        "epoch_ms": ts,
+        "l2_microstructure": l2_new,
+        "institutional_analytics": {"microprice_dynamics": fresh_mp_dyn},
+    })
+    assert compact_fresh["ob"]["mp_dyn"]["ts_ms"] == ts - 100
+
+
+def test_h3_concurrent_mark_unsynchronized_cannot_split_snapshot_and_history(monkeypatch):
+    import threading
+
+    ts = int(time.time() * 1000) - 500
+    svc = L2MicrostructureService(symbol="BTCUSDT", snapshot_limit=50, max_depth=50)
+    svc.sync_manager.start_buffering()
+    assert svc.apply_snapshot(_make_snapshot(100, ts - 1000, base_bid=50000.0, depth=25)) is True
+    assert svc.on_depth_update(
+        _make_update(99, 101, 98, ts - 100, "4.0", "2.0", base_bid=50000.0),
+        received_at_ms=ts - 100,
+    ) is True
+
+    monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
+    entered_snapshot = threading.Event()
+    disconnect_returned = threading.Event()
+    orig_get_snapshot = svc.tracker.get_snapshot
+
+    def _wrapped_get_snapshot(now_ms=None):
+        res = orig_get_snapshot(now_ms=now_ms)
+        entered_snapshot.set()
+        # Aguarda brevemente: se on_disconnect não estiver protegido pelos mesmos locks, ele limparia _microprice_history aqui
+        disconnect_returned.wait(timeout=0.05)
+        return res
+
+    monkeypatch.setattr(svc.tracker, "get_snapshot", _wrapped_get_snapshot)
+
+    def _disconnector():
+        entered_snapshot.wait(timeout=1.0)
+        svc.on_disconnect("concurrent_drop")
+        disconnect_returned.set()
+
+    t = threading.Thread(target=_disconnector)
+    t.start()
+    payload = svc.get_metrics_payload(now_ms=ts)
+    t.join(timeout=2.0)
+
+    # Leitura consistente: ou está sincronizado com histórico presente, ou desconectado sem métricas
+    if payload["is_synchronized"]:
+        assert payload["microprice"] is not None
+        assert isinstance(payload["microprice_series"], list) and len(payload["microprice_series"]) == 1
+    else:
+        assert payload["decision_eligible"] is False
+        assert payload["microprice"] is None
+        assert payload["microprice_series"] is None
+    # Após retorno da thread, serviço está claramente desconectado e inelegível
+    after = svc.get_metrics_payload(now_ms=ts)
+    assert after["is_synchronized"] is False
+    assert after["decision_eligible"] is False
+    assert after["microprice_series"] is None
+
+
+def test_h4_slope_dev_bps_is_simple_delta_without_division_by_dt(monkeypatch):
+    ts = int(time.time() * 1000) - 500
+    monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
+    engine = InstitutionalAnalyticsEngine(symbol="BTCUSDT")
+    res = engine.compute_all(
+        current_price=50000.5,
+        flow_metrics={
+            "l2_microstructure": {
+                "symbol": "BTCUSDT",
+                "source": "binance_futures_l2_ws",
+                "enabled": True,
+                "is_synchronized": True,
+                "fresh_for_decision": True,
+                "unavailable_reason": None,
+                "microprice_series": [
+                    {"ts_ms": ts - 1, "microprice": 50000.5, "mid_price": 50000.5, "dev_bps": 0.0},
+                    {"ts_ms": ts,     "microprice": 50001.5, "mid_price": 50000.5, "dev_bps": 0.2},
+                ],
+            }
+        },
+    )
+    dyn = res["microprice_dynamics"]
+    assert dyn["count"] == 2
+    assert dyn["span_ms"] == 1
+    # Diferença simples em bps (last_dev - first_dev), sem divisão por span_ms
+    assert dyn["slope_dev_bps"] == pytest.approx(0.2)
 
 
 def test_institutional_analytics_consumes_microprice_series_only_when_eligible(monkeypatch):

@@ -2765,9 +2765,9 @@ class EnhancedMarketBot:
                     f"Falha ao obter snapshot L2 em _enrich_signal ({close_ms}): {_l2_enrich_err}"
                 )
                 try:
-                    from orderbook_core.l2_runtime import build_disabled_l2_payload
+                    from orderbook_core.l2_runtime import build_unavailable_l2_payload
 
-                    _l2_payload = build_disabled_l2_payload(
+                    _l2_payload = build_unavailable_l2_payload(
                         getattr(self, "symbol", "UNKNOWN"),
                         now_ms=close_ms,
                         reason="L2_SNAPSHOT_ERROR",

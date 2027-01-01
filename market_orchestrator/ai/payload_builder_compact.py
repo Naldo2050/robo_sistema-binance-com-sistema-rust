@@ -911,6 +911,7 @@ def _build_orderbook(event_data: dict) -> dict:
                     except (TypeError, ValueError):
                         _cnt_i = 0
                     else:
+                        _last_series_ts = compact_series[-1][0] if "mp_series" in ob else None
                         if (
                             _cnt_i >= 1
                             and _ts_di > 0
@@ -918,6 +919,8 @@ def _build_orderbook(event_data: dict) -> dict:
                             and math.isfinite(_mean_f)
                             and math.isfinite(_slope_f)
                             and math.isfinite(_max_abs_f)
+                            # H2: em reuso de signal, descarta mp_dyn antigo se divergir da série L2 atual
+                            and (_last_series_ts is None or _ts_di == _last_series_ts)
                         ):
                             ob["mp_dyn"] = {
                                 "n": _cnt_i,

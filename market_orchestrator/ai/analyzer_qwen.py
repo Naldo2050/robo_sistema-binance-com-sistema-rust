@@ -619,7 +619,7 @@ DADOS DISPONÍVEIS NO PAYLOAD (use TODOS para sua análise):
 - flow.pressure = classificação (STRONG_BUY, STRONG_SELL, NEUTRAL)
 - flow.trend = tendência do fluxo (accel_sell, accel_buy, stable)
 - flow.absorption = status de absorção (STRONG_ABSORPTION, NEUTRAL)
-- flow.abs_idx = índice de absorção (0-1, >0.7 é forte)
+- flow.abs_idx = índice de absorção elegível (0-1, >0.7 é forte; 0.0 indica absorção nula observada). Se ausente/null (ou abs_idx_usable=false), está indisponível/não elegível — não inferir zero nem força. Nunca comparar com indice_absorcao legado (unidade btc_per_usdt_range, apenas informativo/histórico).
 - flow.buyer_str = força dos compradores (0-10)
 - flow.seller_exh = exaustão dos vendedores (0-10)
 - flow.pa_signal = sinal passivo/agressivo
@@ -1789,6 +1789,11 @@ class AIAnalyzer:
                          "bid", "ask", "top5_imb"):
                 if key in ob:
                     ob_out[key] = ob[key]
+            # Defesa em profundidade: só encaminha séries/métricas L2 contínuas quando l2_eligible=True
+            if ob.get("l2_eligible") is True:
+                for l2_key in ("microprice", "microprice_dev_bps", "mp_series", "mp_series_unit", "mp_dyn"):
+                    if l2_key in ob:
+                        ob_out[l2_key] = ob[l2_key]
             if ob_out:
                 out["ob"] = ob_out
 

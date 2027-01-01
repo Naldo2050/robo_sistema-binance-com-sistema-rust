@@ -1018,9 +1018,9 @@ def process_window_snapshot(
                 l2_ofi_t10_5s = None
                 try:
                     from orderbook_core.l2_contract import segregate_l2_diagnostic
-                    from orderbook_core.l2_runtime import build_disabled_l2_payload
+                    from orderbook_core.l2_runtime import build_unavailable_l2_payload
 
-                    l2_snapshot = build_disabled_l2_payload(
+                    l2_snapshot = build_unavailable_l2_payload(
                         getattr(bot, "symbol", "UNKNOWN"),
                         now_ms=close_ms,
                         reason="L2_SNAPSHOT_ERROR",

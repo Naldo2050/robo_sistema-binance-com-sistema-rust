@@ -1601,11 +1601,11 @@ Implementacao de blindagem contra corrupcao de dados, poison pills e falhas de i
 | `orderbook_core/l2_sync.py` | Maquina de estados de sincronizacao do Diff Depth Binance USD-M Futures (`U`, `u`, `pu`, epocas de snapshot e cooldown de resync). |
 | `orderbook_core/l2_stream.py` | Cliente assincrono de snapshot REST e stream WebSocket Diff Depth para alimentacao do sincronizador L2. |
 | `orderbook_core/microstructure.py` | Calculo de Microprice, serie temporal limitada (`microprice_history`) e OFI multinivel rank-based (`Top 5/10/20`) por janela temporal. |
-| `orderbook_core/l2_runtime.py` | Servico `L2MicrostructureService` e montagem dos payloads L2 continuos/desabilitados (incluindo `microprice_series`). |
+| `orderbook_core/l2_runtime.py` | Servico `L2MicrostructureService` e montagem dos payloads L2 continuos, desabilitados (`build_disabled_l2_payload`) e indisponiveis por falha operacional (`build_unavailable_l2_payload`). |
 | `orderbook_core/l2_contract.py` | Contrato central de classificacao de elegibilidade L2 e segregacao diagnostica (`l2_experimental`). |
 | `flow_analyzer/absorption.py` | Detector canonico de absorcao por esforco versus resposta (`effort_response_v2`), persistencia e evidencia L2 elegivel. |
 | `flow_analyzer/core.py` | Orquestracao de metricas continuas de fluxo de trades e calibracao causal de amplitude para absorcao. |
-| `data_processing/data_handler.py` | Construcao de eventos de mercado e metadados de metodo/unidade do indice legado de absorcao (`create_absorption_event`). |
+| `data_processing/data_handler.py` | Construcao de eventos de mercado e metadados informativos de metodo/unidade do indice legado de absorcao (`create_absorption_event`). |
 | `institutional/market_structure.py` | Detector causal de estrutura de mercado (BOS/CHoCH) e Liquidity Sweep com evidencias de fluxo/L2 e follow-through. |
 | `institutional/order_flow_imbalance.py` | Analisador institucional auxiliar de desequilibrio de fluxo de trades (`TradeFlowImbalance`). |
 | `events/event_bus.py` | Barramento assincrono de eventos com preservacao de tipos booleanos e payloads estruturados. |
@@ -1617,7 +1617,8 @@ Implementacao de blindagem contra corrupcao de dados, poison pills e falhas de i
 | `market_orchestrator/ai/ai_payload_builder.py` | Construtor de payload completo da IA com injecao opcional e elegivel de `microprice_dynamics` em `orderbook_context`. |
 | `market_orchestrator/ai/payload_builder_compact.py` | Construtor do payload compacto da IA com campos L2 elegiveis, `mp_series`, `mp_dyn`, `abs_cont` fail-closed e motivos de indisponibilidade. |
 | `market_orchestrator/ai/payload_sections/skill_bridge.py` | Ponte de skills analiticas read-only sobre payload compacto (`AbsorptionStrengthSkill` preserva `None` para `abs_cont` ausente e `0.0` valido). |
-| `market_orchestrator/ai/payload_compressor_v3.py` | Compressor v3 de payload para LLM com filtragem de elegibilidade decisoria para `abs_idx` e `cont_prob`. |
+| `market_orchestrator/ai/analyzer_qwen.py` | Analisador IA live, filtro de resumo Groq (`_build_groq_payload_summary`, encaminhando `mp_series`/`mp_dyn` sob `l2_eligible=True`) e prompt com distincao entre `flow.abs_idx` elegivel, indisponivel e legado. |
+| `market_orchestrator/ai/payload_compressor_v3.py` | Compressor v3 de payload para LLM (usado em testes e diagnosticos) com filtragem de elegibilidade decisoria para `abs_idx` e `cont_prob`. |
 | `tests/unit/test_l2_sync.py` | Testes unitarios da maquina de estados de sincronizacao L2. |
 | `tests/unit/test_l2_hardening.py` | Testes unitarios de profundidade garantida, epocas de snapshot, anti-loop de resync e invariantes do livro. |
 | `tests/unit/test_l2_microstructure.py` | Testes unitarios de Microprice e OFI multinivel. |

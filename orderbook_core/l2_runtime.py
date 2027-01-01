@@ -33,21 +33,24 @@ from .orderbook import OrderBook
 logger = logging.getLogger(__name__)
 
 
-def build_disabled_l2_payload(
+def build_unavailable_l2_payload(
     symbol: str,
     *,
     now_ms: Optional[int] = None,
-    reason: str = "L2_SERVICE_DISABLED",
+    reason: str = "L2_SNAPSHOT_ERROR",
+    enabled: bool = True,
+    sync_state: str = "ERROR",
 ) -> Dict[str, Any]:
-    """Constrói payload explícito fail-closed quando o serviço L2 está desabilitado."""
+    """Constrói payload explícito fail-closed para falha operacional (distinto de serviço desativado)."""
     ref_ms = int(now_ms) if now_ms is not None else int(time.time() * 1000)
+    sym = str(symbol or "UNKNOWN").upper()
     payload = {
-        "symbol": str(symbol or "UNKNOWN").upper(),
+        "symbol": sym,
         "source": "binance_futures_l2_ws",
-        "enabled": False,
+        "enabled": bool(enabled),
         "l2_sync": {
-            "state": "DISABLED",
-            "symbol": str(symbol or "UNKNOWN").upper(),
+            "state": str(sync_state),
+            "symbol": sym,
             "is_synchronized": False,
             "is_book_valid": False,
             "age_ms": None,
@@ -74,6 +77,22 @@ def build_disabled_l2_payload(
         "metric_type": "continuous_l2_microstructure",
     }
     return annotate_l2_payload(payload) or payload
+
+
+def build_disabled_l2_payload(
+    symbol: str,
+    *,
+    now_ms: Optional[int] = None,
+    reason: str = "L2_SERVICE_DISABLED",
+) -> Dict[str, Any]:
+    """Constrói payload explícito fail-closed quando o serviço L2 está desabilitado."""
+    return build_unavailable_l2_payload(
+        symbol,
+        now_ms=now_ms,
+        reason=reason,
+        enabled=False,
+        sync_state="DISABLED",
+    )
 
 
 def extract_validated_l2_ofi(
@@ -212,18 +231,21 @@ class L2MicrostructureService:
         )
 
     def on_depth_update(self, raw_event: Any, received_at_ms: Optional[int] = None) -> bool:
-        accepted = self.sync_manager.on_depth_update(raw_event, received_at_ms=received_at_ms)
-        if not self.sync_manager.is_synchronized:
-            self.tracker.mark_unsynchronized()
-        return accepted
+        with self.sync_manager._lock:
+            accepted = self.sync_manager.on_depth_update(raw_event, received_at_ms=received_at_ms)
+            if not self.sync_manager.is_synchronized:
+                self.tracker.mark_unsynchronized()
+            return accepted
 
     def on_disconnect(self, reason: str = "disconnected") -> None:
-        self.sync_manager.on_disconnect(reason)
-        self.tracker.mark_unsynchronized()
+        with self.sync_manager._lock:
+            self.sync_manager.on_disconnect(reason)
+            self.tracker.mark_unsynchronized()
 
     def on_reconnect(self) -> None:
-        self.sync_manager.on_reconnect()
-        self.tracker.mark_unsynchronized()
+        with self.sync_manager._lock:
+            self.sync_manager.on_reconnect()
+            self.tracker.mark_unsynchronized()
 
     def get_metrics_payload(self, now_ms: Optional[int] = None) -> Dict[str, Any]:
         """Snapshot consistente e atômico de leitura para pipeline quantitativo e IA."""
@@ -276,12 +298,16 @@ class L2MicrostructureService:
                 }
                 return annotate_l2_payload(payload) or payload
 
-            snap = self.tracker.get_snapshot(now_ms=ref_ms)
+            # H3: mesma aquisição de tracker._lock para snapshot e histórico (ordem fixa: sync_manager._lock -> tracker._lock)
+            with self.tracker._lock:
+                snap = self.tracker.get_snapshot(now_ms=ref_ms)
+                raw_mp_hist = self.tracker.get_microprice_history(limit=10)
             mp = snap.get("microprice") if isinstance(snap, dict) else None
             static_imb = self.orderbook.get_imbalance(levels=10) if top10_ok else None
             mid_val = mp.get("mid_price") if mp else self.orderbook.get_mid_price()
 
-            raw_mp_hist = self.tracker.get_microprice_history(limit=10)
+            # H1: aceita apenas int epoch em milissegundos (>= 1e12) e sem futuro além de +5s de skew
+            _max_future_ms = ref_ms + 5_000
             mp_series_items = []
             for pt in raw_mp_hist or ():
                 if not isinstance(pt, dict):
@@ -290,34 +316,38 @@ class L2MicrostructureService:
                 mp_raw = pt.get("microprice")
                 mid_raw = pt.get("mid_price")
                 dev_raw = pt.get("deviation_bps")
-                if any(
-                    v is None or isinstance(v, bool)
-                    for v in (ts_raw, mp_raw, mid_raw, dev_raw)
+                if (
+                    not isinstance(ts_raw, int)
+                    or isinstance(ts_raw, bool)
+                    or any(
+                        v is None or isinstance(v, bool)
+                        for v in (mp_raw, mid_raw, dev_raw)
+                    )
                 ):
                     continue
                 try:
-                    ts_val = int(ts_raw)
-                    mp_val = float(mp_raw)
-                    mid_val = float(mid_raw)
-                    dev_val = float(dev_raw)
+                    pt_mp_val = float(mp_raw)
+                    pt_mid_val = float(mid_raw)
+                    pt_dev_val = float(dev_raw)
                 except (TypeError, ValueError):
                     continue
                 if (
-                    ts_val <= 0
-                    or mp_val <= 0.0
-                    or mid_val <= 0.0
+                    ts_raw < 1_000_000_000_000
+                    or ts_raw > _max_future_ms
+                    or pt_mp_val <= 0.0
+                    or pt_mid_val <= 0.0
                     or not (
-                        math.isfinite(mp_val)
-                        and math.isfinite(mid_val)
-                        and math.isfinite(dev_val)
+                        math.isfinite(pt_mp_val)
+                        and math.isfinite(pt_mid_val)
+                        and math.isfinite(pt_dev_val)
                     )
                 ):
                     continue
                 mp_series_items.append({
-                    "ts_ms": ts_val,
-                    "microprice": mp_val,
-                    "mid_price": mid_val,
-                    "dev_bps": dev_val,
+                    "ts_ms": ts_raw,
+                    "microprice": pt_mp_val,
+                    "mid_price": pt_mid_val,
+                    "dev_bps": pt_dev_val,
                 })
             mp_series = mp_series_items or None
 

@@ -364,6 +364,7 @@ class L2MicrostructureTracker:
                 q.clear()
             for d in self.depths:
                 self._depth_currently_valid[d] = False
+                self._last_invalid_depth_ts[d] = None
                 self._last_invalid_reason[d] = "UNSYNCHRONIZED"
             self._last_delta.clear()
             self._microprice_history.clear()
