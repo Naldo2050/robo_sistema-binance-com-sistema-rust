@@ -65,6 +65,26 @@ class ParsedDepthEvent:
     prev_guaranteed_ask: Optional[int] = None
     curr_guaranteed_bid: Optional[int] = None
     curr_guaranteed_ask: Optional[int] = None
+    sync_epoch: Optional[int] = None
+
+
+def resolve_exchange_timestamp(
+    event: Optional[ParsedDepthEvent],
+) -> Tuple[Optional[int], Optional[str]]:
+    """Retorna ``(exchange_ts_ms, source)`` no relógio da exchange (``T`` preferencial, ``E`` fallback).
+
+    Nunca retorna ``received_at_ms`` (relógio local), garantindo que causalidade
+    contra ``close_ms`` (``T`` do ``aggTrade``) permaneça no domínio da exchange.
+    """
+    if event is None:
+        return None, None
+    t_ms = event.transaction_time_ms
+    if isinstance(t_ms, int) and not isinstance(t_ms, bool) and t_ms >= 1_000_000_000_000:
+        return t_ms, "exchange_tx_time"
+    e_ms = event.event_time_ms
+    if isinstance(e_ms, int) and not isinstance(e_ms, bool) and e_ms >= 1_000_000_000_000:
+        return e_ms, "exchange_event_time"
+    return None, None
 
 
 @dataclass
@@ -698,6 +718,7 @@ class OrderBookSyncManager:
         event.prev_guaranteed_ask = prev_g_ask
         event.curr_guaranteed_bid = curr_g_bid
         event.curr_guaranteed_ask = curr_g_ask
+        event.sync_epoch = self._sync_epoch
 
         self._last_u = event.final_update_id
         self._last_local_update_ms = event.received_at_ms

@@ -322,7 +322,6 @@ async def test_e2e_simulated_binance_l2_through_window_close_quant_sweep_and_ai_
                 break
             await asyncio.sleep(0.02)
         assert l2_svc.sync_manager.is_synchronized is True
-        l2_svc.sync_manager._last_local_update_ms = base_close_ms - 500
 
         # Alimenta histórico prévio (6 candles com Swing High em 50100.0 confirmado e baseline de trades p/ absorção)
         swing_candles = [
@@ -535,7 +534,6 @@ async def test_e2e_simulated_binance_l2_through_window_close_quant_sweep_and_ai_
                 break
             await asyncio.sleep(0.02)
         assert l2_svc.sync_manager.is_synchronized is True
-        l2_svc.sync_manager._last_local_update_ms = recovery_close_ms - 500
 
         published_signals.clear()
         saved_features.clear()
@@ -720,7 +718,7 @@ async def test_experimental_l2_opt_in_does_not_enable_decisions_or_claims(monkey
                 "s": symbol, "U": 999, "u": 1001, "pu": 998,
                 "b": [["50000.0", "1.5"]], "a": [["50001.0", "6.0"]],
             },
-            received_at_ms=close_full - 1_500,
+            received_at_ms=None,
         ) is True
         assert svc.on_depth_update(
             {
@@ -729,7 +727,7 @@ async def test_experimental_l2_opt_in_does_not_enable_decisions_or_claims(monkey
                 "b": [["50000.0", "1.0"], ["49999.0", "1.2"]],
                 "a": [["50001.0", "9.0"], ["50002.0", "5.0"]],
             },
-            received_at_ms=close_full - 500,
+            received_at_ms=None,
         ) is True
         assert svc.sync_manager.is_synchronized is True
 
@@ -783,7 +781,7 @@ async def test_experimental_l2_opt_in_does_not_enable_decisions_or_claims(monkey
                 "s": symbol, "U": 1004, "u": 1005, "pu": 1003,
                 "b": [["50000.0", "1.1"]], "a": [["50001.0", "8.5"]],
             },
-            received_at_ms=close_partial - 500,
+            received_at_ms=None,
         ) is True
         pre_partial_l2 = bot.get_l2_microstructure_payload(now_ms=close_partial)
         assert pre_partial_l2["fresh_for_decision"] is True
@@ -823,7 +821,7 @@ async def test_experimental_l2_opt_in_does_not_enable_decisions_or_claims(monkey
                 "s": symbol, "U": 1006, "u": 1007, "pu": 1005,
                 "b": [["50000.0", "1.2"]], "a": [["50001.0", "8.0"]],
             },
-            received_at_ms=close_obstale - 500,
+            received_at_ms=None,
         ) is True
         ob_state["stale"] = True
         pre_obstale_l2 = bot.get_l2_microstructure_payload(now_ms=close_obstale)

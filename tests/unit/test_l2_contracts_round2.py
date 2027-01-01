@@ -334,7 +334,7 @@ async def test_window_pipeline_delivers_microprice_series_to_quant_and_handles_i
                     f"{3.5 + i * 0.5:.1f}",
                     "2.0",
                 ),
-                received_at_ms=base_close_ms - 1000 + i * 100,
+                received_at_ms=None,
             ) is True
 
         # --- Parte 0: Experimental (CONTINUOUS_L2=False) -> microprice_dynamics NÃO existe ---
@@ -779,17 +779,32 @@ def test_f1_l2_runtime_mid_price_not_overwritten_by_history_and_missing_micropri
     assert payload_now["mid_price"] == pytest.approx(50100.5)
     assert payload_now["microprice_series"][0]["mid_price"] == pytest.approx(50000.5)
 
-    # Caso com microprice atual ausente (mp=None): mid_price vem do orderbook atual, nunca do histórico
+    # Caso com microprice atual ausente (mp=None) gravado no próprio estado:
+    # mid_price vem do orderbook daquele instante (50100.5), nunca do histórico (50000.5)
     monkeypatch.setattr(
         svc.tracker,
-        "get_snapshot",
-        lambda now_ms=None: {
+        "on_book_update",
+        lambda *args, **kwargs: {
+            "status": "VALID",
             "microprice": None,
             "microprice_unavailable_reason": "ZERO_QTY",
-            "ofi_l2": None,
-            "timestamp_ms": ts - 200,
+            "ofi": {},
         },
     )
+    assert svc.on_depth_update(
+        {
+            "e": "depthUpdate",
+            "s": "BTCUSDT",
+            "U": 103,
+            "u": 103,
+            "pu": 102,
+            "E": ts - 100,
+            "T": ts - 100,
+            "b": [[f"{50100.0:.1f}", "3.0"]],
+            "a": [],
+        },
+        received_at_ms=ts - 100,
+    ) is True
     payload_no_mp = svc.get_metrics_payload(now_ms=ts)
     assert payload_no_mp["microprice"] is None
     assert payload_no_mp["microprice_unavailable_reason"] == "ZERO_QTY"
@@ -799,6 +814,7 @@ def test_f1_l2_runtime_mid_price_not_overwritten_by_history_and_missing_micropri
 
 def test_iter2_causality_12_future_updates_preserves_causal_series_and_negative_age(monkeypatch):
     close_ms = int(time.time() * 1000) - 5_000
+    wall_ms = close_ms + 5_000
     svc = L2MicrostructureService(symbol="BTCUSDT", snapshot_limit=50, max_depth=50)
     svc.sync_manager.start_buffering()
     assert svc.apply_snapshot(_make_snapshot(100, close_ms - 1000, base_bid=50000.0, depth=25)) is True
@@ -808,8 +824,14 @@ def test_iter2_causality_12_future_updates_preserves_causal_series_and_negative_
     for i, t in enumerate(causal_ts):
         assert svc.on_depth_update(
             _make_update(99 if i == 0 else 101 + i, 101 + i, 98 if i == 0 else 100 + i, t, f"{3.0 + i * 0.5:.1f}", "2.0"),
-            received_at_ms=t,
+            received_at_ms=wall_ms - 200 + i * 20,
         ) is True
+
+    monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
+    # Captura o estado exato no fechamento ANTES de chegarem os 15 updates futuros
+    at_close = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms)
+    assert at_close["fresh_for_decision"] is True
+    assert at_close["decision_eligible"] is True
 
     # 15 updates posteriores ao fechamento (incluindo close_ms + 1)
     future_ts = [close_ms + 1] + [close_ms + 100 * j for j in range(1, 15)]
@@ -817,49 +839,55 @@ def test_iter2_causality_12_future_updates_preserves_causal_series_and_negative_
         u_id = 104 + j
         assert svc.on_depth_update(
             _make_update(u_id, u_id, u_id - 1, t, "9.0", "1.0"),
-            received_at_ms=t,
+            received_at_ms=wall_ms - 50 + j,
         ) is True
 
-    monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
-    payload = svc.get_metrics_payload(now_ms=close_ms)
+    payload = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms)
 
-    # Série recupera os 3 pontos causais ANTES do limit=10 e exclui todos os 15 futuros
+    # Histórico imutável devolve o EXATO estado <= close_ms (sem nenhum vazamento dos 15 futuros)
+    assert payload["fresh_for_decision"] is True
+    assert payload["decision_eligible"] is True
+    assert payload["unavailable_reason"] is None
+    assert payload["timestamp_ms"] == close_ms
+    assert payload["timestamp_source"] == "exchange_tx_time"
+    assert payload["exchange_age_ms"] == 0
+    assert payload["age_ms"] == 0
+    assert payload["last_update_id"] == 103
     assert payload["microprice_series_available"] is True
     assert payload["microprice_series_status"] == "AVAILABLE"
     assert [p["ts_ms"] for p in payload["microprice_series"]] == causal_ts
 
-    # Idade negativa preservada (nunca clampada para 0) e timestamp_ms real (não retrodatado)
-    assert payload["age_ms"] < 0
-    assert payload["l2_sync"]["age_ms"] < 0
-    assert payload["timestamp_ms"] == future_ts[-1]
+    for key in (
+        "microprice",
+        "microprice_dev_usd",
+        "microprice_dev_bps",
+        "mid_price",
+        "static_book_imbalance",
+        "ofi_l2",
+        "microprice_series",
+        "last_update_id",
+        "sync_epoch",
+    ):
+        assert payload[key] == at_close[key]
 
-    # Envelope fail-closed sem vazar escalares/OFI futuros
-    assert payload["fresh_for_decision"] is False
-    assert payload["decision_eligible"] is False
-    assert payload["unavailable_reason"] == "L2_EVENT_AFTER_CLOSE"
-    for scalar_key in ("microprice", "microprice_dev_usd", "microprice_dev_bps", "mid_price", "static_book_imbalance", "ofi_l2"):
-        assert payload[scalar_key] is None
-
-    # analytics e compact payload não aceitam envelope inelegível nem emitem mp_dyn/mp_series
+    # Confirma que o payload elegível flui corretamente até analytics e compact payload
     engine = InstitutionalAnalyticsEngine(symbol="BTCUSDT")
-    assert "microprice_dynamics" not in engine.compute_all(current_price=50000.5, flow_metrics={"l2_microstructure": payload})
+    ia = engine.compute_all(current_price=50000.5, flow_metrics={"l2_microstructure": payload})
+    assert ia["microprice_dynamics"]["timestamp_ms"] == close_ms
     compact = build_compact_payload({"symbol": "BTCUSDT", "epoch_ms": close_ms, "l2_microstructure": payload})
-    assert compact["ob"]["l2_eligible"] is False
-    assert compact["ob"]["l2_unavail"] == "L2_EVENT_AFTER_CLOSE"
-    for forbidden in ("microprice", "microprice_dev_bps", "mp_series", "mp_dyn"):
-        assert forbidden not in compact["ob"]
+    assert compact["ob"]["l2_eligible"] is True
+    assert compact["ob"]["microprice"] == pytest.approx(at_close["microprice"])
 
 
 def test_iter2_causal_history_truncated_when_updates_exceed_retention(monkeypatch):
-    from orderbook_core.microstructure import L2MicrostructureTracker
-
     close_ms = int(time.time() * 1000) - 5_000
-    svc = L2MicrostructureService(symbol="BTCUSDT", snapshot_limit=50, max_depth=50)
-    # Reduz retenção para reproduzir evicção real de pontos causais sem loop gigante
-    svc.tracker = L2MicrostructureTracker(
-        depths=svc.ofi_depths,
-        windows_sec=(1.0, 5.0, 30.0),
-        max_microprice_history=5,
+    wall_ms = close_ms + 5_000
+    # Reduz retenção do histórico imutável de estados para reproduzir evicção real
+    svc = L2MicrostructureService(
+        symbol="BTCUSDT",
+        snapshot_limit=50,
+        max_depth=50,
+        max_state_history=5,
     )
     svc.sync_manager.start_buffering()
     assert svc.apply_snapshot(_make_snapshot(100, close_ms - 1000, base_bid=50000.0, depth=25)) is True
@@ -868,25 +896,24 @@ def test_iter2_causal_history_truncated_when_updates_exceed_retention(monkeypatc
     for i, t in enumerate([close_ms - 300, close_ms - 100, close_ms]):
         assert svc.on_depth_update(
             _make_update(99 if i == 0 else 101 + i, 101 + i, 98 if i == 0 else 100 + i, t, "3.0", "2.0"),
-            received_at_ms=t,
+            received_at_ms=wall_ms - 200,
         ) is True
     for j in range(8):
         u_id = 104 + j
         t = close_ms + 100 * (j + 1)
         assert svc.on_depth_update(
             _make_update(u_id, u_id, u_id - 1, t, "8.0", "1.0"),
-            received_at_ms=t,
+            received_at_ms=wall_ms - 50,
         ) is True
 
     monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
-    payload = svc.get_metrics_payload(now_ms=close_ms)
+    payload = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms)
     assert payload["microprice_series"] is None
     assert payload["microprice_series_available"] is False
     assert payload["microprice_series_status"] == "TRUNCATED"
     assert payload["decision_eligible"] is False
     assert payload["fresh_for_decision"] is False
     assert payload["unavailable_reason"] == "L2_CAUSAL_HISTORY_TRUNCATED"
-    assert payload["age_ms"] < 0
 
 
 def test_iter2_usable_for_decision_rejects_int_1_and_string_true():
@@ -935,32 +962,28 @@ def test_iter2_on_depth_update_concurrent_with_get_metrics_payload(monkeypatch):
     ) is True
 
     monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
-    inside_snapshot = threading.Event()
+    inside_check = threading.Event()
     update_started = threading.Event()
     update_finished = threading.Event()
-    hist_reached = threading.Event()
-    orig_get_snapshot = svc.tracker.get_snapshot
-    orig_get_history = svc.tracker.get_causal_microprice_history
+    orig_get_dv = svc.orderbook.get_depth_validity
+    first_call = [True]
 
-    def _wrapped_get_snapshot(now_ms=None):
-        res = orig_get_snapshot(now_ms=now_ms)
-        inside_snapshot.set()
-        update_started.wait(timeout=1.0)
-        update_finished.wait(timeout=0.15)
+    def _wrapped_get_dv(requested_depths=None):
+        res = orig_get_dv(requested_depths=requested_depths)
+        if first_call[0]:
+            first_call[0] = False
+            inside_check.set()
+            update_started.wait(timeout=1.0)
+            update_finished.wait(timeout=0.15)
+            assert not update_finished.is_set(), "on_depth_update completou durante get_metrics_payload"
         return res
 
-    def _wrapped_get_history(max_ts_ms, limit=10):
-        hist_reached.set()
-        assert not update_finished.is_set(), "on_depth_update completou durante get_metrics_payload"
-        return orig_get_history(max_ts_ms, limit=limit)
-
-    monkeypatch.setattr(svc.tracker, "get_snapshot", _wrapped_get_snapshot)
-    monkeypatch.setattr(svc.tracker, "get_causal_microprice_history", _wrapped_get_history)
+    monkeypatch.setattr(svc.orderbook, "get_depth_validity", _wrapped_get_dv)
 
     def _gap_updater():
-        inside_snapshot.wait(timeout=1.0)
+        inside_check.wait(timeout=1.0)
         update_started.set()
-        # Gap (pu=999 != 101) força transição para RESYNCING + mark_unsynchronized()
+        # Gap (pu=999 != 101) força transição para RESYNCING + limpeza de _state_history
         svc.on_depth_update(_make_update(500, 500, 999, ts - 50, "2.0", "2.0"), received_at_ms=ts - 50)
         update_finished.set()
 
@@ -969,9 +992,8 @@ def test_iter2_on_depth_update_concurrent_with_get_metrics_payload(monkeypatch):
     payload = svc.get_metrics_payload(now_ms=ts)
     t.join(timeout=2.0)
 
-    assert hist_reached.is_set()
     assert update_finished.is_set()
-    # Com locks consistentes, snapshot e histórico pertencem à mesma época sincronizada
+    # Com sync_manager._lock, leitura atômica preserva estado e série da mesma época sincronizada
     assert payload["is_synchronized"] is True
     assert payload["microprice"] is not None
     assert isinstance(payload["microprice_series"], list) and len(payload["microprice_series"]) == 1
@@ -1213,35 +1235,67 @@ def test_f6_prompt_and_payloads_distinguish_legacy_unavailable_and_eligible_abs_
 
 def test_h1_l2_runtime_rejects_future_seconds_string_and_float_timestamps(monkeypatch):
     ts = int(time.time() * 1000) - 500
+    wall_ms = ts + 500
     svc = L2MicrostructureService(symbol="BTCUSDT", snapshot_limit=50, max_depth=50)
     svc.sync_manager.start_buffering()
     assert svc.apply_snapshot(_make_snapshot(100, ts - 1000, base_bid=50000.0, depth=25)) is True
+
+    # Evento bridge com T em ms válidos (exchange_tx_time)
     assert svc.on_depth_update(
         _make_update(99, 101, 98, ts - 100, "4.0", "2.0", base_bid=50000.0),
-        received_at_ms=ts - 100,
+        received_at_ms=wall_ms - 50,
+    ) is True
+    # Eventos com T/E ausentes ou em segundos NÃO entram no histórico causal (relógio local nunca usado)
+    for idx, (e_val, t_val) in enumerate([
+        (None, None),
+        (1_798_500_000, 1_798_500_000),  # segundos
+        ("bad", "bad"),
+    ]):
+        u_id = 102 + idx
+        assert svc.on_depth_update(
+            {
+                "e": "depthUpdate",
+                "s": "BTCUSDT",
+                "U": u_id,
+                "u": u_id,
+                "pu": u_id - 1,
+                "E": e_val,
+                "T": t_val,
+                "b": [["50000.0", "7.0"]],
+                "a": [["50001.0", "1.0"]],
+            },
+            received_at_ms=wall_ms - 20,
+        ) is True
+
+    # Evento com T=None e E válido usa fallback explícito exchange_event_time
+    assert svc.on_depth_update(
+        {
+            "e": "depthUpdate",
+            "s": "BTCUSDT",
+            "U": 105,
+            "u": 105,
+            "pu": 104,
+            "E": ts,
+            "T": None,
+            "b": [["50000.0", "5.0"]],
+            "a": [["50001.0", "2.0"]],
+        },
+        received_at_ms=wall_ms - 10,
     ) is True
 
-    # Injeta timestamps inválidos no histórico retornado pelo tracker (fronteira defensiva + causalidade estrita H1)
-    monkeypatch.setattr(
-        svc.tracker,
-        "get_causal_microprice_history",
-        lambda max_ts_ms, limit=10: (
-            [
-                {"timestamp_ms": 1_798_500_000, "microprice": 50000.4, "mid_price": 50000.5, "deviation_bps": -0.2},  # segundos
-                {"timestamp_ms": ts + 1, "microprice": 50000.8, "mid_price": 50000.5, "deviation_bps": 0.6},          # posterior ao fechamento (ts)
-                {"timestamp_ms": ts + 60_000, "microprice": 50000.9, "mid_price": 50000.5, "deviation_bps": 0.8},     # futuro > +5s
-                {"timestamp_ms": str(ts - 100), "microprice": 50000.6, "mid_price": 50000.5, "deviation_bps": 0.2},   # string
-                {"timestamp_ms": float(ts - 100), "microprice": 50000.6, "mid_price": 50000.5, "deviation_bps": 0.2}, # float
-                {"timestamp_ms": ts, "microprice": 50000.7, "mid_price": 50000.5, "deviation_bps": 0.4},              # fronteira causal exata (<= ref_ms)
-            ],
-            False,
-        ),
-    )
+    # Evento posterior ao fechamento (ts + 1) é ignorado na consulta causal de ts
+    assert svc.on_depth_update(
+        _make_update(106, 106, 105, ts + 1, "9.0", "1.0", base_bid=50000.0),
+        received_at_ms=wall_ms,
+    ) is True
+
     monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
-    payload = svc.get_metrics_payload(now_ms=ts)
-    assert payload["microprice_series"] == [
-        {"ts_ms": ts, "microprice": 50000.7, "mid_price": 50000.5, "dev_bps": 0.4}
-    ]
+    payload = svc.get_metrics_payload(now_ms=ts, local_now_ms=wall_ms)
+    assert payload["fresh_for_decision"] is True
+    assert payload["timestamp_ms"] == ts
+    assert payload["timestamp_source"] == "exchange_event_time"
+    assert payload["last_update_id"] == 105
+    assert [(p["ts_ms"],) for p in payload["microprice_series"]] == [(ts - 100,), (ts,)]
 
 
 def test_h2_compact_payload_drops_stale_mp_dyn_when_signal_reused(monkeypatch):
@@ -1313,33 +1367,26 @@ def test_h3_concurrent_mark_unsynchronized_cannot_split_snapshot_and_history(mon
     ) is True
 
     monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
-    inside_snapshot = threading.Event()
-    hist_reached = threading.Event()
+    inside_check = threading.Event()
     disconnect_started = threading.Event()
     disconnect_finished = threading.Event()
-    orig_get_snapshot = svc.tracker.get_snapshot
-    orig_get_history = svc.tracker.get_causal_microprice_history
+    orig_get_dv = svc.orderbook.get_depth_validity
+    first_call = [True]
 
-    def _wrapped_get_snapshot(now_ms=None):
-        res = orig_get_snapshot(now_ms=now_ms)
-        inside_snapshot.set()
-        # Aguarda a thread concorrente tentar entrar em on_disconnect; se os locks estiverem
-        # ausentes, damos janela determinística para on_disconnect concluir entre as duas leituras.
-        disconnect_started.wait(timeout=1.0)
-        disconnect_finished.wait(timeout=0.15)
+    def _wrapped_get_dv(requested_depths=None):
+        res = orig_get_dv(requested_depths=requested_depths)
+        if first_call[0]:
+            first_call[0] = False
+            inside_check.set()
+            disconnect_started.wait(timeout=1.0)
+            disconnect_finished.wait(timeout=0.15)
+            assert not disconnect_finished.is_set(), "on_disconnect completou durante get_metrics_payload"
         return res
 
-    def _wrapped_get_history(max_ts_ms, limit=10):
-        hist_reached.set()
-        # Com locks ativos, on_disconnect NÃO pode ter concluído antes desta leitura.
-        assert not disconnect_finished.is_set(), "on_disconnect completou durante get_metrics_payload"
-        return orig_get_history(max_ts_ms, limit=limit)
-
-    monkeypatch.setattr(svc.tracker, "get_snapshot", _wrapped_get_snapshot)
-    monkeypatch.setattr(svc.tracker, "get_causal_microprice_history", _wrapped_get_history)
+    monkeypatch.setattr(svc.orderbook, "get_depth_validity", _wrapped_get_dv)
 
     def _disconnector():
-        inside_snapshot.wait(timeout=1.0)
+        inside_check.wait(timeout=1.0)
         disconnect_started.set()
         svc.on_disconnect("concurrent_drop")
         disconnect_finished.set()
@@ -1349,9 +1396,8 @@ def test_h3_concurrent_mark_unsynchronized_cannot_split_snapshot_and_history(mon
     payload = svc.get_metrics_payload(now_ms=ts)
     t.join(timeout=2.0)
 
-    assert hist_reached.is_set()
     assert disconnect_finished.is_set()
-    # Com sync_manager._lock + tracker._lock, a leitura sincronizada preserva snap e histórico juntos
+    # Com sync_manager._lock, leitura atômica preserva estado e série juntos
     assert payload["is_synchronized"] is True
     assert payload["microprice"] is not None
     assert isinstance(payload["microprice_series"], list) and len(payload["microprice_series"]) == 1
@@ -1360,6 +1406,213 @@ def test_h3_concurrent_mark_unsynchronized_cannot_split_snapshot_and_history(mon
     assert after["is_synchronized"] is False
     assert after["decision_eligible"] is False
     assert after["microprice_series"] is None
+
+
+def test_causal_clock_delays_and_local_skew_match_exact_close_values(monkeypatch):
+    """10 updates/s com atrasos de 0, 100, 500 e 1000 ms e desvio de relógio local de -500 a +500 ms."""
+    monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
+    close_ms = 1_798_500_060_000  # boundary exato no relógio da exchange
+    # 15 updates antes/em close_ms (10/s => dt=100ms) + 10 updates depois de close_ms
+    exchange_times = [close_ms - 1400 + i * 100 for i in range(25)]
+
+    baseline = None
+    for delay_ms in (0, 100, 500, 1000):
+        for skew_ms in (-500, -250, 0, 250, 500):
+            svc = L2MicrostructureService(
+                symbol="BTCUSDT",
+                snapshot_limit=50,
+                max_depth=50,
+                max_staleness_ms=5_000,
+                max_causal_age_ms=5_000,
+            )
+            svc.sync_manager.start_buffering()
+            assert svc.apply_snapshot(_make_snapshot(100, close_ms - 2000, base_bid=50000.0, depth=25)) is True
+
+            last_local = None
+            for i, t_tx in enumerate(exchange_times):
+                u_id = 101 + i
+                U_id = 99 if i == 0 else u_id
+                pu_id = 98 if i == 0 else u_id - 1
+                bid_q = f"{2.0 + (i % 7) * 0.4:.1f}"
+                ask_q = f"{1.8 + (i % 5) * 0.3:.1f}"
+                recv_local = t_tx + delay_ms + skew_ms
+                last_local = recv_local
+                assert svc.on_depth_update(
+                    {
+                        "e": "depthUpdate",
+                        "s": "BTCUSDT",
+                        "U": U_id,
+                        "u": u_id,
+                        "pu": pu_id,
+                        "E": t_tx + 2,
+                        "T": t_tx,
+                        "b": [["50000.0", bid_q]],
+                        "a": [["50001.0", ask_q]],
+                    },
+                    received_at_ms=recv_local,
+                ) is True
+
+            # Consulta no fechamento da janela com o relógio local atual (também com skew_ms!)
+            payload = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=last_local + 50)
+            assert payload["fresh_for_decision"] is True
+            assert payload["decision_eligible"] is True
+            assert payload["timestamp_ms"] == close_ms
+            assert payload["timestamp_source"] == "exchange_tx_time"
+            assert payload["exchange_age_ms"] == 0
+            assert payload["age_ms"] == 0
+            assert payload["local_stream_age_ms"] == 50
+            assert payload["last_update_id"] == 115  # 101 + 14 (exatamente t_tx == close_ms)
+
+            if baseline is None:
+                baseline = payload
+            else:
+                for k in (
+                    "microprice",
+                    "microprice_dev_usd",
+                    "microprice_dev_bps",
+                    "mid_price",
+                    "static_book_imbalance",
+                    "ofi_l2",
+                    "microprice_series",
+                    "timestamp_ms",
+                    "exchange_age_ms",
+                    "age_ms",
+                    "sync_epoch",
+                    "last_update_id",
+                ):
+                    assert payload[k] == baseline[k], f"Divergência em {k} para delay={delay_ms}, skew={skew_ms}"
+
+
+def test_causal_state_immutability_and_fail_closed_limits(monkeypatch):
+    from dataclasses import FrozenInstanceError
+
+    monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
+    close_ms = 1_798_500_120_000
+    wall_ms = close_ms + 3_000
+    svc = L2MicrostructureService(
+        symbol="BTCUSDT",
+        snapshot_limit=50,
+        max_depth=50,
+        max_staleness_ms=5_000,
+        max_causal_age_ms=5_000,
+    )
+    svc.sync_manager.start_buffering()
+    assert svc.apply_snapshot(_make_snapshot(100, close_ms - 1000, base_bid=50000.0, depth=25)) is True
+    assert svc.on_depth_update(
+        _make_update(99, 101, 98, close_ms, "4.0", "2.0"),
+        received_at_ms=wall_ms - 100,
+    ) is True
+
+    # 1) Imutabilidade real do estado retido e isolamento do payload retornado
+    stored = svc._state_history[-1]
+    with pytest.raises(FrozenInstanceError):
+        stored.microprice = 99999.0  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        stored.ofi_win_states[0] = None  # type: ignore[index]
+
+    p1 = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms)
+    orig_mp = p1["microprice"]
+    p1["microprice_series"][0]["microprice"] = 12345.0
+    p1["ofi_l2"]["top_5"]["is_depth_valid"] = False
+    p2 = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms)
+    assert p2["microprice_series"][0]["microprice"] == pytest.approx(orig_mp)
+    assert p2["ofi_l2"]["top_5"]["is_depth_valid"] is True
+
+    # 2) Nenhum estado <= close_ms (antes do primeiro update) -> L2_NO_CAUSAL_STATE
+    p_none = svc.get_metrics_payload(now_ms=close_ms - 1, local_now_ms=wall_ms)
+    assert p_none["fresh_for_decision"] is False
+    assert p_none["decision_eligible"] is False
+    assert p_none["unavailable_reason"] == "L2_NO_CAUSAL_STATE"
+    assert p_none["microprice_series"] is None
+
+    # 3) Estado causal velho demais (exchange_age_ms = 5001 > 5000) -> CAUSAL_STATE_EXPIRED
+    p_exp = svc.get_metrics_payload(now_ms=close_ms + 5_001, local_now_ms=wall_ms)
+    assert p_exp["fresh_for_decision"] is False
+    assert p_exp["decision_eligible"] is False
+    assert p_exp["unavailable_reason"] == "L2_BOOK_STALE"
+    assert p_exp["stale_reason"] == "CAUSAL_STATE_EXPIRED"
+    assert p_exp["local_stream_stale"] is False
+    assert p_exp["exchange_age_ms"] == 5_001
+    assert p_exp["microprice"] is None
+    assert p_exp["ofi_l2"] is None
+
+    # 4) Stream local parado (local_now_ms - last_local = 5101 > 5000) -> LOCAL_STREAM_STALE
+    p_stream_stale = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms + 5_001)
+    assert p_stream_stale["fresh_for_decision"] is False
+    assert p_stream_stale["decision_eligible"] is False
+    assert p_stream_stale["unavailable_reason"] == "L2_BOOK_STALE"
+    assert p_stream_stale["stale_reason"] == "LOCAL_STREAM_STALE"
+    assert p_stream_stale["local_stream_stale"] is True
+    assert p_stream_stale["microprice"] is None
+    assert p_stream_stale["ofi_l2"] is None
+
+
+def test_high_rate_exhausted_history_and_gap_before_after_close(monkeypatch):
+    """Taxa alta (100/s), histórico esgotado e gap antes/depois do fechamento + troca de época."""
+    monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
+    close_ms = 1_798_500_180_000
+    wall_ms = close_ms + 1_000
+    svc = L2MicrostructureService(
+        symbol="BTCUSDT",
+        snapshot_limit=50,
+        max_depth=50,
+        max_state_history=20,
+    )
+    svc.sync_manager.start_buffering()
+    assert svc.apply_snapshot(_make_snapshot(100, close_ms - 1000, base_bid=50000.0, depth=25)) is True
+
+    # 1) Taxa alta: 15 updates antes/em close_ms + 25 depois (100/s, dt=10ms) com max_state_history=20
+    last_u = 100
+    for i in range(40):
+        t_tx = close_ms - 140 + i * 10
+        U_id = 99 if i == 0 else last_u + 1
+        u_id = 101 if i == 0 else last_u + 1
+        pu_id = 98 if i == 0 else last_u
+        assert svc.on_depth_update(
+            _make_update(U_id, u_id, pu_id, t_tx, f"{2.0 + (i % 6) * 0.3:.1f}", "2.0"),
+            received_at_ms=wall_ms - 200 + i * 5,
+        ) is True
+        last_u = u_id
+
+    assert len(svc._state_history) == 20
+    p_trunc = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms)
+    assert p_trunc["fresh_for_decision"] is False
+    assert p_trunc["unavailable_reason"] == "L2_CAUSAL_HISTORY_TRUNCATED"
+    assert p_trunc["microprice_series_status"] == "TRUNCATED"
+
+    # 2) Gap DEPOIS do fechamento: limpa histórico e bloqueia imediatamente
+    assert svc.on_depth_update(
+        _make_update(999, 999, 998, close_ms + 500, "2.0", "2.0"),
+        received_at_ms=wall_ms + 10,
+    ) is False
+    p_gap_after = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms + 20)
+    assert p_gap_after["is_synchronized"] is False
+    assert p_gap_after["fresh_for_decision"] is False
+    assert p_gap_after["unavailable_reason"] == "L2_STATE_RESYNCING"
+    assert p_gap_after["microprice"] is None
+
+    # 3) Nova época após resync com evento posterior a close_ms:
+    #    NÃO pode ressuscitar estados da época anterior mesmo que close_ms ainda esteja no passado
+    assert svc.apply_snapshot(_make_snapshot(2000, close_ms + 400, base_bid=51000.0, depth=25)) is True
+    assert svc.on_depth_update(
+        _make_update(1999, 2001, 1998, close_ms + 600, "3.0", "2.0", base_bid=51000.0),
+        received_at_ms=wall_ms + 40,
+    ) is True
+    p_new_epoch = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms + 50)
+    assert p_new_epoch["is_synchronized"] is True
+    assert p_new_epoch["fresh_for_decision"] is False
+    assert p_new_epoch["unavailable_reason"] == "L2_NO_CAUSAL_STATE"
+    assert p_new_epoch["microprice"] is None
+
+    # 4) Gap ANTES do fechamento da próxima janela (close_ms + 60_000) -> RESYNCING fail-closed
+    assert svc.on_depth_update(
+        _make_update(5000, 5000, 4999, close_ms + 59_500, "3.0", "2.0"),
+        received_at_ms=wall_ms + 60,
+    ) is False
+    p_gap_before = svc.get_metrics_payload(now_ms=close_ms + 60_000, local_now_ms=wall_ms + 70)
+    assert p_gap_before["is_synchronized"] is False
+    assert p_gap_before["fresh_for_decision"] is False
+    assert p_gap_before["unavailable_reason"] == "L2_STATE_RESYNCING"
 
 
 def test_n1_absorption_fields_reach_groq_summary_with_eligibility():

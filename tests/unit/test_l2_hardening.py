@@ -107,7 +107,7 @@ def test_pruned_levels_entering_top_n_invalidates_depth_even_with_deep_visible_l
     assert reason_t5 == "BID_PRUNED_FRONTIER_BREACHED"
 
     # Top 1 ainda é garantido (97.0 > 95.0), logo Microprice continua válido, mas OFI Top 5 é BLOQUEADO!
-    payload = svc.get_metrics_payload(now_ms=t0 + 250)
+    payload = svc.get_metrics_payload(now_ms=t0 + 250, local_now_ms=t0 + 250)
     assert payload["fresh_for_decision"] is True
     assert payload["microprice"] is not None
     assert payload["ofi_l2"]["top_5"]["is_depth_valid"] is False
@@ -125,7 +125,7 @@ def test_pruned_levels_entering_top_n_invalidates_depth_even_with_deep_visible_l
         },
         received_at_ms=t0 + 300,
     )
-    payload_exhausted = svc.get_metrics_payload(now_ms=t0 + 350)
+    payload_exhausted = svc.get_metrics_payload(now_ms=t0 + 350, local_now_ms=t0 + 350)
     assert payload_exhausted["fresh_for_decision"] is False
     assert payload_exhausted["unavailable_reason"] == "TOP1_GUARANTEED_DEPTH_INSUFFICIENT"
     assert payload_exhausted["microprice"] is None
@@ -377,9 +377,7 @@ def test_recovery_after_stale_and_gap_restores_metrics_and_causal_consumers(monk
         },
         received_at_ms=t0 + 200,
     ) is True
-    svc.sync_manager._last_local_update_ms = t0 + 200
-
-    p_ok = svc.get_metrics_payload(now_ms=t0 + 250)
+    p_ok = svc.get_metrics_payload(now_ms=t0 + 250, local_now_ms=t0 + 250)
     assert p_ok["is_synchronized"] is True
     assert p_ok["fresh_for_decision"] is True
     # Capability default False: payload fresco é experimental e NÃO elegível.
@@ -395,14 +393,14 @@ def test_recovery_after_stale_and_gap_restores_metrics_and_causal_consumers(monk
 
     # Habilita a capability apenas para exercitar o caminho elegível do contrato.
     monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
-    p_ok_elig = svc.get_metrics_payload(now_ms=t0 + 250)
+    p_ok_elig = svc.get_metrics_payload(now_ms=t0 + 250, local_now_ms=t0 + 250)
     assert p_ok_elig["decision_eligible"] is True
     assert p_ok_elig["classification"] == "DECISION_ELIGIBLE"
     ofi_ok = extract_validated_l2_ofi(p_ok_elig, depth=10, window="5s")
     assert ofi_ok is not None and ofi_ok < 0
 
     # 1) STALE: livro vencido não expõe microprice/OFI mesmo com capability True
-    p_stale = svc.get_metrics_payload(now_ms=t0 + 5_251)
+    p_stale = svc.get_metrics_payload(now_ms=t0 + 5_251, local_now_ms=t0 + 5_251)
     assert p_stale["fresh_for_decision"] is False
     assert p_stale["unavailable_reason"] == "L2_BOOK_STALE"
     assert p_stale["microprice"] is None
@@ -427,7 +425,7 @@ def test_recovery_after_stale_and_gap_restores_metrics_and_causal_consumers(monk
         received_at_ms=t0 + 6_000,
     ) is False
     assert svc.sync_manager.state == SyncState.RESYNCING
-    p_gap = svc.get_metrics_payload(now_ms=t0 + 6_100)
+    p_gap = svc.get_metrics_payload(now_ms=t0 + 6_100, local_now_ms=t0 + 6_100)
     assert p_gap["is_synchronized"] is False
     assert p_gap["fresh_for_decision"] is False
     assert p_gap["unavailable_reason"] == "L2_STATE_RESYNCING"
@@ -457,8 +455,7 @@ def test_recovery_after_stale_and_gap_restores_metrics_and_causal_consumers(monk
     assert svc.apply_snapshot(
         _make_l2_snapshot(5000, t0 + 6_900), snapshot_limit=25
     ) is True
-    svc.sync_manager._last_local_update_ms = t0 + 7_010
-    p_rec = svc.get_metrics_payload(now_ms=t0 + 7_100)
+    p_rec = svc.get_metrics_payload(now_ms=t0 + 7_100, local_now_ms=t0 + 7_100)
     assert p_rec["is_synchronized"] is True
     assert p_rec["fresh_for_decision"] is True
     assert p_rec["decision_eligible"] is True

@@ -393,6 +393,8 @@ class L2MicrostructureTracker:
 
         if timestamp_ms is not None:
             ts_ms = int(timestamp_ms)
+        elif event is not None and getattr(event, "transaction_time_ms", None):
+            ts_ms = int(event.transaction_time_ms)
         elif event is not None and getattr(event, "event_time_ms", None):
             ts_ms = int(event.event_time_ms)
         elif event is not None and getattr(event, "received_at_ms", None):
@@ -565,6 +567,83 @@ class L2MicrostructureTracker:
                 "semantics": "rank_based_l2_queue_ofi",
                 "attribution_note": "depth_queue_change_only_not_execution_confirmed",
             }
+
+    def get_compact_ofi_state_locked(
+        self,
+        now_ms: int,
+    ) -> Tuple[
+        Tuple[Tuple[int, bool, Optional[str]], ...],
+        Tuple[Tuple[int, float, bool, Optional[str], int, float, float, Optional[float], Optional[float]], ...],
+    ]:
+        """Versão compacta e single-pass para captura imutável em alta frequência (sob ``self._lock``).
+
+        Percorre ``_ofi_samples[d]`` apenas uma vez por profundidade, acumulando
+        todas as janelas (``self.windows_sec`` já está ordenado em ordem crescente).
+        """
+        depth_states = []
+        win_states = []
+        # self.windows_sec já é crescente no __init__
+        w_list = self.windows_sec
+        cutoffs = [now_ms - int(w * 1000) for w in w_list]
+        n_wins = len(w_list)
+
+        for d in self.depths:
+            d_valid = bool(self._depth_currently_valid.get(d, False))
+            d_reason = None if d_valid else self._last_invalid_reason.get(d)
+            depth_states.append((d, d_valid, d_reason))
+            if not d_valid:
+                for w in w_list:
+                    win_states.append((d, w, False, d_reason, 0, 0.0, 0.0, None, None))
+                continue
+
+            last_bad = self._last_invalid_depth_ts.get(d)
+            bad_reason = self._last_invalid_reason.get(d)
+            samples = self._ofi_samples[d]
+
+            # Único passe reverso: como cutoffs são decrescentes (1s > 5s > 30s),
+            # ao cruzar cutoffs[wi] fechamos a janela wi com o acumulado atual.
+            raw_sum = 0.0
+            weighted_sum = 0.0
+            depth_sum = 0.0
+            w_depth_sum = 0.0
+            count = 0
+            wi = 0
+            # Guarda snapshot acumulado por índice de janela
+            win_acc = [None] * n_wins
+
+            for s in reversed(samples):
+                ts = s.ts_ms
+                while wi < n_wins and ts < cutoffs[wi]:
+                    win_acc[wi] = (count, raw_sum, weighted_sum, depth_sum, w_depth_sum)
+                    wi += 1
+                if wi >= n_wins:
+                    break
+                raw_sum += s.ofi_raw
+                weighted_sum += s.ofi_weighted
+                depth_sum += s.norm_depth
+                w_depth_sum += s.weighted_norm_depth
+                count += 1
+
+            while wi < n_wins:
+                win_acc[wi] = (count, raw_sum, weighted_sum, depth_sum, w_depth_sum)
+                wi += 1
+
+            for idx, w in enumerate(w_list):
+                if last_bad is not None and last_bad >= cutoffs[idx]:
+                    win_states.append(
+                        (d, w, False, f"DEPTH_BREACHED_IN_WINDOW:{bad_reason}", 0, 0.0, 0.0, None, None)
+                    )
+                    continue
+                cnt, r_s, wt_s, d_s, wd_s = win_acc[idx]  # type: ignore[misc]
+                if cnt == 0:
+                    win_states.append((d, w, False, "NO_SAMPLES_IN_WINDOW", 0, 0.0, 0.0, None, None))
+                    continue
+                avg_d = d_s / cnt
+                avg_wd = wd_s / cnt
+                ofi_norm = max(-1.0, min(1.0, r_s / (avg_d * cnt))) if avg_d > 0 else None
+                w_norm = max(-1.0, min(1.0, wt_s / (avg_wd * cnt))) if avg_wd > 0 else None
+                win_states.append((d, w, True, None, cnt, r_s, wt_s, ofi_norm, w_norm))
+        return tuple(depth_states), tuple(win_states)
 
     def get_snapshot(self, now_ms: Optional[int] = None) -> Dict[str, Any]:
         """Retorna snapshot estruturado para o payload quantitativo e IA."""
