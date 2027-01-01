@@ -41,7 +41,14 @@ def build_unavailable_l2_payload(
     enabled: bool = True,
     sync_state: str = "ERROR",
 ) -> Dict[str, Any]:
-    """Constrói payload explícito fail-closed para falha operacional (distinto de serviço desativado)."""
+    """Constrói payload explícito fail-closed para falha operacional (distinto de serviço desativado).
+
+    Nota (N6): ``sync_state`` em envelope de runtime pode assumir ``"DISABLED"``
+    (serviço desligado por configuração) ou ``"ERROR"`` (falha operacional ao
+    obter snapshot), além dos estados de protocolo em ``SyncState``
+    (``UNSYNCED``, ``BUFFERING``, ``SYNCING``, ``SYNCHRONIZED``, ``RESYNCING``,
+    ``DISCONNECTED``). O enum de protocolo permanece inalterado por compatibilidade.
+    """
     ref_ms = int(now_ms) if now_ms is not None else int(time.time() * 1000)
     sym = str(symbol or "UNKNOWN").upper()
     payload = {
@@ -306,8 +313,7 @@ class L2MicrostructureService:
             static_imb = self.orderbook.get_imbalance(levels=10) if top10_ok else None
             mid_val = mp.get("mid_price") if mp else self.orderbook.get_mid_price()
 
-            # H1: aceita apenas int epoch em milissegundos (>= 1e12) e sem futuro além de +5s de skew
-            _max_future_ms = ref_ms + 5_000
+            # H1 (causalidade estrita): aceita apenas int epoch em ms (>= 1e12) e <= ref_ms (fechamento da janela)
             mp_series_items = []
             for pt in raw_mp_hist or ():
                 if not isinstance(pt, dict):
@@ -333,7 +339,7 @@ class L2MicrostructureService:
                     continue
                 if (
                     ts_raw < 1_000_000_000_000
-                    or ts_raw > _max_future_ms
+                    or ts_raw > ref_ms
                     or pt_mp_val <= 0.0
                     or pt_mid_val <= 0.0
                     or not (

@@ -619,9 +619,11 @@ DADOS DISPONÍVEIS NO PAYLOAD (use TODOS para sua análise):
 - flow.pressure = classificação (STRONG_BUY, STRONG_SELL, NEUTRAL)
 - flow.trend = tendência do fluxo (accel_sell, accel_buy, stable)
 - flow.absorption = status de absorção (STRONG_ABSORPTION, NEUTRAL)
-- flow.abs_idx = índice de absorção elegível (0-1, >0.7 é forte; 0.0 indica absorção nula observada). Se ausente/null (ou abs_idx_usable=false), está indisponível/não elegível — não inferir zero nem força. Nunca comparar com indice_absorcao legado (unidade btc_per_usdt_range, apenas informativo/histórico).
-- flow.buyer_str = força dos compradores (0-10)
-- flow.seller_exh = exaustão dos vendedores (0-10)
+- f.abs_idx / flow.abs_idx = índice de absorção elegível (0-1, >0.7 é forte; 0.0 indica absorção nula observada). Se ausente/null (ou abs_idx_usable=false), está indisponível/não elegível — não inferir zero nem força. Nunca comparar com indice_absorcao legado (unidade btc_per_usdt_range, apenas informativo/histórico).
+- f.abs_q / flow.abs_q = qualidade da calibração da absorção (CAL, UNCAL, LEG).
+- f.abs_cont / flow.abs_cont = probabilidade de continuação (0-1, presente somente quando elegível; 0.0 indica valor nulo observado).
+- f.abs_buy_str / flow.buyer_str = força dos compradores (0-10)
+- f.abs_sell_exh / flow.seller_exh = exaustão dos vendedores (0-10)
 - flow.pa_signal = sinal passivo/agressivo
 - flow.pa_conv = convicção do sinal (HIGH, MEDIUM, LOW)
 
@@ -1768,11 +1770,13 @@ class AIAnalyzer:
             if r:
                 out["r"] = r
 
-        # FLOW: d1/d5/d15/cvd_4h/trade_imb/imb/ab/bsr/pa/conv
+        # FLOW: d1/d5/d15/cvd_4h/trade_imb/imb/ab/bsr/pa/conv + absorção elegível
         flow = payload.get("flow") or {}
         if flow:
             f = {}
             for key in ("d1", "d5", "d15", "cvd_4h", "trade_imb", "imb", "ab", "bsr", "pa", "conv",
+                         # N1: campos de absorção (abs_idx/abs_cont só existem no compact quando usable_for_decision=True)
+                         "abs_idx", "abs_buy_str", "abs_sell_exh", "abs_q", "abs_cont",
                          # Compat com v1/v2 keys
                          "n1", "n5", "n15", "net_1m", "net_5m", "net_15m", "agg_buy"):
                 if key in flow:
@@ -1789,6 +1793,10 @@ class AIAnalyzer:
                          "bid", "ask", "top5_imb"):
                 if key in ob:
                     ob_out[key] = ob[key]
+            # N2: metadados de estado/elegibilidade/idade L2 (distinguem desativado, erro, experimental e elegível)
+            for l2_meta in ("l2_eligible", "l2_sync_state", "l2_unavail", "l2_class", "l2_ts_ms", "l2_age_ms"):
+                if l2_meta in ob:
+                    ob_out[l2_meta] = ob[l2_meta]
             # Defesa em profundidade: só encaminha séries/métricas L2 contínuas quando l2_eligible=True
             if ob.get("l2_eligible") is True:
                 for l2_key in ("microprice", "microprice_dev_bps", "mp_series", "mp_series_unit", "mp_dyn"):

@@ -704,9 +704,17 @@ def _build_flow(event_data: dict) -> dict:
         seller_exh = abs_data.get("seller_exhaustion")
         cont_prob = abs_data.get("continuation_probability")
         q_status = abs_data.get("quality_status")
-        # Fail-closed: ausência de usable_for_decision NÃO valida probabilidade de continuação.
-        # Preserva 0.0 quando usable_for_decision=True e o valor é finito em [0, 1].
+        # Fail-closed: ausência de usable_for_decision NÃO valida índice nem probabilidade de continuação.
+        # Preserva 0.0 quando usable_for_decision=True e o valor é numérico finito não-booleano.
+        raw_abs_idx = abs_data.get("index")
         usable_abs = abs_data.get("usable_for_decision") is True
+        if usable_abs and raw_abs_idx is not None and not isinstance(raw_abs_idx, bool):
+            try:
+                _idx_f = float(raw_abs_idx)
+            except (TypeError, ValueError):
+                _idx_f = float("nan")
+            if math.isfinite(_idx_f):
+                flow["abs_idx"] = round(_idx_f, 2)
         if buyer_str is not None and seller_exh is not None:
             flow["abs_buy_str"] = round(buyer_str, 1)
             flow["abs_sell_exh"] = round(seller_exh, 1)
@@ -919,8 +927,9 @@ def _build_orderbook(event_data: dict) -> dict:
                             and math.isfinite(_mean_f)
                             and math.isfinite(_slope_f)
                             and math.isfinite(_max_abs_f)
-                            # H2: em reuso de signal, descarta mp_dyn antigo se divergir da série L2 atual
-                            and (_last_series_ts is None or _ts_di == _last_series_ts)
+                            # H2: exige série confiável alinhada; sem série ou com timestamp divergente descarta mp_dyn
+                            and _last_series_ts is not None
+                            and _ts_di == _last_series_ts
                         ):
                             ob["mp_dyn"] = {
                                 "n": _cnt_i,

@@ -1615,9 +1615,9 @@ Implementacao de blindagem contra corrupcao de dados, poison pills e falhas de i
 | `market_orchestrator/signals/signal_processor.py` | Processamento e enriquecimento contextual de sinais emitidos pelo orquestrador. |
 | `market_orchestrator/analysis/institutional_analytics.py` | Agregador de analises institucionais por janela (estrutura, perfil, zonas e `microprice_dynamics`). |
 | `market_orchestrator/ai/ai_payload_builder.py` | Construtor de payload completo da IA com injecao opcional e elegivel de `microprice_dynamics` em `orderbook_context`. |
-| `market_orchestrator/ai/payload_builder_compact.py` | Construtor do payload compacto da IA com campos L2 elegiveis, `mp_series`, `mp_dyn`, `abs_cont` fail-closed e motivos de indisponibilidade. |
+| `market_orchestrator/ai/payload_builder_compact.py` | Construtor do payload compacto da IA com campos L2 elegiveis, `mp_series`, `mp_dyn` (alinhado a serie), `abs_idx` e `abs_cont` fail-closed e motivos de indisponibilidade. |
 | `market_orchestrator/ai/payload_sections/skill_bridge.py` | Ponte de skills analiticas read-only sobre payload compacto (`AbsorptionStrengthSkill` preserva `None` para `abs_cont` ausente e `0.0` valido). |
-| `market_orchestrator/ai/analyzer_qwen.py` | Analisador IA live, filtro de resumo Groq (`_build_groq_payload_summary`, encaminhando `mp_series`/`mp_dyn` sob `l2_eligible=True`) e prompt com distincao entre `flow.abs_idx` elegivel, indisponivel e legado. |
+| `market_orchestrator/ai/analyzer_qwen.py` | Analisador IA live, filtro de resumo Groq (`_build_groq_payload_summary`, encaminhando absorcao elegivel, metadados de estado/idade L2 e `mp_series`/`mp_dyn` sob `l2_eligible=True`) e prompt alinhado aos campos enviados. |
 | `market_orchestrator/ai/payload_compressor_v3.py` | Compressor v3 de payload para LLM (usado em testes e diagnosticos) com filtragem de elegibilidade decisoria para `abs_idx` e `cont_prob`. |
 | `tests/unit/test_l2_sync.py` | Testes unitarios da maquina de estados de sincronizacao L2. |
 | `tests/unit/test_l2_hardening.py` | Testes unitarios de profundidade garantida, epocas de snapshot, anti-loop de resync e invariantes do livro. |
