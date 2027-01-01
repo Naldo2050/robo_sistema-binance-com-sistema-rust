@@ -223,6 +223,34 @@ def test_microprice_series_disabled_experimental_eligible_and_gap_resync_cleanup
 
 
 @pytest.mark.asyncio
+async def _cleanup_bot_and_filters(
+    bot: EnhancedMarketBot,
+    orig_filters: List[logging.Filter],
+    primary_exc: BaseException | None,
+) -> None:
+    """Executa shutdown e restaura filtros globais sem mascarar a exceção principal."""
+    cleanup_errors: List[BaseException] = []
+    try:
+        await bot.shutdown()
+    except BaseException as exc:
+        cleanup_errors.append(exc)
+    finally:
+        try:
+            logging.getLogger().filters[:] = orig_filters
+        except BaseException as exc:
+            cleanup_errors.append(exc)
+        try:
+            _global_validator.seen_events.clear()
+        except BaseException as exc:
+            cleanup_errors.append(exc)
+    if cleanup_errors:
+        if primary_exc is not None:
+            for err in cleanup_errors:
+                logging.warning("Falha de limpeza (não mascara erro principal): %s", err)
+        else:
+            raise cleanup_errors[0]
+
+
 async def test_window_pipeline_delivers_microprice_series_to_quant_and_handles_injected_snapshot_exception(monkeypatch):
     symbol = "BTCUSDT"
     base_close_ms = int(time.time() * 1000) - 2_000
@@ -291,6 +319,7 @@ async def test_window_pipeline_delivers_microprice_series_to_quant_and_handles_i
     # restaura os filtros originais no finally para não suprimir logs de testes subsequentes (ex.: test_shutdown_is_idempotent).
     _orig_root_filters = list(logging.getLogger().filters)
 
+    _primary_exc: BaseException | None = None
     try:
         assert bot.l2_service is not None
         bot.l2_service.sync_manager.start_buffering()
@@ -409,10 +438,11 @@ async def test_window_pipeline_delivers_microprice_series_to_quant_and_handles_i
             assert forbidden not in compact_err["ob"]
         injected_err = _inject_institutional_analytics({"technical_indicators": {}, "orderbook_context": {}}, sig_err)
         assert "microprice_dynamics" not in injected_err["orderbook_context"]
+    except BaseException as _exc:
+        _primary_exc = _exc
+        raise
     finally:
-        await bot.shutdown()
-        logging.getLogger().filters[:] = _orig_root_filters
-        _global_validator.seen_events.clear()
+        await _cleanup_bot_and_filters(bot, _orig_root_filters, _primary_exc)
 
 
 def test_ai_payload_optimizer_abs_idx_preserves_zero_requires_eligibility_and_blocks_legacy_leak():
@@ -767,6 +797,212 @@ def test_f1_l2_runtime_mid_price_not_overwritten_by_history_and_missing_micropri
     assert payload_no_mp["microprice_series"][0]["mid_price"] == pytest.approx(50000.5)
 
 
+def test_iter2_causality_12_future_updates_preserves_causal_series_and_negative_age(monkeypatch):
+    close_ms = int(time.time() * 1000) - 5_000
+    svc = L2MicrostructureService(symbol="BTCUSDT", snapshot_limit=50, max_depth=50)
+    svc.sync_manager.start_buffering()
+    assert svc.apply_snapshot(_make_snapshot(100, close_ms - 1000, base_bid=50000.0, depth=25)) is True
+
+    # 3 updates causais (incluindo fronteira exata ts == close_ms)
+    causal_ts = [close_ms - 300, close_ms - 100, close_ms]
+    for i, t in enumerate(causal_ts):
+        assert svc.on_depth_update(
+            _make_update(99 if i == 0 else 101 + i, 101 + i, 98 if i == 0 else 100 + i, t, f"{3.0 + i * 0.5:.1f}", "2.0"),
+            received_at_ms=t,
+        ) is True
+
+    # 15 updates posteriores ao fechamento (incluindo close_ms + 1)
+    future_ts = [close_ms + 1] + [close_ms + 100 * j for j in range(1, 15)]
+    for j, t in enumerate(future_ts):
+        u_id = 104 + j
+        assert svc.on_depth_update(
+            _make_update(u_id, u_id, u_id - 1, t, "9.0", "1.0"),
+            received_at_ms=t,
+        ) is True
+
+    monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
+    payload = svc.get_metrics_payload(now_ms=close_ms)
+
+    # Série recupera os 3 pontos causais ANTES do limit=10 e exclui todos os 15 futuros
+    assert payload["microprice_series_available"] is True
+    assert payload["microprice_series_status"] == "AVAILABLE"
+    assert [p["ts_ms"] for p in payload["microprice_series"]] == causal_ts
+
+    # Idade negativa preservada (nunca clampada para 0) e timestamp_ms real (não retrodatado)
+    assert payload["age_ms"] < 0
+    assert payload["l2_sync"]["age_ms"] < 0
+    assert payload["timestamp_ms"] == future_ts[-1]
+
+    # Envelope fail-closed sem vazar escalares/OFI futuros
+    assert payload["fresh_for_decision"] is False
+    assert payload["decision_eligible"] is False
+    assert payload["unavailable_reason"] == "L2_EVENT_AFTER_CLOSE"
+    for scalar_key in ("microprice", "microprice_dev_usd", "microprice_dev_bps", "mid_price", "static_book_imbalance", "ofi_l2"):
+        assert payload[scalar_key] is None
+
+    # analytics e compact payload não aceitam envelope inelegível nem emitem mp_dyn/mp_series
+    engine = InstitutionalAnalyticsEngine(symbol="BTCUSDT")
+    assert "microprice_dynamics" not in engine.compute_all(current_price=50000.5, flow_metrics={"l2_microstructure": payload})
+    compact = build_compact_payload({"symbol": "BTCUSDT", "epoch_ms": close_ms, "l2_microstructure": payload})
+    assert compact["ob"]["l2_eligible"] is False
+    assert compact["ob"]["l2_unavail"] == "L2_EVENT_AFTER_CLOSE"
+    for forbidden in ("microprice", "microprice_dev_bps", "mp_series", "mp_dyn"):
+        assert forbidden not in compact["ob"]
+
+
+def test_iter2_causal_history_truncated_when_updates_exceed_retention(monkeypatch):
+    from orderbook_core.microstructure import L2MicrostructureTracker
+
+    close_ms = int(time.time() * 1000) - 5_000
+    svc = L2MicrostructureService(symbol="BTCUSDT", snapshot_limit=50, max_depth=50)
+    # Reduz retenção para reproduzir evicção real de pontos causais sem loop gigante
+    svc.tracker = L2MicrostructureTracker(
+        depths=svc.ofi_depths,
+        windows_sec=(1.0, 5.0, 30.0),
+        max_microprice_history=5,
+    )
+    svc.sync_manager.start_buffering()
+    assert svc.apply_snapshot(_make_snapshot(100, close_ms - 1000, base_bid=50000.0, depth=25)) is True
+
+    # 3 causais + 8 futuros (> maxlen=5) => todos os causais são evictados
+    for i, t in enumerate([close_ms - 300, close_ms - 100, close_ms]):
+        assert svc.on_depth_update(
+            _make_update(99 if i == 0 else 101 + i, 101 + i, 98 if i == 0 else 100 + i, t, "3.0", "2.0"),
+            received_at_ms=t,
+        ) is True
+    for j in range(8):
+        u_id = 104 + j
+        t = close_ms + 100 * (j + 1)
+        assert svc.on_depth_update(
+            _make_update(u_id, u_id, u_id - 1, t, "8.0", "1.0"),
+            received_at_ms=t,
+        ) is True
+
+    monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
+    payload = svc.get_metrics_payload(now_ms=close_ms)
+    assert payload["microprice_series"] is None
+    assert payload["microprice_series_available"] is False
+    assert payload["microprice_series_status"] == "TRUNCATED"
+    assert payload["decision_eligible"] is False
+    assert payload["fresh_for_decision"] is False
+    assert payload["unavailable_reason"] == "L2_CAUSAL_HISTORY_TRUNCATED"
+    assert payload["age_ms"] < 0
+
+
+def test_iter2_usable_for_decision_rejects_int_1_and_string_true():
+    ts = int(time.time() * 1000) - 500
+    for bad_flag in (1, "true", "True"):
+        cur_abs = {
+            "index": 0.72,
+            "buyer_strength": 8.0,
+            "seller_exhaustion": 1.0,
+            "continuation_probability": 0.55,
+            "quality_status": "CALIBRATED",
+            "usable_for_decision": bad_flag,
+        }
+        evt = {
+            "symbol": "BTCUSDT",
+            "epoch_ms": ts,
+            "indice_absorcao": 12.0,
+            "fluxo_continuo": {
+                "order_flow": {"flow_imbalance": 0.2},
+                "absorption_analysis": {"current_absorption": cur_abs},
+            },
+        }
+        compact = build_compact_payload(evt)
+        assert "abs_idx" not in compact["flow"]
+        assert "abs_cont" not in compact["flow"]
+
+        comp_v3 = compress_payload_v3(evt)
+        assert "abs_idx" not in comp_v3["flow"]
+        assert "cont_prob" not in comp_v3["flow"]
+
+        opt = AIPayloadOptimizer.optimize(evt)
+        assert "abs_idx" not in opt["flow"]
+        assert opt["flow"]["abs_idx_usable"] is False
+
+
+def test_iter2_on_depth_update_concurrent_with_get_metrics_payload(monkeypatch):
+    import threading
+
+    ts = int(time.time() * 1000) - 500
+    svc = L2MicrostructureService(symbol="BTCUSDT", snapshot_limit=50, max_depth=50)
+    svc.sync_manager.start_buffering()
+    assert svc.apply_snapshot(_make_snapshot(100, ts - 1000, base_bid=50000.0, depth=25)) is True
+    assert svc.on_depth_update(
+        _make_update(99, 101, 98, ts - 100, "4.0", "2.0", base_bid=50000.0),
+        received_at_ms=ts - 100,
+    ) is True
+
+    monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
+    inside_snapshot = threading.Event()
+    update_started = threading.Event()
+    update_finished = threading.Event()
+    hist_reached = threading.Event()
+    orig_get_snapshot = svc.tracker.get_snapshot
+    orig_get_history = svc.tracker.get_causal_microprice_history
+
+    def _wrapped_get_snapshot(now_ms=None):
+        res = orig_get_snapshot(now_ms=now_ms)
+        inside_snapshot.set()
+        update_started.wait(timeout=1.0)
+        update_finished.wait(timeout=0.15)
+        return res
+
+    def _wrapped_get_history(max_ts_ms, limit=10):
+        hist_reached.set()
+        assert not update_finished.is_set(), "on_depth_update completou durante get_metrics_payload"
+        return orig_get_history(max_ts_ms, limit=limit)
+
+    monkeypatch.setattr(svc.tracker, "get_snapshot", _wrapped_get_snapshot)
+    monkeypatch.setattr(svc.tracker, "get_causal_microprice_history", _wrapped_get_history)
+
+    def _gap_updater():
+        inside_snapshot.wait(timeout=1.0)
+        update_started.set()
+        # Gap (pu=999 != 101) força transição para RESYNCING + mark_unsynchronized()
+        svc.on_depth_update(_make_update(500, 500, 999, ts - 50, "2.0", "2.0"), received_at_ms=ts - 50)
+        update_finished.set()
+
+    t = threading.Thread(target=_gap_updater)
+    t.start()
+    payload = svc.get_metrics_payload(now_ms=ts)
+    t.join(timeout=2.0)
+
+    assert hist_reached.is_set()
+    assert update_finished.is_set()
+    # Com locks consistentes, snapshot e histórico pertencem à mesma época sincronizada
+    assert payload["is_synchronized"] is True
+    assert payload["microprice"] is not None
+    assert isinstance(payload["microprice_series"], list) and len(payload["microprice_series"]) == 1
+    # Após retorno do gap update, serviço está em resync e inelegível
+    after = svc.get_metrics_payload(now_ms=ts)
+    assert after["is_synchronized"] is False
+    assert after["decision_eligible"] is False
+    assert after["microprice_series"] is None
+
+
+@pytest.mark.asyncio
+async def test_iter2_cleanup_restores_filters_without_masking_primary_error():
+    sentinel = logging.Filter("sentinel_filter")
+    orig_filters = list(logging.getLogger().filters)
+    logging.getLogger().addFilter(sentinel)
+
+    class _FailingShutdownBot:
+        async def shutdown(self):
+            raise RuntimeError("shutdown_boom")
+
+    primary = ValueError("primary_boom")
+    try:
+        await _cleanup_bot_and_filters(_FailingShutdownBot(), orig_filters, primary)
+        assert sentinel not in logging.getLogger().filters
+        # Com erro primário ausente, erro de shutdown NÃO é silenciado
+        with pytest.raises(RuntimeError, match="shutdown_boom"):
+            await _cleanup_bot_and_filters(_FailingShutdownBot(), orig_filters, None)
+    finally:
+        logging.getLogger().filters[:] = orig_filters
+
+
 def test_f2_ai_runner_build_payload_to_groq_summary_mp_series_and_mp_dyn(monkeypatch):
     from market_orchestrator.ai.ai_runner import AIRunner
     from market_orchestrator.ai.analyzer_qwen import AIAnalyzer
@@ -988,15 +1224,18 @@ def test_h1_l2_runtime_rejects_future_seconds_string_and_float_timestamps(monkey
     # Injeta timestamps inválidos no histórico retornado pelo tracker (fronteira defensiva + causalidade estrita H1)
     monkeypatch.setattr(
         svc.tracker,
-        "get_microprice_history",
-        lambda limit=10: [
-            {"timestamp_ms": 1_798_500_000, "microprice": 50000.4, "mid_price": 50000.5, "deviation_bps": -0.2},  # segundos
-            {"timestamp_ms": ts + 1, "microprice": 50000.8, "mid_price": 50000.5, "deviation_bps": 0.6},          # posterior ao fechamento (ts)
-            {"timestamp_ms": ts + 60_000, "microprice": 50000.9, "mid_price": 50000.5, "deviation_bps": 0.8},     # futuro > +5s
-            {"timestamp_ms": str(ts - 100), "microprice": 50000.6, "mid_price": 50000.5, "deviation_bps": 0.2},   # string
-            {"timestamp_ms": float(ts - 100), "microprice": 50000.6, "mid_price": 50000.5, "deviation_bps": 0.2}, # float
-            {"timestamp_ms": ts, "microprice": 50000.7, "mid_price": 50000.5, "deviation_bps": 0.4},              # fronteira causal exata (<= ref_ms)
-        ],
+        "get_causal_microprice_history",
+        lambda max_ts_ms, limit=10: (
+            [
+                {"timestamp_ms": 1_798_500_000, "microprice": 50000.4, "mid_price": 50000.5, "deviation_bps": -0.2},  # segundos
+                {"timestamp_ms": ts + 1, "microprice": 50000.8, "mid_price": 50000.5, "deviation_bps": 0.6},          # posterior ao fechamento (ts)
+                {"timestamp_ms": ts + 60_000, "microprice": 50000.9, "mid_price": 50000.5, "deviation_bps": 0.8},     # futuro > +5s
+                {"timestamp_ms": str(ts - 100), "microprice": 50000.6, "mid_price": 50000.5, "deviation_bps": 0.2},   # string
+                {"timestamp_ms": float(ts - 100), "microprice": 50000.6, "mid_price": 50000.5, "deviation_bps": 0.2}, # float
+                {"timestamp_ms": ts, "microprice": 50000.7, "mid_price": 50000.5, "deviation_bps": 0.4},              # fronteira causal exata (<= ref_ms)
+            ],
+            False,
+        ),
     )
     monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
     payload = svc.get_metrics_payload(now_ms=ts)
@@ -1079,22 +1318,25 @@ def test_h3_concurrent_mark_unsynchronized_cannot_split_snapshot_and_history(mon
     disconnect_started = threading.Event()
     disconnect_finished = threading.Event()
     orig_get_snapshot = svc.tracker.get_snapshot
-    orig_get_history = svc.tracker.get_microprice_history
+    orig_get_history = svc.tracker.get_causal_microprice_history
 
     def _wrapped_get_snapshot(now_ms=None):
         res = orig_get_snapshot(now_ms=now_ms)
         inside_snapshot.set()
-        # Aguarda de forma determinística a thread concorrente tentar entrar em on_disconnect
+        # Aguarda a thread concorrente tentar entrar em on_disconnect; se os locks estiverem
+        # ausentes, damos janela determinística para on_disconnect concluir entre as duas leituras.
         disconnect_started.wait(timeout=1.0)
+        disconnect_finished.wait(timeout=0.15)
         return res
 
-    def _wrapped_get_history(limit=100):
+    def _wrapped_get_history(max_ts_ms, limit=10):
         hist_reached.set()
-        # Se os locks fossem removidos, on_disconnect já teria concluído antes desta leitura
-        return orig_get_history(limit=limit)
+        # Com locks ativos, on_disconnect NÃO pode ter concluído antes desta leitura.
+        assert not disconnect_finished.is_set(), "on_disconnect completou durante get_metrics_payload"
+        return orig_get_history(max_ts_ms, limit=limit)
 
     monkeypatch.setattr(svc.tracker, "get_snapshot", _wrapped_get_snapshot)
-    monkeypatch.setattr(svc.tracker, "get_microprice_history", _wrapped_get_history)
+    monkeypatch.setattr(svc.tracker, "get_causal_microprice_history", _wrapped_get_history)
 
     def _disconnector():
         inside_snapshot.wait(timeout=1.0)

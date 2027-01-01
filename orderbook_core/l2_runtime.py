@@ -305,15 +305,19 @@ class L2MicrostructureService:
                 }
                 return annotate_l2_payload(payload) or payload
 
-            # H3: mesma aquisição de tracker._lock para snapshot e histórico (ordem fixa: sync_manager._lock -> tracker._lock)
+            # H3: mesma aquisição de tracker._lock para snapshot e histórico causal
+            # (ordem consistente: sync_manager._lock -> tracker._lock)
             with self.tracker._lock:
                 snap = self.tracker.get_snapshot(now_ms=ref_ms)
-                raw_mp_hist = self.tracker.get_microprice_history(limit=10)
-            mp = snap.get("microprice") if isinstance(snap, dict) else None
-            static_imb = self.orderbook.get_imbalance(levels=10) if top10_ok else None
-            mid_val = mp.get("mid_price") if mp else self.orderbook.get_mid_price()
+                raw_mp_hist, causal_truncated = self.tracker.get_causal_microprice_history(ref_ms, limit=10)
+            snap_ts = snap.get("timestamp_ms") if isinstance(snap, dict) else None
+            raw_age_ms = (
+                ref_ms - health.last_local_update_ms
+                if health.last_local_update_ms is not None
+                else None
+            )
 
-            # H1 (causalidade estrita): aceita apenas int epoch em ms (>= 1e12) e <= ref_ms (fechamento da janela)
+            # Sanitização estrita e causal (int epoch ms >= 1e12 e <= ref_ms)
             mp_series_items = []
             for pt in raw_mp_hist or ():
                 if not isinstance(pt, dict):
@@ -356,6 +360,64 @@ class L2MicrostructureService:
                     "dev_bps": pt_dev_val,
                 })
             mp_series = mp_series_items or None
+            mp_series_available = bool(mp_series)
+            mp_series_status = (
+                "AVAILABLE"
+                if mp_series_available
+                else ("TRUNCATED" if causal_truncated else "NO_CAUSAL_DATA")
+            )
+
+            # Evento posterior a ref_ms (fechamento da janela):
+            # - Não oculta age_ms negativa como zero.
+            # - Não retrodata timestamp_ms do snapshot atual.
+            # - Não expõe escalares/OFI/imbalance futuros; mantém envelope fail-closed,
+            #   diferenciando disponibilidade da série causal da elegibilidade do envelope.
+            has_future_snapshot = any(
+                t is not None and t > ref_ms
+                for t in (health.last_event_time_ms, health.last_local_update_ms, snap_ts)
+            )
+            if has_future_snapshot:
+                future_reason = (
+                    "L2_CAUSAL_HISTORY_TRUNCATED"
+                    if (not mp_series_available and causal_truncated)
+                    else "L2_EVENT_AFTER_CLOSE"
+                )
+                payload = {
+                    "symbol": self.symbol,
+                    "source": "binance_futures_l2_ws",
+                    "enabled": True,
+                    "l2_sync": health.to_dict(),
+                    "depth_validity": depth_validity,
+                    "is_synchronized": True,
+                    "fresh_for_decision": False,
+                    "unavailable_reason": future_reason,
+                    "microprice": None,
+                    "microprice_dev_usd": None,
+                    "microprice_dev_bps": None,
+                    "microprice_unavailable_reason": future_reason,
+                    "microprice_series": mp_series,
+                    "microprice_series_available": mp_series_available,
+                    "microprice_series_status": mp_series_status,
+                    "microprice_series_unit": "usd_and_bps",
+                    "mid_price": None,
+                    "static_book_imbalance": None,
+                    "static_book_imbalance_levels": 10,
+                    "static_book_imbalance_unavailable_reason": future_reason,
+                    "ofi_l2": None,
+                    "timestamp_ms": health.last_event_time_ms or snap_ts,
+                    "consumed_at_ms": ref_ms,
+                    "age_ms": raw_age_ms,
+                    "metric_type": "continuous_l2_microstructure",
+                }
+                return annotate_l2_payload(payload) or payload
+
+            mp = snap.get("microprice") if isinstance(snap, dict) else None
+            mp_reason = snap.get("microprice_unavailable_reason") if isinstance(snap, dict) else None
+            if isinstance(mp, dict) and mp.get("timestamp_ms") is not None and mp["timestamp_ms"] > ref_ms:
+                mp = None
+                mp_reason = "L2_EVENT_AFTER_CLOSE"
+            static_imb = self.orderbook.get_imbalance(levels=10) if top10_ok else None
+            mid_val = mp.get("mid_price") if mp else self.orderbook.get_mid_price()
 
             payload = {
                 "symbol": self.symbol,
@@ -369,17 +431,19 @@ class L2MicrostructureService:
                 "microprice": mp.get("microprice") if mp else None,
                 "microprice_dev_usd": mp.get("deviation_usd") if mp else None,
                 "microprice_dev_bps": mp.get("deviation_bps") if mp else None,
-                "microprice_unavailable_reason": snap.get("microprice_unavailable_reason") if isinstance(snap, dict) else None,
+                "microprice_unavailable_reason": mp_reason,
                 "microprice_series": mp_series,
+                "microprice_series_available": mp_series_available,
+                "microprice_series_status": mp_series_status,
                 "microprice_series_unit": "usd_and_bps",
                 "mid_price": mid_val,
                 "static_book_imbalance": static_imb,
                 "static_book_imbalance_levels": 10,
                 "static_book_imbalance_unavailable_reason": None if top10_ok else top10_reason,
                 "ofi_l2": snap.get("ofi_l2") if isinstance(snap, dict) else None,
-                "timestamp_ms": health.last_event_time_ms or snap.get("timestamp_ms"),
+                "timestamp_ms": health.last_event_time_ms or snap_ts,
                 "consumed_at_ms": ref_ms,
-                "age_ms": health.age_ms,
+                "age_ms": raw_age_ms,
                 "metric_type": "continuous_l2_microstructure",
             }
             return annotate_l2_payload(payload) or payload

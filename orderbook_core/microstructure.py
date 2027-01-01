@@ -626,6 +626,42 @@ class L2MicrostructureTracker:
             n = max(1, int(limit))
             return [p.to_dict() for p in list(self._microprice_history)[-n:]]
 
+    def get_causal_microprice_history(
+        self,
+        max_ts_ms: int,
+        limit: int = 10,
+    ) -> Tuple[List[Dict[str, Any]], bool]:
+        """Recupera até ``limit`` pontos causais (``<= max_ts_ms``) antes de limitar a série.
+
+        Respeita o limite real de retenção (``maxlen``) do deque. Retorna
+        ``(items_em_ordem_crescente, causal_history_truncated)``, onde
+        ``causal_history_truncated`` indica que o deque atingiu capacidade e o
+        ponto mais antigo retido já é posterior a ``max_ts_ms`` (evicção causal
+        provável).
+        """
+        with self._lock:
+            n = max(1, int(limit))
+            if not self._microprice_history:
+                return [], False
+            selected: List[Dict[str, Any]] = []
+            for p in reversed(self._microprice_history):
+                ts = p.timestamp_ms
+                if isinstance(ts, int) and not isinstance(ts, bool) and 1_000_000_000_000 <= ts <= max_ts_ms:
+                    selected.append(p.to_dict())
+                    if len(selected) >= n:
+                        break
+            selected.reverse()
+            maxlen = self._microprice_history.maxlen
+            oldest_ts = self._microprice_history[0].timestamp_ms
+            truncated = bool(
+                maxlen is not None
+                and len(self._microprice_history) >= maxlen
+                and isinstance(oldest_ts, int)
+                and not isinstance(oldest_ts, bool)
+                and oldest_ts > max_ts_ms
+            )
+            return selected, truncated
+
     def reset(self) -> None:
         with self._lock:
             for q in self._ofi_samples.values():

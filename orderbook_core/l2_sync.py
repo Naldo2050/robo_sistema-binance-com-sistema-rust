@@ -740,8 +740,9 @@ class OrderBookSyncManager:
     def get_health(self, now_ms: Optional[int] = None) -> SyncHealth:
         with self._lock:
             ref = now_ms if now_ms is not None else int(time.time() * 1000)
+            # Não oculta idade negativa (evento posterior a now_ms) com max(0, ...)
             age_ms = (
-                max(0, ref - self._last_local_update_ms)
+                ref - self._last_local_update_ms
                 if self._last_local_update_ms is not None
                 else None
             )
