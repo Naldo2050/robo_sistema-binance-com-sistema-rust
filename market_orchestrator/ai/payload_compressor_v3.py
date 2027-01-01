@@ -15,6 +15,7 @@ Economia estimada: ~65% tokens sem perda de qualidade analítica.
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
@@ -454,14 +455,39 @@ def _compress_flow(payload: dict) -> dict:
 
     # ═══ ABSORÇÃO COMPLETA (CRÍTICO) ═══
     absorption = _safe_get(fc, "absorption_analysis", "current_absorption") or {}
-    if absorption:
-        result["abs_idx"] = _r(absorption.get("index"), "ratio")
+    if isinstance(absorption, dict) and absorption:
+        # Só expõe abs_idx quando o produtor marca usable_for_decision=True e
+        # o valor é numérico finito não-booleano (preserva 0.0; nunca mistura
+        # indice_absorcao legado nem substitui ausente por zero).
+        _raw_abs_idx = absorption.get("index")
+        if (
+            absorption.get("usable_for_decision") is True
+            and _raw_abs_idx is not None
+            and not isinstance(_raw_abs_idx, bool)
+        ):
+            try:
+                _parsed_abs_idx = float(_raw_abs_idx)
+            except (TypeError, ValueError):
+                _parsed_abs_idx = float("nan")
+            if math.isfinite(_parsed_abs_idx):
+                result["abs_idx"] = _r(_parsed_abs_idx, "ratio")
         result["abs_class"] = absorption.get("classification", "")
         result["abs_label"] = ABSORPTION_MAP.get(
             absorption.get("label", ""), absorption.get("label", ""))
         result["buyer_str"] = _r(absorption.get("buyer_strength"), "ratio")
         result["seller_exh"] = _r(absorption.get("seller_exhaustion"), "ratio")
-        result["cont_prob"] = _r(absorption.get("continuation_probability"), "ratio")
+        _raw_cont_prob = absorption.get("continuation_probability")
+        if (
+            absorption.get("usable_for_decision") is True
+            and _raw_cont_prob is not None
+            and not isinstance(_raw_cont_prob, bool)
+        ):
+            try:
+                _parsed_cont = float(_raw_cont_prob)
+            except (TypeError, ValueError):
+                _parsed_cont = float("nan")
+            if math.isfinite(_parsed_cont):
+                result["cont_prob"] = _r(_parsed_cont, "ratio")
         result["abs_delta"] = _r(absorption.get("delta_usd"), "volume_usd")
 
     # ═══ PASSIVE/AGGRESSIVE ANALYSIS (CRÍTICO) ═══

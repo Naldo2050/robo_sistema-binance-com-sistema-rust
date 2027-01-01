@@ -16,6 +16,7 @@ de payloads da IA, garantindo que:
 from __future__ import annotations
 
 import logging
+import math
 import time
 from typing import Any, Dict, Optional, Sequence, Tuple
 
@@ -60,6 +61,8 @@ def build_disabled_l2_payload(
         "microprice_dev_usd": None,
         "microprice_dev_bps": None,
         "microprice_unavailable_reason": reason,
+        "microprice_series": None,
+        "microprice_series_unit": "usd_and_bps",
         "mid_price": None,
         "static_book_imbalance": None,
         "static_book_imbalance_levels": 10,
@@ -259,6 +262,8 @@ class L2MicrostructureService:
                     "microprice_dev_usd": None,
                     "microprice_dev_bps": None,
                     "microprice_unavailable_reason": unavail_reason,
+                    "microprice_series": None,
+                    "microprice_series_unit": "usd_and_bps",
                     "mid_price": None,
                     "static_book_imbalance": None,
                     "static_book_imbalance_levels": 10,
@@ -276,6 +281,46 @@ class L2MicrostructureService:
             static_imb = self.orderbook.get_imbalance(levels=10) if top10_ok else None
             mid_val = mp.get("mid_price") if mp else self.orderbook.get_mid_price()
 
+            raw_mp_hist = self.tracker.get_microprice_history(limit=10)
+            mp_series_items = []
+            for pt in raw_mp_hist or ():
+                if not isinstance(pt, dict):
+                    continue
+                ts_raw = pt.get("timestamp_ms")
+                mp_raw = pt.get("microprice")
+                mid_raw = pt.get("mid_price")
+                dev_raw = pt.get("deviation_bps")
+                if any(
+                    v is None or isinstance(v, bool)
+                    for v in (ts_raw, mp_raw, mid_raw, dev_raw)
+                ):
+                    continue
+                try:
+                    ts_val = int(ts_raw)
+                    mp_val = float(mp_raw)
+                    mid_val = float(mid_raw)
+                    dev_val = float(dev_raw)
+                except (TypeError, ValueError):
+                    continue
+                if (
+                    ts_val <= 0
+                    or mp_val <= 0.0
+                    or mid_val <= 0.0
+                    or not (
+                        math.isfinite(mp_val)
+                        and math.isfinite(mid_val)
+                        and math.isfinite(dev_val)
+                    )
+                ):
+                    continue
+                mp_series_items.append({
+                    "ts_ms": ts_val,
+                    "microprice": mp_val,
+                    "mid_price": mid_val,
+                    "dev_bps": dev_val,
+                })
+            mp_series = mp_series_items or None
+
             payload = {
                 "symbol": self.symbol,
                 "source": "binance_futures_l2_ws",
@@ -289,6 +334,8 @@ class L2MicrostructureService:
                 "microprice_dev_usd": mp.get("deviation_usd") if mp else None,
                 "microprice_dev_bps": mp.get("deviation_bps") if mp else None,
                 "microprice_unavailable_reason": snap.get("microprice_unavailable_reason") if isinstance(snap, dict) else None,
+                "microprice_series": mp_series,
+                "microprice_series_unit": "usd_and_bps",
                 "mid_price": mid_val,
                 "static_book_imbalance": static_imb,
                 "static_book_imbalance_levels": 10,

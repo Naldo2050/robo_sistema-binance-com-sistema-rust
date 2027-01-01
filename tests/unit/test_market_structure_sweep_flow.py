@@ -168,3 +168,27 @@ def test_no_lookahead_before_swing_confirmation():
     det = MarketStructureDetector(left_bars=2, right_bars=2)
     res = det.analyze_candles(candles)
     assert res.status == "INSUFFICIENT_DATA" or res.active_sweep is None
+
+
+def test_buy_side_sweep_follow_through_false_when_next_candle_reclaims_level():
+    candles = _base_candles_with_swing_high(110.0)
+    # Candle do sweep (varre 110 e fecha abaixo)
+    candles.append({
+        "open_time": 7000,
+        "high": 114.0,
+        "low": 102.0,
+        "close": 105.0,
+        "volume": 500.0,
+        "buy_volume": 200.0,
+        "sell_volume": 300.0,
+        "cvd_delta": -100.0,
+    })
+    # Candle seguinte fecha ACIMA do nível varrido (falha de rejeição/continuação pós-evento)
+    candles.append({"open_time": 8000, "high": 115.0, "low": 106.0, "close": 113.0})
+    det = MarketStructureDetector(left_bars=2, right_bars=2)
+    res = det.analyze_candles(candles)
+    sw = res.active_sweep
+    assert sw is not None
+    assert sw.type == SweepType.BUY_SIDE
+    assert sw.follow_through_confirmed is False
+    assert sw.confirmation_status != SweepConfirmationStatus.FLOW_CONFIRMED.value

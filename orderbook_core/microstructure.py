@@ -357,9 +357,18 @@ class L2MicrostructureTracker:
         self._is_synchronized: bool = False
 
     def mark_unsynchronized(self) -> None:
-        """Invalida o estado corrente quando o Order Book perde sincronização."""
+        """Invalida o estado corrente e descarta séries da época anterior ao perder sincronização."""
         with self._lock:
             self._is_synchronized = False
+            for q in self._ofi_samples.values():
+                q.clear()
+            for d in self.depths:
+                self._depth_currently_valid[d] = False
+                self._last_invalid_reason[d] = "UNSYNCHRONIZED"
+            self._last_delta.clear()
+            self._microprice_history.clear()
+            self._last_microprice = None
+            self._microprice_unavailable_reason = "UNSYNCHRONIZED"
 
     def on_book_update(
         self,

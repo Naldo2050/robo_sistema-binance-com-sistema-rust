@@ -2753,8 +2753,30 @@ class EnhancedMarketBot:
             or macro_context.get("l2_microstructure")
             or (flow_metrics.get("l2_microstructure") if isinstance(flow_metrics, dict) else None)
         )
-        if _l2_payload is None and hasattr(self, "get_l2_microstructure_payload"):
-            _l2_payload = self.get_l2_microstructure_payload(now_ms=close_ms)
+        if (
+            _l2_payload is None
+            and not isinstance(signal.get("l2_experimental"), dict)
+            and hasattr(self, "get_l2_microstructure_payload")
+        ):
+            try:
+                _l2_payload = self.get_l2_microstructure_payload(now_ms=close_ms)
+            except Exception as _l2_enrich_err:
+                logging.warning(
+                    f"Falha ao obter snapshot L2 em _enrich_signal ({close_ms}): {_l2_enrich_err}"
+                )
+                try:
+                    from orderbook_core.l2_runtime import build_disabled_l2_payload
+
+                    _l2_payload = build_disabled_l2_payload(
+                        getattr(self, "symbol", "UNKNOWN"),
+                        now_ms=close_ms,
+                        reason="L2_SNAPSHOT_ERROR",
+                    )
+                except Exception:
+                    _l2_payload = None
+        elif _l2_payload is None and isinstance(signal.get("l2_experimental"), dict):
+            signal.pop("l2_microstructure", None)
+            signal["l2_decision_eligible"] = False
         if isinstance(_l2_payload, dict):
             from orderbook_core.l2_contract import (
                 annotate_l2_payload,

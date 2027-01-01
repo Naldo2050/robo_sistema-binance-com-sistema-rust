@@ -1011,7 +1011,24 @@ def process_window_snapshot(
                                 )
                             )
             except Exception as _l2_snap_err:
-                logging.debug(f"Falha ao obter snapshot L2 na janela {close_ms}: {_l2_snap_err}")
+                logging.warning(
+                    f"Falha ao obter snapshot L2 na janela {close_ms}: {_l2_snap_err}"
+                )
+                l2_decision_eligible = False
+                l2_ofi_t10_5s = None
+                try:
+                    from orderbook_core.l2_contract import segregate_l2_diagnostic
+                    from orderbook_core.l2_runtime import build_disabled_l2_payload
+
+                    l2_snapshot = build_disabled_l2_payload(
+                        getattr(bot, "symbol", "UNKNOWN"),
+                        now_ms=close_ms,
+                        reason="L2_SNAPSHOT_ERROR",
+                    )
+                    l2_experimental = segregate_l2_diagnostic(l2_snapshot)
+                except Exception:
+                    l2_snapshot = None
+                    l2_experimental = None
 
             # ----------------------------
             # Macro contexto + VP histórico
