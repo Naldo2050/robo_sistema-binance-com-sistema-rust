@@ -18,7 +18,9 @@ from __future__ import annotations
 import copy
 import logging
 import math
+import os
 import time
+import uuid
 from collections import deque
 from dataclasses import dataclass
 from typing import Any, Deque, Dict, Optional, Sequence, Tuple
@@ -50,6 +52,38 @@ L2_REPLAY_MODE_RESEARCH_FINAL = "RESEARCH_FINAL"
 # Orçamento experimental padrão (justificado pelo máximo de 2476 ms no soak de 2 h;
 # não validado para produção).
 DEFAULT_L2_MAX_DECISION_DELAY_MS = 3000
+# A1: domínio de processo em runtime (impede aceitar monotonic_ns de outro processo/restart).
+PROCESS_MONOTONIC_CLOCK_DOMAIN = f"{os.getpid()}:{uuid.uuid4().hex}"
+
+
+def get_process_monotonic_clock_domain() -> str:
+    """Retorna o domínio de relógio monotônico do processo corrente."""
+    return PROCESS_MONOTONIC_CLOCK_DOMAIN
+
+
+def _validate_decision_clock(
+    window_detected_mono_ns: Any,
+    window_detected_clock_domain: Any,
+    mono_now: int,
+) -> Tuple[Optional[int], Optional[str]]:
+    """A1: valida relógio decisório monotônico e domínio de processo (fail-closed)."""
+    if window_detected_mono_ns is None:
+        return None, "L2_DECISION_CLOCK_REQUIRED"
+    if (
+        isinstance(window_detected_mono_ns, bool)
+        or not isinstance(window_detected_mono_ns, int)
+        or window_detected_mono_ns <= 0
+    ):
+        return None, "L2_DECISION_CLOCK_INVALID"
+    if (
+        not isinstance(window_detected_clock_domain, str)
+        or not window_detected_clock_domain
+        or window_detected_clock_domain != PROCESS_MONOTONIC_CLOCK_DOMAIN
+    ):
+        return None, "L2_DECISION_CLOCK_DOMAIN_MISMATCH"
+    if window_detected_mono_ns > mono_now:
+        return None, "L2_DECISION_CLOCK_FUTURE"
+    return (mono_now - window_detected_mono_ns) // 1_000_000, None
 
 
 def _default_max_decision_delay_ms() -> int:
@@ -99,13 +133,17 @@ def build_window_invalidated_l2_payload(
 def scrub_l2_from_window_containers(
     *,
     signal: Optional[Dict[str, Any]] = None,
+    signals: Optional[Sequence[Dict[str, Any]]] = None,
+    institutional_event: Optional[Dict[str, Any]] = None,
     flow_metrics: Optional[Dict[str, Any]] = None,
     macro_context: Optional[Dict[str, Any]] = None,
     features: Optional[Dict[str, Any]] = None,
+    final_features: Optional[Dict[str, Any]] = None,
+    enriched_features: Optional[Dict[str, Any]] = None,
     features_meta: Optional[Dict[str, Any]] = None,
     invalidated_payload: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Remove qualquer métrica L2 elegível previamente propagada em todos os destinos da janela (F-7)."""
+    """Remove qualquer métrica L2 elegível previamente propagada em todos os destinos da janela (F-7 / A2)."""
     inv_diag = (
         segregate_l2_diagnostic(invalidated_payload)
         if isinstance(invalidated_payload, dict)
@@ -130,8 +168,9 @@ def scrub_l2_from_window_containers(
                     cur_abs["l2_evidence_status"] = reason
     if isinstance(macro_context, dict):
         macro_context.pop("l2_microstructure", None)
-    if isinstance(features, dict):
-        features.pop("l2_microstructure", None)
+    for feat_dict in (features, final_features, enriched_features):
+        if isinstance(feat_dict, dict):
+            feat_dict.pop("l2_microstructure", None)
     if isinstance(features_meta, dict):
         features_meta.update(
             {
@@ -151,15 +190,24 @@ def scrub_l2_from_window_containers(
                 features_meta["l2_invalidation_rev"] = invalidated_payload.get("invalidation_rev")
             if invalidated_payload.get("decision_delay_ms") is not None:
                 features_meta["l2_decision_delay_ms"] = invalidated_payload.get("decision_delay_ms")
+    sig_targets = []
     if isinstance(signal, dict):
-        signal.pop("l2_microstructure", None)
-        signal["l2_decision_eligible"] = False
+        sig_targets.append(signal)
+    if signals is not None:
+        for _s in signals:
+            if isinstance(_s, dict) and _s is not signal:
+                sig_targets.append(_s)
+    if isinstance(institutional_event, dict) and institutional_event is not signal:
+        sig_targets.append(institutional_event)
+    for sig_obj in sig_targets:
+        sig_obj.pop("l2_microstructure", None)
+        sig_obj["l2_decision_eligible"] = False
         if isinstance(inv_diag, dict):
-            signal["l2_experimental"] = copy.deepcopy(inv_diag)
-        ia_blk = signal.get("institutional_analytics")
+            sig_obj["l2_experimental"] = copy.deepcopy(inv_diag)
+        ia_blk = sig_obj.get("institutional_analytics")
         if isinstance(ia_blk, dict):
             ia_blk.pop("microprice_dynamics", None)
-        fluxo = signal.get("fluxo_continuo")
+        fluxo = sig_obj.get("fluxo_continuo")
         if isinstance(fluxo, dict):
             fluxo.pop("l2_microstructure", None)
             if "l2_ofi_normalized" in fluxo:
@@ -174,47 +222,203 @@ def scrub_l2_from_window_containers(
                         cur_abs_s["l2_evidence_status"] = reason
 
 
-def replay_l2_decision_faithful(saved_event: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """F-10: replay fiel da decisão reutilizando exatamente o payload salvo ao vivo.
+_FAITHFUL_REQUIRED_PROVENANCE_KEYS = (
+    "source",
+    "symbol",
+    "sync_epoch",
+    "invalidation_rev",
+    "last_update_id",
+    "timestamp_ms",
+    "timestamp_source",
+    "replay_mode",
+    "decision_eligible",
+    "research_only",
+    "is_provisional",
+    "is_finalized",
+    "capability_continuous_l2",
+)
 
-    Nunca recalcula o estado sobre logs futuros. Diferente de ``RESEARCH_FINAL``,
-    preserva valores, ``is_provisional``, ``is_finalized``, ``timestamp_source``,
-    ``decision_delay_ms`` e elegibilidade exatamente como foram consumidos ao vivo.
+
+def _reject_faithful_replay(
+    reason: str,
+    saved_event: Optional[Dict[str, Any]] = None,
+    *,
+    recorded_field: Optional[str] = None,
+    recorded_payload: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    evt = saved_event if isinstance(saved_event, dict) else {}
+    rec_copy = copy.deepcopy(recorded_payload) if isinstance(recorded_payload, dict) else None
+    rec_elig = (
+        bool(rec_copy.get("decision_eligible") is True)
+        if isinstance(rec_copy, dict)
+        else False
+    )
+    return {
+        "replay_mode": L2_REPLAY_MODE_FAITHFUL,
+        "replay_status": "REJECTED",
+        "rejection_reason": reason,
+        "event_id": evt.get("event_id"),
+        "window_uid": evt.get("window_uid"),
+        "symbol": evt.get("symbol") or (rec_copy.get("symbol") if isinstance(rec_copy, dict) else None),
+        "epoch_ms": evt.get("epoch_ms"),
+        "recorded_field": recorded_field,
+        "recorded_decision_eligible": rec_elig,
+        "live_decision_eligible": False,
+        "decision_eligible": False,
+        "recorded_payload": rec_copy,
+    }
+
+
+def replay_l2_decision_faithful(saved_event: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """F-10 / A3: replay offline fiel de um evento realmente persistido.
+
+    Regras:
+    - Preserva ``recorded_payload`` exatamente como foi persistido (nunca força
+      ``research_only=False``, ``faithful_live_replay=True`` ou
+      ``capability_continuous_l2=True``).
+    - Rejeita ``RESEARCH_FINAL``, ``research_only=True``, modo diferente de
+      ``LIVE``, proveniência obrigatória ausente ou contrato inválido.
+    - Separa ``recorded_decision_eligible`` (fato histórico preservado) de
+      ``live_decision_eligible`` (sempre ``False`` no replay offline).
     """
     if not isinstance(saved_event, dict):
-        out = build_unavailable_l2_payload(
-            "UNKNOWN",
-            reason="L2_LIVE_PAYLOAD_MISSING",
-            enabled=False,
-            sync_state="DISABLED",
-        )
-        out["replay_mode"] = L2_REPLAY_MODE_FAITHFUL
-        out["faithful_live_replay"] = True
-        out["research_only"] = False
-        return out
+        return _reject_faithful_replay("L2_LIVE_EVENT_INVALID")
 
-    live_payload = saved_event.get("l2_microstructure")
-    if not isinstance(live_payload, dict):
-        live_payload = saved_event.get("l2_experimental")
-    if not isinstance(live_payload, dict):
-        out = build_unavailable_l2_payload(
-            str(saved_event.get("symbol") or "UNKNOWN"),
-            now_ms=saved_event.get("epoch_ms"),
-            reason="L2_LIVE_PAYLOAD_MISSING",
-            enabled=False,
-            sync_state="DISABLED",
-        )
-        out["replay_mode"] = L2_REPLAY_MODE_FAITHFUL
-        out["faithful_live_replay"] = True
-        out["research_only"] = False
-        return out
+    if isinstance(saved_event.get("l2_microstructure"), dict):
+        recorded_field = "l2_microstructure"
+        live_payload = saved_event["l2_microstructure"]
+    elif isinstance(saved_event.get("l2_experimental"), dict):
+        recorded_field = "l2_experimental"
+        live_payload = saved_event["l2_experimental"]
+    else:
+        return _reject_faithful_replay("L2_LIVE_PAYLOAD_MISSING", saved_event)
 
-    replayed = copy.deepcopy(live_payload)
-    replayed["replay_mode"] = L2_REPLAY_MODE_FAITHFUL
-    replayed["faithful_live_replay"] = True
-    replayed["research_only"] = False
-    replayed["replayed_from_live"] = True
-    return replayed
+    # Rejeita RESEARCH_FINAL / research_only antes de qualquer validação adicional
+    if (
+        live_payload.get("research_only") is True
+        or live_payload.get("replay_mode") == L2_REPLAY_MODE_RESEARCH_FINAL
+        or live_payload.get("classification") == L2_REPLAY_MODE_RESEARCH_FINAL
+    ):
+        return _reject_faithful_replay(
+            "L2_REPLAY_REJECTED_RESEARCH_FINAL",
+            saved_event,
+            recorded_field=recorded_field,
+            recorded_payload=live_payload,
+        )
+
+    # Exige modo LIVE registrado no evento persistido
+    if live_payload.get("replay_mode") != L2_REPLAY_MODE_LIVE:
+        return _reject_faithful_replay(
+            "L2_REPLAY_REJECTED_NON_LIVE_MODE",
+            saved_event,
+            recorded_field=recorded_field,
+            recorded_payload=live_payload,
+        )
+
+    # Exige chaves obrigatórias de proveniência
+    for req_key in _FAITHFUL_REQUIRED_PROVENANCE_KEYS:
+        if req_key not in live_payload:
+            return _reject_faithful_replay(
+                "L2_REPLAY_REJECTED_MISSING_PROVENANCE",
+                saved_event,
+                recorded_field=recorded_field,
+                recorded_payload=live_payload,
+            )
+
+    if live_payload.get("source") != "binance_futures_l2_ws":
+        return _reject_faithful_replay(
+            "L2_REPLAY_REJECTED_MISSING_PROVENANCE",
+            saved_event,
+            recorded_field=recorded_field,
+            recorded_payload=live_payload,
+        )
+    if not isinstance(live_payload.get("symbol"), str) or not live_payload.get("symbol"):
+        return _reject_faithful_replay(
+            "L2_REPLAY_REJECTED_MISSING_PROVENANCE",
+            saved_event,
+            recorded_field=recorded_field,
+            recorded_payload=live_payload,
+        )
+
+    # Valida tipos estritos de contrato
+    for bool_key in (
+        "decision_eligible",
+        "research_only",
+        "is_provisional",
+        "is_finalized",
+        "capability_continuous_l2",
+    ):
+        if not isinstance(live_payload.get(bool_key), bool):
+            return _reject_faithful_replay(
+                "L2_REPLAY_REJECTED_INVALID_CONTRACT",
+                saved_event,
+                recorded_field=recorded_field,
+                recorded_payload=live_payload,
+            )
+
+    recorded_eligible = live_payload["decision_eligible"] is True
+    if recorded_eligible:
+        if live_payload.get("unavailable_reason") is not None:
+            return _reject_faithful_replay(
+                "L2_REPLAY_REJECTED_INVALID_CONTRACT",
+                saved_event,
+                recorded_field=recorded_field,
+                recorded_payload=live_payload,
+            )
+        if live_payload.get("capability_continuous_l2") is not True:
+            return _reject_faithful_replay(
+                "L2_REPLAY_REJECTED_INVALID_CONTRACT",
+                saved_event,
+                recorded_field=recorded_field,
+                recorded_payload=live_payload,
+            )
+        for int_key in ("sync_epoch", "invalidation_rev", "last_update_id", "timestamp_ms"):
+            val = live_payload.get(int_key)
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                return _reject_faithful_replay(
+                    "L2_REPLAY_REJECTED_INVALID_CONTRACT",
+                    saved_event,
+                    recorded_field=recorded_field,
+                    recorded_payload=live_payload,
+                )
+        if live_payload.get("timestamp_source") not in ("exchange_tx_time", "exchange_event_time"):
+            return _reject_faithful_replay(
+                "L2_REPLAY_REJECTED_INVALID_CONTRACT",
+                saved_event,
+                recorded_field=recorded_field,
+                recorded_payload=live_payload,
+            )
+        dd_val = live_payload.get("decision_delay_ms")
+        if isinstance(dd_val, bool) or not isinstance(dd_val, int) or dd_val < 0:
+            return _reject_faithful_replay(
+                "L2_REPLAY_REJECTED_INVALID_CONTRACT",
+                saved_event,
+                recorded_field=recorded_field,
+                recorded_payload=live_payload,
+            )
+        if recorded_field != "l2_microstructure":
+            return _reject_faithful_replay(
+                "L2_REPLAY_REJECTED_INVALID_CONTRACT",
+                saved_event,
+                recorded_field=recorded_field,
+                recorded_payload=live_payload,
+            )
+
+    recorded_copy = copy.deepcopy(live_payload)
+    return {
+        "replay_mode": L2_REPLAY_MODE_FAITHFUL,
+        "replay_status": "OK",
+        "rejection_reason": None,
+        "event_id": saved_event.get("event_id"),
+        "window_uid": saved_event.get("window_uid"),
+        "symbol": saved_event.get("symbol") or recorded_copy.get("symbol"),
+        "epoch_ms": saved_event.get("epoch_ms"),
+        "recorded_field": recorded_field,
+        "recorded_decision_eligible": recorded_eligible,
+        "live_decision_eligible": False,
+        "decision_eligible": False,
+        "recorded_payload": recorded_copy,
+    }
 
 _DepthStateTuple = Tuple[int, bool, Optional[str]]
 _WindowStateTuple = Tuple[int, float, bool, Optional[str], int, float, float, Optional[float], Optional[float]]
@@ -743,6 +947,7 @@ class L2MicrostructureService:
         finalized_by_exchange_ts_ms: Optional[int] = None,
         decision_delay_ms: Optional[int] = None,
         max_decision_delay_ms: Optional[int] = None,
+        decision_clock_domain: Optional[str] = None,
         replay_mode: str = L2_REPLAY_MODE_LIVE,
     ) -> Dict[str, Any]:
         payload = {
@@ -777,6 +982,7 @@ class L2MicrostructureService:
             "consumed_at_ms": ref_close_ms if ref_close_ms is not None else wall_ms,
             "decision_delay_ms": decision_delay_ms,
             "max_decision_delay_ms": max_decision_delay_ms,
+            "decision_clock_domain": decision_clock_domain,
             "consumption_delay_ms": decision_delay_ms,
             "age_ms": age_ms,
             "exchange_age_ms": exchange_age_ms,
@@ -802,19 +1008,22 @@ class L2MicrostructureService:
         local_now_mono_ns: Optional[int] = None,
         require_finalized: bool = False,
         window_detected_mono_ns: Optional[int] = None,
+        window_detected_clock_domain: Optional[str] = None,
         max_decision_delay_ms: Optional[int] = None,
         replay_mode: str = L2_REPLAY_MODE_LIVE,
     ) -> Dict[str, Any]:
         """Snapshot consistente e causal para pipeline quantitativo e IA.
 
-        Separação estrita de relógios (F-3 / F-9):
+        Separação estrita de relógios (F-3 / F-9 / A1):
         - **Stream parado** (quando ``local_now_ms`` não é injetado): avaliado
           exclusivamente via ``time.monotonic_ns()`` (imune a saltos de wall clock).
         - **Causalidade e obsolescência da janela** (quando ``now_ms=close_ms`` é
           informado): avaliadas exclusivamente no relógio da exchange
           (``exchange_ts_ms <= close_ms`` e ``close_ms - exchange_ts_ms <= max_causal_age_ms``).
-        - **Atraso de decisão** (F-9): medido via ``time.monotonic_ns()`` desde
-          ``window_detected_mono_ns`` (nunca ``wall_ms - close_ms``).
+        - **Atraso de decisão** (F-9 / A1): em modo ``LIVE`` causal, exige
+          ``window_detected_mono_ns`` e ``window_detected_clock_domain`` válidos
+          do processo atual (nunca usa ``wall_ms - close_ms`` nem ``max(0, ...)``
+          para timestamp futuro).
         - **Replay** (F-10): ``RESEARCH_FINAL`` é explicitamente marcado com
           ``research_only=True`` e ``faithful_live_replay=False``.
         """
@@ -828,11 +1037,20 @@ class L2MicrostructureService:
             if max_decision_delay_ms is not None
             else self.max_decision_delay_ms
         )
-        decision_delay_ms = (
-            max(0, (mono_now - int(window_detected_mono_ns)) // 1_000_000)
-            if (causal_mode and window_detected_mono_ns is not None)
+        require_decision_clock = bool(causal_mode and replay_mode == L2_REPLAY_MODE_LIVE)
+        clock_domain_val = (
+            window_detected_clock_domain
+            if isinstance(window_detected_clock_domain, str)
             else None
         )
+        if require_decision_clock or window_detected_mono_ns is not None or window_detected_clock_domain is not None:
+            decision_delay_ms, clock_err = _validate_decision_clock(
+                window_detected_mono_ns,
+                window_detected_clock_domain,
+                mono_now,
+            )
+        else:
+            decision_delay_ms, clock_err = None, None
 
         with self.sync_manager._lock:
             current_epoch = self.sync_manager._sync_epoch
@@ -906,6 +1124,28 @@ class L2MicrostructureService:
                     replay_mode=replay_mode,
                 )
 
+            # A1: em modo LIVE causal, relógio decisório monotônico válido e domínio do
+            # processo são obrigatórios (nunca devolve elegível com decision_delay_ms=None).
+            if require_decision_clock and (clock_err is not None or decision_delay_ms is None):
+                _clk_reason = clock_err or "L2_DECISION_CLOCK_REQUIRED"
+                return self._build_fail_closed_payload(
+                    health=health,
+                    depth_validity=live_depth_validity,
+                    is_sync=True,
+                    unavail_reason=_clk_reason,
+                    ref_close_ms=ref_close_ms,
+                    wall_ms=wall_ms,
+                    current_epoch=current_epoch,
+                    timestamp_ms=health.last_event_time_ms,
+                    age_ms=health.age_ms,
+                    series_status=_clk_reason,
+                    stale_reason=_clk_reason,
+                    decision_delay_ms=None,
+                    max_decision_delay_ms=eff_max_delay_ms,
+                    decision_clock_domain=clock_domain_val,
+                    replay_mode=replay_mode,
+                )
+
             # F-9: leitura acima do orçamento monotônico de atraso decisório fica inelegível
             if (
                 causal_mode
@@ -927,6 +1167,7 @@ class L2MicrostructureService:
                     stale_reason="DECISION_DELAY_EXCEEDED",
                     decision_delay_ms=decision_delay_ms,
                     max_decision_delay_ms=eff_max_delay_ms,
+                    decision_clock_domain=clock_domain_val,
                     replay_mode=replay_mode,
                 )
 
@@ -1122,6 +1363,7 @@ class L2MicrostructureService:
                 "consumed_at_ms": ref_close_ms if ref_close_ms is not None else wall_ms,
                 "decision_delay_ms": decision_delay_ms,
                 "max_decision_delay_ms": eff_max_delay_ms,
+                "decision_clock_domain": clock_domain_val,
                 "consumption_delay_ms": decision_delay_ms,
                 "age_ms": exchange_age_ms if exchange_age_ms is not None else health.age_ms,
                 "exchange_age_ms": exchange_age_ms,

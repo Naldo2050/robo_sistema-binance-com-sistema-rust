@@ -38,7 +38,15 @@ from orderbook_core.l2_runtime import (
     L2MicrostructureService,
     build_disabled_l2_payload,
     build_unavailable_l2_payload,
+    get_process_monotonic_clock_domain,
 )
+
+
+def _live_clock_kwargs() -> Dict[str, Any]:
+    return {
+        "window_detected_mono_ns": time.monotonic_ns(),
+        "window_detected_clock_domain": get_process_monotonic_clock_domain(),
+    }
 
 
 def _make_snapshot(last_u: int, ts_ms: int, base_bid: float = 50000.0, depth: int = 25) -> Dict[str, Any]:
@@ -128,6 +136,8 @@ def _make_envelope(symbol: str, trades: List[Dict[str, Any]], close_ms: int, seq
         trades=tuple(trades),
         quality=quality,
         enqueue_seq=seq,
+        detected_at_mono_ns=time.monotonic_ns(),
+        detected_at_clock_domain=get_process_monotonic_clock_domain(),
     )
 
 
@@ -184,7 +194,7 @@ def test_microprice_series_disabled_experimental_eligible_and_gap_resync_cleanup
 
     # 2a) Experimental (CONTINUOUS_L2=False): série existe no diagnóstico, NÃO vaza à IA
     monkeypatch.setattr(cap, "CONTINUOUS_L2", False)
-    exp_payload = svc.get_metrics_payload(now_ms=ts)
+    exp_payload = svc.get_metrics_payload(now_ms=ts, **_live_clock_kwargs())
     assert exp_payload["decision_eligible"] is False
     assert isinstance(exp_payload["microprice_series"], list)
     assert len(exp_payload["microprice_series"]) == 8
@@ -196,7 +206,7 @@ def test_microprice_series_disabled_experimental_eligible_and_gap_resync_cleanup
 
     # 2b) Elegível simulado (CONTINUOUS_L2=True): série compactada limitada a 5 pontos
     monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
-    elig_payload = annotate_l2_payload(svc.get_metrics_payload(now_ms=ts))
+    elig_payload = annotate_l2_payload(svc.get_metrics_payload(now_ms=ts, **_live_clock_kwargs()))
     assert elig_payload is not None and elig_payload["decision_eligible"] is True
     c_elig = build_compact_payload({"symbol": "BTCUSDT", "epoch_ms": ts, "l2_microstructure": elig_payload})
     assert c_elig["ob"]["l2_eligible"] is True
@@ -205,7 +215,7 @@ def test_microprice_series_disabled_experimental_eligible_and_gap_resync_cleanup
 
     # 3) Gap/resync: pontos da época 1 (~50000) NÃO podem sobreviver na época 2 (~51000)
     assert svc.on_depth_update(_make_update(500, 505, 499, ts - 100, "2.0", "2.0"), received_at_ms=ts - 100) is False
-    during_gap = svc.get_metrics_payload(now_ms=ts - 90)
+    during_gap = svc.get_metrics_payload(now_ms=ts - 90, **_live_clock_kwargs())
     assert during_gap["is_synchronized"] is False
     assert during_gap["microprice_series"] is None
 
@@ -214,7 +224,7 @@ def test_microprice_series_disabled_experimental_eligible_and_gap_resync_cleanup
         _make_update(599, 601, 598, ts - 10, "4.0", "2.0", base_bid=51000.0),
         received_at_ms=ts - 10,
     ) is True
-    after_resync = annotate_l2_payload(svc.get_metrics_payload(now_ms=ts))
+    after_resync = annotate_l2_payload(svc.get_metrics_payload(now_ms=ts, **_live_clock_kwargs()))
     assert after_resync is not None and after_resync["is_synchronized"] is True
     series_epoch2 = after_resync["microprice_series"]
     assert isinstance(series_epoch2, list) and len(series_epoch2) == 1
@@ -775,7 +785,7 @@ def test_f1_l2_runtime_mid_price_not_overwritten_by_history_and_missing_micropri
     assert svc.orderbook.get_mid_price() == pytest.approx(50100.5)
 
     monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
-    payload_now = svc.get_metrics_payload(now_ms=ts)
+    payload_now = svc.get_metrics_payload(now_ms=ts, **_live_clock_kwargs())
     assert payload_now["mid_price"] == pytest.approx(50100.5)
     assert payload_now["microprice_series"][0]["mid_price"] == pytest.approx(50000.5)
 
@@ -805,7 +815,7 @@ def test_f1_l2_runtime_mid_price_not_overwritten_by_history_and_missing_micropri
         },
         received_at_ms=ts - 100,
     ) is True
-    payload_no_mp = svc.get_metrics_payload(now_ms=ts)
+    payload_no_mp = svc.get_metrics_payload(now_ms=ts, **_live_clock_kwargs())
     assert payload_no_mp["microprice"] is None
     assert payload_no_mp["microprice_unavailable_reason"] == "ZERO_QTY"
     assert payload_no_mp["mid_price"] == pytest.approx(50100.5)
@@ -829,7 +839,7 @@ def test_iter2_causality_12_future_updates_preserves_causal_series_and_negative_
 
     monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
     # Captura o estado exato no fechamento ANTES de chegarem os 15 updates futuros
-    at_close = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms)
+    at_close = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms, **_live_clock_kwargs())
     assert at_close["fresh_for_decision"] is True
     assert at_close["decision_eligible"] is True
 
@@ -842,7 +852,7 @@ def test_iter2_causality_12_future_updates_preserves_causal_series_and_negative_
             received_at_ms=wall_ms - 50 + j,
         ) is True
 
-    payload = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms)
+    payload = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms, **_live_clock_kwargs())
 
     # Histórico imutável devolve o EXATO estado <= close_ms (sem nenhum vazamento dos 15 futuros)
     assert payload["fresh_for_decision"] is True
@@ -907,7 +917,7 @@ def test_iter2_causal_history_truncated_when_updates_exceed_retention(monkeypatc
         ) is True
 
     monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
-    payload = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms)
+    payload = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms, **_live_clock_kwargs())
     assert payload["microprice_series"] is None
     assert payload["microprice_series_available"] is False
     assert payload["microprice_series_status"] == "TRUNCATED"
@@ -992,7 +1002,7 @@ def test_iter2_on_depth_update_concurrent_with_get_metrics_payload(monkeypatch):
 
     t = threading.Thread(target=_gap_updater)
     t.start()
-    payload = svc.get_metrics_payload(now_ms=ts)
+    payload = svc.get_metrics_payload(now_ms=ts, **_live_clock_kwargs())
     t.join(timeout=2.0)
 
     # F-5: o teste DEVE falhar se o ponto interceptado não for executado
@@ -1003,7 +1013,7 @@ def test_iter2_on_depth_update_concurrent_with_get_metrics_payload(monkeypatch):
     assert payload["microprice"] is not None
     assert isinstance(payload["microprice_series"], list) and len(payload["microprice_series"]) == 1
     # Após retorno do gap update, serviço está em resync e inelegível
-    after = svc.get_metrics_payload(now_ms=ts)
+    after = svc.get_metrics_payload(now_ms=ts, **_live_clock_kwargs())
     assert after["is_synchronized"] is False
     assert after["decision_eligible"] is False
     assert after["microprice_series"] is None
@@ -1334,7 +1344,7 @@ def test_h1_l2_runtime_rejects_future_seconds_string_and_float_timestamps(monkey
     ) is True
 
     monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
-    payload = svc.get_metrics_payload(now_ms=ts, local_now_ms=wall_ms)
+    payload = svc.get_metrics_payload(now_ms=ts, local_now_ms=wall_ms, **_live_clock_kwargs())
     assert payload["fresh_for_decision"] is True
     assert payload["timestamp_ms"] == ts
     assert payload["timestamp_source"] == "exchange_event_time"
@@ -1443,7 +1453,7 @@ def test_h3_concurrent_mark_unsynchronized_cannot_split_snapshot_and_history(mon
 
     t = threading.Thread(target=_disconnector)
     t.start()
-    payload = svc.get_metrics_payload(now_ms=ts)
+    payload = svc.get_metrics_payload(now_ms=ts, **_live_clock_kwargs())
     t.join(timeout=2.0)
 
     # F-5: o teste DEVE falhar se o ponto interceptado não for executado
@@ -1454,7 +1464,7 @@ def test_h3_concurrent_mark_unsynchronized_cannot_split_snapshot_and_history(mon
     assert payload["microprice"] is not None
     assert isinstance(payload["microprice_series"], list) and len(payload["microprice_series"]) == 1
     # Após retorno da thread, serviço está claramente desconectado e inelegível
-    after = svc.get_metrics_payload(now_ms=ts)
+    after = svc.get_metrics_payload(now_ms=ts, **_live_clock_kwargs())
     assert after["is_synchronized"] is False
     assert after["decision_eligible"] is False
     assert after["microprice_series"] is None
@@ -1505,7 +1515,7 @@ def test_causal_clock_delays_and_local_skew_match_exact_close_values(monkeypatch
                 ) is True
 
             # Consulta no fechamento da janela com o relógio local atual (também com skew_ms!)
-            payload = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=last_local + 50)
+            payload = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=last_local + 50, **_live_clock_kwargs())
             assert payload["fresh_for_decision"] is True
             assert payload["decision_eligible"] is True
             assert payload["timestamp_ms"] == close_ms
@@ -1562,23 +1572,23 @@ def test_causal_state_immutability_and_fail_closed_limits(monkeypatch):
     with pytest.raises(TypeError):
         stored.ofi_win_states[0] = None  # type: ignore[index]
 
-    p1 = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms)
+    p1 = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms, **_live_clock_kwargs())
     orig_mp = p1["microprice"]
     p1["microprice_series"][0]["microprice"] = 12345.0
     p1["ofi_l2"]["top_5"]["is_depth_valid"] = False
-    p2 = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms)
+    p2 = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms, **_live_clock_kwargs())
     assert p2["microprice_series"][0]["microprice"] == pytest.approx(orig_mp)
     assert p2["ofi_l2"]["top_5"]["is_depth_valid"] is True
 
     # 2) Nenhum estado <= close_ms (antes do primeiro update) -> L2_NO_CAUSAL_STATE
-    p_none = svc.get_metrics_payload(now_ms=close_ms - 1, local_now_ms=wall_ms)
+    p_none = svc.get_metrics_payload(now_ms=close_ms - 1, local_now_ms=wall_ms, **_live_clock_kwargs())
     assert p_none["fresh_for_decision"] is False
     assert p_none["decision_eligible"] is False
     assert p_none["unavailable_reason"] == "L2_NO_CAUSAL_STATE"
     assert p_none["microprice_series"] is None
 
     # 3) Estado causal velho demais (exchange_age_ms = 5001 > 5000) -> CAUSAL_STATE_EXPIRED
-    p_exp = svc.get_metrics_payload(now_ms=close_ms + 5_001, local_now_ms=wall_ms)
+    p_exp = svc.get_metrics_payload(now_ms=close_ms + 5_001, local_now_ms=wall_ms, **_live_clock_kwargs())
     assert p_exp["fresh_for_decision"] is False
     assert p_exp["decision_eligible"] is False
     assert p_exp["unavailable_reason"] == "L2_BOOK_STALE"
@@ -1589,7 +1599,7 @@ def test_causal_state_immutability_and_fail_closed_limits(monkeypatch):
     assert p_exp["ofi_l2"] is None
 
     # 4) Stream local parado (local_now_ms - last_local = 5101 > 5000) -> LOCAL_STREAM_STALE
-    p_stream_stale = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms + 5_001)
+    p_stream_stale = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms + 5_001, **_live_clock_kwargs())
     assert p_stream_stale["fresh_for_decision"] is False
     assert p_stream_stale["decision_eligible"] is False
     assert p_stream_stale["unavailable_reason"] == "L2_BOOK_STALE"
@@ -1627,7 +1637,7 @@ def test_high_rate_exhausted_history_and_gap_before_after_close(monkeypatch):
         last_u = u_id
 
     assert len(svc._state_history) == 20
-    p_trunc = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms)
+    p_trunc = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms, **_live_clock_kwargs())
     assert p_trunc["fresh_for_decision"] is False
     assert p_trunc["unavailable_reason"] == "L2_CAUSAL_HISTORY_TRUNCATED"
     assert p_trunc["microprice_series_status"] == "TRUNCATED"
@@ -1637,7 +1647,7 @@ def test_high_rate_exhausted_history_and_gap_before_after_close(monkeypatch):
         _make_update(999, 999, 998, close_ms + 500, "2.0", "2.0"),
         received_at_ms=wall_ms + 10,
     ) is False
-    p_gap_after = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms + 20)
+    p_gap_after = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms + 20, **_live_clock_kwargs())
     assert p_gap_after["is_synchronized"] is False
     assert p_gap_after["fresh_for_decision"] is False
     assert p_gap_after["unavailable_reason"] == "L2_STATE_RESYNCING"
@@ -1650,7 +1660,7 @@ def test_high_rate_exhausted_history_and_gap_before_after_close(monkeypatch):
         _make_update(1999, 2001, 1998, close_ms + 600, "3.0", "2.0", base_bid=51000.0),
         received_at_ms=wall_ms + 40,
     ) is True
-    p_new_epoch = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms + 50)
+    p_new_epoch = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms + 50, **_live_clock_kwargs())
     assert p_new_epoch["is_synchronized"] is True
     assert p_new_epoch["fresh_for_decision"] is False
     assert p_new_epoch["unavailable_reason"] == "L2_NO_CAUSAL_STATE"
@@ -1661,7 +1671,7 @@ def test_high_rate_exhausted_history_and_gap_before_after_close(monkeypatch):
         _make_update(5000, 5000, 4999, close_ms + 59_500, "3.0", "2.0"),
         received_at_ms=wall_ms + 60,
     ) is False
-    p_gap_before = svc.get_metrics_payload(now_ms=close_ms + 60_000, local_now_ms=wall_ms + 70)
+    p_gap_before = svc.get_metrics_payload(now_ms=close_ms + 60_000, local_now_ms=wall_ms + 70, **_live_clock_kwargs())
     assert p_gap_before["is_synchronized"] is False
     assert p_gap_before["fresh_for_decision"] is False
     assert p_gap_before["unavailable_reason"] == "L2_STATE_RESYNCING"
@@ -1680,7 +1690,7 @@ def test_f2_non_monotonic_t_and_e_fail_closed_with_counters(monkeypatch):
         {"e": "depthUpdate", "s": "BTCUSDT", "U": 99, "u": 101, "pu": 98, "T": close_ms - 100, "E": close_ms - 95, "b": [["50000.0", "3.0"]], "a": [["50001.0", "2.0"]]},
         received_at_ms=wall_ms - 100,
     ) is True
-    assert svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms)["fresh_for_decision"] is True
+    assert svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms, **_live_clock_kwargs())["fresh_for_decision"] is True
 
     # F-8: regressão em T (T=close_ms-101 < close_ms-100) rejeita antes do OrderBook e exige resync
     assert svc.on_depth_update(
@@ -1688,7 +1698,7 @@ def test_f2_non_monotonic_t_and_e_fail_closed_with_counters(monkeypatch):
         received_at_ms=wall_ms - 80,
     ) is False
     assert svc.sync_manager._last_u == 101
-    p_reg_t = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms)
+    p_reg_t = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms, **_live_clock_kwargs())
     assert p_reg_t["is_synchronized"] is False
     assert p_reg_t["fresh_for_decision"] is False
     assert p_reg_t["unavailable_reason"] == "L2_NON_MONOTONIC_TX_TIME"
@@ -1702,7 +1712,7 @@ def test_f2_non_monotonic_t_and_e_fail_closed_with_counters(monkeypatch):
         received_at_ms=wall_ms - 60,
     )
     assert svc.sync_manager._last_u == 101
-    assert svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms)["is_synchronized"] is False
+    assert svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms, **_live_clock_kwargs())["is_synchronized"] is False
 
     # Somente novo snapshot + bridge restaura elegibilidade; contadores permanecem cumulativos
     assert svc.apply_snapshot(_make_snapshot(200, close_ms - 800, base_bid=50000.0, depth=25)) is True
@@ -1710,7 +1720,7 @@ def test_f2_non_monotonic_t_and_e_fail_closed_with_counters(monkeypatch):
         {"e": "depthUpdate", "s": "BTCUSDT", "U": 199, "u": 201, "pu": 198, "T": close_ms - 50, "E": close_ms - 45, "b": [["50000.0", "5.0"]], "a": [["50001.0", "2.0"]]},
         received_at_ms=wall_ms - 60,
     ) is True
-    p_ok = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms)
+    p_ok = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms, **_live_clock_kwargs())
     assert p_ok["fresh_for_decision"] is True
     assert p_ok["non_monotonic_t_count"] == 1
 
@@ -1720,7 +1730,7 @@ def test_f2_non_monotonic_t_and_e_fail_closed_with_counters(monkeypatch):
         received_at_ms=wall_ms - 40,
     ) is False
     assert svc.sync_manager._last_u == 201
-    p_reg_e = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms)
+    p_reg_e = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms, **_live_clock_kwargs())
     assert p_reg_e["is_synchronized"] is False
     assert p_reg_e["fresh_for_decision"] is False
     assert p_reg_e["unavailable_reason"] == "L2_NON_MONOTONIC_EVENT_TIME"
@@ -1743,19 +1753,20 @@ def test_f1_f6_consumption_delay_and_invalid_timestamp_invalidation(monkeypatch)
         received_at_ms=wall_ms - 100,
     ) is True
 
-    # F-9: sem window_detected_mono_ns, nunca usa wall_ms - close_ms (750 ms)
+    # A1: em modo LIVE causal, sem window_detected_mono_ns falha fechado (nunca usa wall_ms - close_ms)
     p_no_mono = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms)
-    assert p_no_mono["age_ms"] == 200
-    assert p_no_mono["exchange_age_ms"] == 200
+    assert p_no_mono["decision_eligible"] is False
+    assert p_no_mono["fresh_for_decision"] is False
+    assert p_no_mono["unavailable_reason"] == "L2_DECISION_CLOCK_REQUIRED"
     assert p_no_mono["decision_delay_ms"] is None
     assert p_no_mono["consumption_delay_ms"] is None
-    assert p_no_mono["fresh_for_decision"] is True
 
-    # F-9: com window_detected_mono_ns, atraso decisório usa exclusivamente time.monotonic_ns()
+    # F-9 / A1: com window_detected_mono_ns e domínio válidos, atraso usa time.monotonic_ns()
     p1 = svc.get_metrics_payload(
         now_ms=close_ms,
         local_now_ms=wall_ms,
         window_detected_mono_ns=detected_mono_ns,
+        window_detected_clock_domain=get_process_monotonic_clock_domain(),
         local_now_mono_ns=now_mono_ns,
     )
     assert p1["age_ms"] == 200
@@ -1773,6 +1784,7 @@ def test_f1_f6_consumption_delay_and_invalid_timestamp_invalidation(monkeypatch)
         now_ms=close_ms,
         local_now_ms=wall_ms,
         window_detected_mono_ns=detected_mono_ns,
+        window_detected_clock_domain=get_process_monotonic_clock_domain(),
         local_now_mono_ns=now_mono_ns,
     )
     assert p_inv["is_synchronized"] is False
@@ -1789,7 +1801,7 @@ def test_f1_f6_consumption_delay_and_invalid_timestamp_invalidation(monkeypatch)
         received_at_ms=wall_ms - 10,
     )
     assert svc.sync_manager._last_u == 101
-    assert svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms)["is_synchronized"] is False
+    assert svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms, **_live_clock_kwargs())["is_synchronized"] is False
 
     # Novo snapshot + evento bridge confiável restaura o estado apenas da nova época
     assert svc.apply_snapshot(_make_snapshot(200, close_ms - 500, base_bid=50000.0, depth=25)) is True
@@ -1797,7 +1809,7 @@ def test_f1_f6_consumption_delay_and_invalid_timestamp_invalidation(monkeypatch)
         _make_update(199, 201, 198, close_ms - 50, "3.0", "3.0"),
         received_at_ms=wall_ms - 10,
     ) is True
-    p_rec = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms)
+    p_rec = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms, **_live_clock_kwargs())
     assert p_rec["fresh_for_decision"] is True
     assert p_rec["last_update_id"] == 201
     assert len(p_rec["microprice_series"]) == 1
@@ -1817,7 +1829,7 @@ def test_item1_require_finalized_and_single_window_cache(monkeypatch):
     ) is True
 
     # Antes de chegar T > close_ms: is_provisional=True; com require_finalized=True fica fail-closed
-    p_prov = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms, require_finalized=True)
+    p_prov = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms, require_finalized=True, **_live_clock_kwargs())
     assert p_prov["is_provisional"] is True
     assert p_prov["is_finalized"] is False
     assert p_prov["fresh_for_decision"] is False
@@ -1829,7 +1841,7 @@ def test_item1_require_finalized_and_single_window_cache(monkeypatch):
         _make_update(102, 102, 101, close_ms + 50, "9.0", "1.0"),
         received_at_ms=wall_ms - 20,
     ) is True
-    p_fin = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms, require_finalized=True)
+    p_fin = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms, require_finalized=True, **_live_clock_kwargs())
     assert p_fin["is_finalized"] is True
     assert p_fin["is_provisional"] is False
     assert p_fin["finalized_by_exchange_ts_ms"] == close_ms + 50
@@ -1862,7 +1874,7 @@ def test_window_l2_snapshot_cache_cleared_on_gap_disconnect_reconnect_and_epoch_
     host = _CacheHost(svc)
 
     def _populate():
-        snap = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms)
+        snap = svc.get_metrics_payload(now_ms=close_ms, local_now_ms=wall_ms, **_live_clock_kwargs())
         host._window_l2_snapshot_cache[close_ms] = dict(snap)
         host._window_l2_cache_epoch = snap["sync_epoch"]
         assert close_ms in host._window_l2_snapshot_cache
@@ -2495,7 +2507,7 @@ def test_criterion_b_f8_orderbook_byte_for_byte_unchanged_on_regressed_or_invali
         assert tracker_calls == []
         assert svc.sync_manager.is_synchronized is False
 
-        p_bad = svc.get_metrics_payload(now_ms=base_ms, local_now_ms=wall_ms)
+        p_bad = svc.get_metrics_payload(now_ms=base_ms, local_now_ms=wall_ms, **_live_clock_kwargs())
         assert p_bad["decision_eligible"] is False
         assert p_bad["unavailable_reason"] == expected_reason
 
@@ -2537,7 +2549,7 @@ def test_criterion_b_f8_orderbook_byte_for_byte_unchanged_on_regressed_or_invali
             },
             received_at_ms=wall_ms + 20,
         ) is True
-        p_rec = svc.get_metrics_payload(now_ms=base_ms, local_now_ms=wall_ms + 30)
+        p_rec = svc.get_metrics_payload(now_ms=base_ms, local_now_ms=wall_ms + 30, **_live_clock_kwargs())
         assert p_rec["is_synchronized"] is True
         assert p_rec["decision_eligible"] is True
         if expected_reason == "L2_NON_MONOTONIC_TX_TIME":
@@ -2568,6 +2580,7 @@ def test_criterion_c_f9_decision_delay_boundaries_and_effective_ai_metadata(monk
         now_ms=close_ms,
         local_now_ms=wall_ms,
         window_detected_mono_ns=detected_mono_ns,
+        window_detected_clock_domain=get_process_monotonic_clock_domain(),
         local_now_mono_ns=detected_mono_ns + 3_000_000_000,
     )
     assert p_lim["decision_eligible"] is True
@@ -2592,6 +2605,7 @@ def test_criterion_c_f9_decision_delay_boundaries_and_effective_ai_metadata(monk
             now_ms=close_ms,
             local_now_ms=wall_ms,
             window_detected_mono_ns=detected_mono_ns,
+            window_detected_clock_domain=get_process_monotonic_clock_domain(),
             local_now_mono_ns=detected_mono_ns + delay_ms * 1_000_000,
         )
         assert p_exc["decision_eligible"] is False
@@ -2635,6 +2649,7 @@ def test_criterion_d_f10_faithful_live_replay_vs_research_final(monkeypatch):
         now_ms=close_ms,
         local_now_ms=wall_ms,
         window_detected_mono_ns=detected_mono_ns,
+        window_detected_clock_domain=get_process_monotonic_clock_domain(),
         local_now_mono_ns=detected_mono_ns + 120_000_000,
         require_finalized=False,
         replay_mode="LIVE",
@@ -2643,6 +2658,7 @@ def test_criterion_d_f10_faithful_live_replay_vs_research_final(monkeypatch):
     assert live_snap["is_provisional"] is True
     assert live_snap["is_finalized"] is False
     saved_event = {
+        "event_id": "evt_f10_1",
         "symbol": "BTCUSDT",
         "epoch_ms": close_ms,
         "l2_microstructure": _copy.deepcopy(live_snap),
@@ -2658,27 +2674,29 @@ def test_criterion_d_f10_faithful_live_replay_vs_research_final(monkeypatch):
         received_at_ms=wall_ms - 10,
     ) is True
 
-    # 1) Replay fiel reproduz exatamente o payload salvo ao vivo (provisório, u=101)
+    # 1) Replay fiel reproduz exatamente o payload salvo ao vivo (provisório, u=101),
+    #    sem alterar o payload histórico e separando recorded_decision_eligible de live_decision_eligible=False.
     faithful = replay_l2_decision_faithful(saved_event)
     assert faithful["replay_mode"] == L2_REPLAY_MODE_FAITHFUL
-    assert faithful["faithful_live_replay"] is True
-    assert faithful["research_only"] is False
-    assert faithful["replayed_from_live"] is True
-    assert faithful["last_update_id"] == 101
-    assert faithful["is_provisional"] is True
-    assert faithful["is_finalized"] is False
-    assert faithful["microprice"] == pytest.approx(live_snap["microprice"])
-    assert faithful["decision_delay_ms"] == 120
-    compact_f = build_compact_payload({"symbol": "BTCUSDT", "epoch_ms": close_ms, "l2_microstructure": faithful})
-    groq_f = AIAnalyzer._build_groq_payload_summary(compact_f)
-    assert groq_f["ob"]["l2_replay"] == L2_REPLAY_MODE_FAITHFUL
-    assert groq_f["ob"]["l2_eligible"] is True
+    assert faithful["replay_status"] == "OK"
+    assert faithful["rejection_reason"] is None
+    assert faithful["recorded_decision_eligible"] is True
+    assert faithful["live_decision_eligible"] is False
+    assert faithful["decision_eligible"] is False
+    assert faithful["recorded_payload"] == live_snap
+    assert faithful["recorded_payload"]["faithful_live_replay"] is False
+    assert faithful["recorded_payload"]["replay_mode"] == "LIVE"
+    assert faithful["recorded_payload"]["last_update_id"] == 101
+    assert faithful["recorded_payload"]["is_provisional"] is True
+    assert faithful["recorded_payload"]["is_finalized"] is False
+    assert faithful["recorded_payload"]["decision_delay_ms"] == 120
 
-    # 2) RESEARCH_FINAL vê o estado u=102 (diverge do vivo!) e é explicitamente não elegível como decisão fiel
+    # 2) RESEARCH_FINAL vê o estado u=102 (diverge do vivo!) e é rejeitado pelo replay fiel
     research = svc.get_metrics_payload(
         now_ms=close_ms,
         local_now_ms=wall_ms,
         window_detected_mono_ns=detected_mono_ns,
+        window_detected_clock_domain=get_process_monotonic_clock_domain(),
         local_now_mono_ns=detected_mono_ns + 500_000_000,
         require_finalized=True,
         replay_mode=L2_REPLAY_MODE_RESEARCH_FINAL,
@@ -2692,6 +2710,15 @@ def test_criterion_d_f10_faithful_live_replay_vs_research_final(monkeypatch):
     assert research["research_only"] is True
     assert research["faithful_live_replay"] is False
     assert research["eligibility_reason"] == "L2_RESEARCH_FINAL_NOT_LIVE_DECISION"
+    rej_research = replay_l2_decision_faithful({
+        "symbol": "BTCUSDT",
+        "epoch_ms": close_ms,
+        "l2_experimental": _copy.deepcopy(research),
+    })
+    assert rej_research["replay_status"] == "REJECTED"
+    assert rej_research["rejection_reason"] == "L2_REPLAY_REJECTED_RESEARCH_FINAL"
+    assert rej_research["live_decision_eligible"] is False
+    assert rej_research["recorded_payload"]["research_only"] is True
     compact_r = build_compact_payload({"symbol": "BTCUSDT", "epoch_ms": close_ms, "l2_experimental": research})
     groq_r = AIAnalyzer._build_groq_payload_summary(compact_r)
     assert groq_r["ob"]["l2_replay"] == L2_REPLAY_MODE_RESEARCH_FINAL
@@ -2702,8 +2729,10 @@ def test_criterion_d_f10_faithful_live_replay_vs_research_final(monkeypatch):
     # 3) Evento sem payload vivo salvo falha fechado
     missing = replay_l2_decision_faithful({"symbol": "BTCUSDT", "epoch_ms": close_ms})
     assert missing["replay_mode"] == L2_REPLAY_MODE_FAITHFUL
+    assert missing["replay_status"] == "REJECTED"
     assert missing["decision_eligible"] is False
-    assert missing["unavailable_reason"] == "L2_LIVE_PAYLOAD_MISSING"
+    assert missing["live_decision_eligible"] is False
+    assert missing["rejection_reason"] == "L2_LIVE_PAYLOAD_MISSING"
 
 
 def test_criterion_e_f3_wall_clock_jumps_and_truly_stalled_stream(monkeypatch):
@@ -2783,3 +2812,486 @@ def test_criterion_f_flags_default_false_and_no_experimental_leak():
         assert out_ob["l2_unavail"] == "CAPABILITY_CONTINUOUS_L2_FALSE"
         for forbidden in ("microprice", "microprice_dev_bps", "mp_series", "mp_dyn", "ofi_l2_t5", "ofi_l2_t10", "ofi_l2_t20"):
             assert forbidden not in out_ob
+
+
+# =====================================================================
+# Testes dedicados da revisão independente: A1, A2 e A3
+# =====================================================================
+
+@pytest.mark.asyncio
+async def test_a1_decision_clock_required_invalid_future_wrong_domain_and_delay_bounds(monkeypatch):
+    monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
+    close_ms = 1_798_500_800_000
+    wall_ms = close_ms + 300
+    mono_now = 10_000_000_000_000
+    dom = get_process_monotonic_clock_domain()
+
+    svc = L2MicrostructureService(symbol="BTCUSDT", snapshot_limit=50, max_depth=50)
+    svc.sync_manager.start_buffering()
+    assert svc.apply_snapshot(_make_snapshot(100, close_ms - 1000, base_bid=50000.0, depth=25)) is True
+    assert svc.on_depth_update(
+        _make_update(99, 101, 98, close_ms - 50, "4.0", "2.0"),
+        received_at_ms=wall_ms - 50,
+    ) is True
+
+    # 1) Casos inválidos/ausentes/futuro/outro processo -> fail-closed e decision_delay_ms=None
+    invalid_cases = [
+        ("L2_DECISION_CLOCK_REQUIRED", None, dom),
+        ("L2_DECISION_CLOCK_INVALID", True, dom),
+        ("L2_DECISION_CLOCK_INVALID", False, dom),
+        ("L2_DECISION_CLOCK_INVALID", 0, dom),
+        ("L2_DECISION_CLOCK_INVALID", -100, dom),
+        ("L2_DECISION_CLOCK_INVALID", "1000", dom),
+        ("L2_DECISION_CLOCK_DOMAIN_MISMATCH", mono_now - 100_000_000, None),
+        ("L2_DECISION_CLOCK_DOMAIN_MISMATCH", mono_now - 100_000_000, ""),
+        ("L2_DECISION_CLOCK_DOMAIN_MISMATCH", mono_now - 100_000_000, "99999:other-process-domain"),
+        ("L2_DECISION_CLOCK_FUTURE", mono_now + 10_000_000, dom),
+    ]
+    for expected_reason, det_ns, det_dom in invalid_cases:
+        p = svc.get_metrics_payload(
+            now_ms=close_ms,
+            local_now_ms=wall_ms,
+            local_now_mono_ns=mono_now,
+            window_detected_mono_ns=det_ns,
+            window_detected_clock_domain=det_dom,
+            replay_mode="LIVE",
+        )
+        assert p["decision_eligible"] is False
+        assert p["fresh_for_decision"] is False
+        assert p["decision_delay_ms"] is None
+        assert p["unavailable_reason"] == expected_reason
+        assert p["microprice"] is None
+
+    # 2) Fronteiras: exatamente 3000 ms (elegível), 3001 ms e 10000 ms (inelegível)
+    p_3000 = svc.get_metrics_payload(
+        now_ms=close_ms,
+        local_now_ms=wall_ms,
+        local_now_mono_ns=mono_now,
+        window_detected_mono_ns=mono_now - 3_000_000_000,
+        window_detected_clock_domain=dom,
+        replay_mode="LIVE",
+    )
+    assert p_3000["decision_eligible"] is True
+    assert p_3000["decision_delay_ms"] == 3000
+
+    for d_ms in (3001, 10_000):
+        p_over = svc.get_metrics_payload(
+            now_ms=close_ms,
+            local_now_ms=wall_ms,
+            local_now_mono_ns=mono_now,
+            window_detected_mono_ns=mono_now - d_ms * 1_000_000,
+            window_detected_clock_domain=dom,
+            replay_mode="LIVE",
+        )
+        assert p_over["decision_eligible"] is False
+        assert p_over["decision_delay_ms"] == d_ms
+        assert p_over["unavailable_reason"] == "L2_DECISION_DELAY_EXCEEDED"
+
+    # 3) Pipeline real: envelope sem relógio decisório (ex.: restart/replay) continua,
+    #    mas L2 fica inelegível; _enrich_signal NÃO relê L2 sem relógio da janela.
+    symbol = "BTCUSDT"
+    base_close_ms = int(time.time() * 1000) - 2_000
+    orig_filters = list(logging.getLogger().filters)
+    bot = _make_mock_bot_for_f7(monkeypatch, symbol, base_close_ms)
+    signals: List[Dict[str, Any]] = []
+    features: List[Dict[str, Any]] = []
+    bot.event_bus.subscribe("signal", lambda evt: signals.append(evt))
+    monkeypatch.setattr(bot.event_saver, "save_event", lambda evt: None)
+
+    class _MemStore:
+        def save_features(self, window_id, feat, metadata=None, continuity=None):
+            features.append({"features": dict(feat), "metadata": dict(metadata or {})})
+
+        def close(self):
+            pass
+
+    bot.feature_store = _MemStore()
+    _primary_exc: BaseException | None = None
+    try:
+        bot.l2_service.sync_manager.start_buffering()
+        assert bot.l2_service.apply_snapshot(_make_snapshot(1000, base_close_ms - 1500)) is True
+        assert bot.l2_service.on_depth_update(_make_update(999, 1001, 998, base_close_ms - 100, "4.0", "2.0")) is True
+
+        trades = _make_trades(base_close_ms)
+        for tr in trades:
+            bot.flow_analyzer.process_trade(tr)
+        bot.window_count = 1
+        _global_validator.seen_events.clear()
+        from dataclasses import replace as _replace
+        env_no_clock = _replace(
+            _make_envelope(symbol, trades, base_close_ms, seq=1),
+            detected_at_mono_ns=None,
+            detected_at_clock_domain=None,
+        )
+        process_window_snapshot(bot, env_no_clock)
+        sig = await _wait_signal(signals)
+        assert sig["l2_decision_eligible"] is False
+        assert "l2_microstructure" not in sig
+        assert sig["l2_experimental"]["unavailable_reason"] == "L2_DECISION_CLOCK_REQUIRED"
+        assert sig["l2_experimental"]["decision_delay_ms"] is None
+        assert features[-1]["metadata"]["l2_decision_eligible"] is False
+        assert features[-1]["metadata"]["l2_unavailable_reason"] == "L2_DECISION_CLOCK_REQUIRED"
+
+        # Sem fallback silencioso de TypeError: falha fechado (L2_SNAPSHOT_ERROR)
+        signals.clear()
+        close2 = base_close_ms + 1_000
+        def _old_sig_only(now_ms=None):
+            return {"decision_eligible": True}
+        monkeypatch.setattr(bot, "get_l2_microstructure_payload", _old_sig_only)
+        trades2 = _make_trades(close2)
+        for tr in trades2:
+            bot.flow_analyzer.process_trade(tr)
+        bot.window_count = 2
+        _global_validator.seen_events.clear()
+        process_window_snapshot(bot, _make_envelope(symbol, trades2, close2, seq=2))
+        sig2 = await _wait_signal(signals)
+        assert sig2["l2_decision_eligible"] is False
+        assert "l2_microstructure" not in sig2
+        assert sig2["l2_experimental"]["unavailable_reason"] == "L2_SNAPSHOT_ERROR"
+    except BaseException as _exc:
+        _primary_exc = _exc
+        raise
+    finally:
+        await _cleanup_bot_and_filters(bot, orig_filters, _primary_exc)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "position",
+    [
+        "before_process_signals",
+        "after_enrich",
+        "before_featurestore",
+        "before_save",
+        "before_publish",
+    ],
+)
+async def test_a2_invalidation_all_five_positions(monkeypatch, position):
+    from market_orchestrator.ai.analyzer_qwen import AIAnalyzer
+
+    symbol = "BTCUSDT"
+    base_close_ms = int(time.time() * 1000) - 2_000
+    orig_filters = list(logging.getLogger().filters)
+    bot = _make_mock_bot_for_f7(monkeypatch, symbol, base_close_ms)
+    published_signals: List[Dict[str, Any]] = []
+    saved_events: List[Dict[str, Any]] = []
+    features: List[Dict[str, Any]] = []
+    captured_flow: List[Dict[str, Any]] = []
+    captured_macro: List[Dict[str, Any]] = []
+    bot.event_bus.subscribe("signal", lambda evt: published_signals.append(evt))
+
+    class _MemStore:
+        def save_features(self, window_id, feat, metadata=None, continuity=None):
+            features.append({"window_id": window_id, "features": dict(feat), "metadata": dict(metadata or {})})
+
+        def close(self):
+            pass
+
+    bot.feature_store = _MemStore()
+    injected = [False]
+
+    def _invalidate_and_fast_resync():
+        if injected[0]:
+            return
+        injected[0] = True
+        bot.l2_service.on_disconnect(f"injected_{position}")
+        bot.l2_service.apply_snapshot(_make_snapshot(2000, base_close_ms - 400, base_bid=51000.0))
+        bot.l2_service.on_depth_update(
+            _make_update(1999, 2001, 1998, base_close_ms - 80, "7.0", "1.0", base_bid=51000.0),
+        )
+
+    orig_process_signals = bot._process_signals
+    def _spy_process_signals(sigs, pipeline, fm, hp, mc, *args, **kwargs):
+        captured_flow.append(fm)
+        captured_macro.append(mc)
+        return orig_process_signals(sigs, pipeline, fm, hp, mc, *args, **kwargs)
+    monkeypatch.setattr(bot, "_process_signals", _spy_process_signals)
+
+    if position == "before_process_signals":
+        orig_get_fm = bot.flow_analyzer.get_flow_metrics
+        def _hook(*a, **k):
+            fm = orig_get_fm(*a, **k)
+            _invalidate_and_fast_resync()
+            return fm
+        monkeypatch.setattr(bot.flow_analyzer, "get_flow_metrics", _hook)
+    elif position == "after_enrich":
+        orig_compute_all = bot.institutional_analytics.compute_all
+        def _hook(*a, **k):
+            res = orig_compute_all(*a, **k)
+            assert "microprice_dynamics" in res
+            _invalidate_and_fast_resync()
+            return res
+        monkeypatch.setattr(bot.institutional_analytics, "compute_all", _hook)
+    elif position == "before_featurestore":
+        # Sem sinais publicados (zero commit lógico) para testar guarda própria de before_featurestore
+        def _no_publish_signals(sigs, pipeline, fm, hp, mc, *args, **kwargs):
+            captured_flow.append(fm)
+            captured_macro.append(mc)
+            _invalidate_and_fast_resync()
+            return None
+        monkeypatch.setattr(bot, "_process_signals", _no_publish_signals)
+    elif position == "before_save":
+        orig_build_inst = bot._build_institutional_event
+        def _hook(sig):
+            evt = orig_build_inst(sig)
+            _invalidate_and_fast_resync()
+            return evt
+        monkeypatch.setattr(bot, "_build_institutional_event", _hook)
+    elif position == "before_publish":
+        # Invalida imediatamente após event_saver receber o evento e antes de event_bus.publish
+        def _save_then_inv(evt):
+            saved_events.append(evt)
+            if not injected[0]:
+                _invalidate_and_fast_resync()
+        monkeypatch.setattr(bot.event_saver, "save_event", _save_then_inv)
+
+    if position != "before_publish":
+        monkeypatch.setattr(bot.event_saver, "save_event", lambda evt: saved_events.append(evt))
+
+    _primary_exc: BaseException | None = None
+    try:
+        bot.l2_service.sync_manager.start_buffering()
+        assert bot.l2_service.apply_snapshot(_make_snapshot(1000, base_close_ms - 1500)) is True
+        for i in range(3):
+            assert bot.l2_service.on_depth_update(
+                _make_update(
+                    999 if i == 0 else 1001 + i,
+                    1001 + i,
+                    998 if i == 0 else 1000 + i,
+                    base_close_ms - 1000 + i * 100,
+                    f"{3.5 + i * 0.5:.1f}",
+                    "2.0",
+                ),
+            ) is True
+
+        trades = _make_trades(base_close_ms)
+        for tr in trades:
+            bot.flow_analyzer.process_trade(tr)
+        bot.window_count = 1
+        _global_validator.seen_events.clear()
+        process_window_snapshot(bot, _make_envelope(symbol, trades, base_close_ms, seq=1))
+
+        assert injected[0] is True
+        assert features
+        assert "l2_microstructure" not in features[-1]["features"]
+        assert features[-1]["metadata"]["l2_decision_eligible"] is False
+        assert features[-1]["metadata"]["l2_unavailable_reason"] == "L2_WINDOW_INVALIDATED"
+
+        if position != "before_featurestore":
+            sig = await _wait_signal(published_signals)
+            assert sig["l2_decision_eligible"] is False
+            assert "l2_microstructure" not in sig
+            assert sig["l2_experimental"]["unavailable_reason"] == "L2_WINDOW_INVALIDATED"
+            assert "microprice_dynamics" not in (sig.get("institutional_analytics") or {})
+            assert captured_flow and "l2_microstructure" not in captured_flow[-1]
+            assert captured_macro and "l2_microstructure" not in captured_macro[-1]
+            assert saved_events
+
+            if position == "before_publish":
+                # Tombstone L2_WINDOW_INVALIDATED gravado após save_event (sem cópia elegível órfã)
+                tombstones = [se for se in saved_events if se.get("l2_tombstone") is True]
+                assert tombstones, f"Nenhum tombstone gravado em {len(saved_events)} eventos"
+                for tb in tombstones:
+                    assert tb.get("l2_decision_eligible") is False
+                    assert "l2_microstructure" not in tb
+                    assert tb.get("supersedes_event_id") is not None
+                    assert tb["l2_experimental"]["unavailable_reason"] == "L2_WINDOW_INVALIDATED"
+                for se in saved_events:
+                    assert se.get("l2_decision_eligible") is False
+                    assert "l2_microstructure" not in se
+                for ps in published_signals:
+                    assert ps.get("l2_decision_eligible") is False
+                    assert "l2_microstructure" not in ps
+            else:
+                for se in saved_events:
+                    assert se.get("l2_decision_eligible") is False
+                    assert "l2_microstructure" not in se
+                    assert "microprice_dynamics" not in (se.get("institutional_analytics") or {})
+
+            compact = build_compact_payload(sig)
+            groq = AIAnalyzer._build_groq_payload_summary(compact)
+            for out_ob in (compact["ob"], groq.get("ob", {})):
+                assert out_ob.get("l2_eligible") is False
+                assert out_ob.get("l2_unavail") == "L2_WINDOW_INVALIDATED"
+                for forbidden in ("microprice", "microprice_dev_bps", "mp_series", "mp_dyn", "ofi_l2_t5", "ofi_l2_t10", "ofi_l2_t20"):
+                    assert forbidden not in out_ob
+    except BaseException as _exc:
+        _primary_exc = _exc
+        raise
+    finally:
+        await _cleanup_bot_and_filters(bot, orig_filters, _primary_exc)
+
+
+@pytest.mark.asyncio
+async def test_a2_late_invalidation_after_publish_increments_counter_without_rewriting(monkeypatch):
+    import copy as _copy
+
+    symbol = "BTCUSDT"
+    base_close_ms = int(time.time() * 1000) - 2_000
+    orig_filters = list(logging.getLogger().filters)
+    bot = _make_mock_bot_for_f7(monkeypatch, symbol, base_close_ms)
+    signals: List[Dict[str, Any]] = []
+    saved_events: List[Dict[str, Any]] = []
+    features: List[Dict[str, Any]] = []
+    bot.event_bus.subscribe("signal", lambda evt: signals.append(evt))
+    monkeypatch.setattr(bot.event_saver, "save_event", lambda evt: saved_events.append(evt))
+
+    class _MemStore:
+        def save_features(self, window_id, feat, metadata=None, continuity=None):
+            features.append({"features": dict(feat), "metadata": dict(metadata or {})})
+
+        def close(self):
+            pass
+
+    bot.feature_store = _MemStore()
+    _primary_exc: BaseException | None = None
+    try:
+        bot.l2_service.sync_manager.start_buffering()
+        assert bot.l2_service.apply_snapshot(_make_snapshot(1000, base_close_ms - 1500)) is True
+        assert bot.l2_service.on_depth_update(_make_update(999, 1001, 998, base_close_ms - 100, "4.0", "2.0")) is True
+
+        trades = _make_trades(base_close_ms)
+        for tr in trades:
+            bot.flow_analyzer.process_trade(tr)
+        bot.window_count = 1
+        _global_validator.seen_events.clear()
+        process_window_snapshot(bot, _make_envelope(symbol, trades, base_close_ms, seq=1))
+        sig = await _wait_signal(signals)
+        assert sig["l2_decision_eligible"] is True
+        snap_sig = _copy.deepcopy(sig["l2_microstructure"])
+        snap_saved = _copy.deepcopy(saved_events[-1]["l2_microstructure"])
+        assert bot._l2_late_invalidation_count == 0
+
+        bot.l2_service.on_disconnect("late_after_publish")
+        assert bot._l2_late_invalidation_count >= 1
+        assert sig["l2_decision_eligible"] is True
+        assert sig["l2_microstructure"] == snap_sig
+        assert saved_events[-1]["l2_microstructure"] == snap_saved
+        assert features[-1]["metadata"]["l2_decision_eligible"] is True
+    except BaseException as _exc:
+        _primary_exc = _exc
+        raise
+    finally:
+        await _cleanup_bot_and_filters(bot, orig_filters, _primary_exc)
+
+
+def test_a3_faithful_replay_real_sqlite_subprocess_and_rejections(monkeypatch, tmp_path):
+    import copy as _copy
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+    from database.event_store import EventStore
+
+    db_path = tmp_path / "events_a3.db"
+    store = EventStore(db_path=str(db_path), enforce_financial_validation=False)
+    close_ms = 1_798_500_900_000
+    wall_ms = close_ms + 200
+    mono_ns = 3_000_000_000_000
+    dom = get_process_monotonic_clock_domain()
+
+    svc = L2MicrostructureService(symbol="BTCUSDT", snapshot_limit=50, max_depth=50)
+    svc.sync_manager.start_buffering()
+    assert svc.apply_snapshot(_make_snapshot(100, close_ms - 1000, base_bid=50000.0, depth=25)) is True
+    assert svc.on_depth_update(_make_update(99, 101, 98, close_ms - 50, "4.0", "2.0"), received_at_ms=wall_ms - 50) is True
+
+    # a) Persiste evento elegível (em teste controlado) no EventStore SQLite real
+    monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
+    live_snap = svc.get_metrics_payload(
+        now_ms=close_ms,
+        local_now_ms=wall_ms,
+        window_detected_mono_ns=mono_ns,
+        window_detected_clock_domain=dom,
+        local_now_mono_ns=mono_ns + 150_000_000,
+        replay_mode="LIVE",
+    )
+    assert live_snap["decision_eligible"] is True
+    # Persiste também um evento experimental (CONTINUOUS_L2=False), RESEARCH_FINAL e inválidos
+    monkeypatch.setattr(cap, "CONTINUOUS_L2", False)
+    exp_snap = svc.get_metrics_payload(
+        now_ms=close_ms,
+        local_now_ms=wall_ms,
+        window_detected_mono_ns=mono_ns,
+        window_detected_clock_domain=dom,
+        local_now_mono_ns=mono_ns + 150_000_000,
+        replay_mode="LIVE",
+    )
+    research_snap = svc.get_metrics_payload(
+        now_ms=close_ms,
+        local_now_ms=wall_ms,
+        window_detected_mono_ns=mono_ns,
+        window_detected_clock_domain=dom,
+        local_now_mono_ns=mono_ns + 200_000_000,
+        replay_mode="RESEARCH_FINAL",
+    )
+    missing_prov_snap = _copy.deepcopy(live_snap)
+    missing_prov_snap.pop("sync_epoch", None)
+    bad_contract_snap = _copy.deepcopy(live_snap)
+    bad_contract_snap["decision_delay_ms"] = None
+    non_live_snap = _copy.deepcopy(live_snap)
+    non_live_snap["replay_mode"] = "LIVE_REPLAY_FAITHFUL"
+    research_only_snap = _copy.deepcopy(live_snap)
+    research_only_snap["research_only"] = True
+
+    events_to_save = [
+        {"event_id": "evt_live_ok", "symbol": "BTCUSDT", "epoch_ms": close_ms, "tipo_evento": "ANALYSIS_TRIGGER", "l2_microstructure": live_snap},
+        {"event_id": "evt_exp_ok", "symbol": "BTCUSDT", "epoch_ms": close_ms + 1, "tipo_evento": "ANALYSIS_TRIGGER", "l2_experimental": exp_snap},
+        {"event_id": "evt_research", "symbol": "BTCUSDT", "epoch_ms": close_ms + 2, "tipo_evento": "ANALYSIS_TRIGGER", "l2_experimental": research_snap},
+        {"event_id": "evt_research_only", "symbol": "BTCUSDT", "epoch_ms": close_ms + 3, "tipo_evento": "ANALYSIS_TRIGGER", "l2_microstructure": research_only_snap},
+        {"event_id": "evt_non_live", "symbol": "BTCUSDT", "epoch_ms": close_ms + 4, "tipo_evento": "ANALYSIS_TRIGGER", "l2_microstructure": non_live_snap},
+        {"event_id": "evt_missing_prov", "symbol": "BTCUSDT", "epoch_ms": close_ms + 5, "tipo_evento": "ANALYSIS_TRIGGER", "l2_microstructure": missing_prov_snap},
+        {"event_id": "evt_bad_contract", "symbol": "BTCUSDT", "epoch_ms": close_ms + 6, "tipo_evento": "ANALYSIS_TRIGGER", "l2_microstructure": bad_contract_snap},
+    ]
+    res_save = store.save_batch(events_to_save)
+    assert res_save.commit_status == "COMMITTED"
+    before_stats = store.get_stats()
+    entry = str(Path(__file__).resolve().parents[2] / "scripts" / "diagnostics" / "replay_l2_decision_faithful.py")
+
+    def _run_cli(evt_id: str):
+        return subprocess.run(
+            [sys.executable, entry, "--db", str(db_path), "--event-id", evt_id],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    # b/c/d) Subprocesso real com CONTINUOUS_L2=False padrão: igualdade exata e live_decision_eligible=False
+    r_ok = _run_cli("evt_live_ok")
+    assert r_ok.returncode == 0, r_ok.stderr
+    out_ok = json.loads(r_ok.stdout)
+    assert out_ok["replay_status"] == "OK"
+    assert out_ok["recorded_decision_eligible"] is True
+    assert out_ok["live_decision_eligible"] is False
+    assert out_ok["decision_eligible"] is False
+    assert out_ok["recorded_payload"] == live_snap
+    assert out_ok["recorded_payload"]["faithful_live_replay"] is False
+    assert out_ok["recorded_payload"]["research_only"] is False
+
+    r_exp = _run_cli("evt_exp_ok")
+    assert r_exp.returncode == 0, r_exp.stderr
+    out_exp = json.loads(r_exp.stdout)
+    assert out_exp["replay_status"] == "OK"
+    assert out_exp["recorded_decision_eligible"] is False
+    assert out_exp["live_decision_eligible"] is False
+    assert out_exp["recorded_payload"] == exp_snap
+    assert out_exp["recorded_payload"]["capability_continuous_l2"] is False
+
+    # e) Rejeições obrigatórias (rc=2, live_decision_eligible=False, payload intacto)
+    for evt_id, expected_reason in [
+        ("evt_research", "L2_REPLAY_REJECTED_RESEARCH_FINAL"),
+        ("evt_research_only", "L2_REPLAY_REJECTED_RESEARCH_FINAL"),
+        ("evt_non_live", "L2_REPLAY_REJECTED_NON_LIVE_MODE"),
+        ("evt_missing_prov", "L2_REPLAY_REJECTED_MISSING_PROVENANCE"),
+        ("evt_bad_contract", "L2_REPLAY_REJECTED_INVALID_CONTRACT"),
+    ]:
+        r_rej = _run_cli(evt_id)
+        assert r_rej.returncode == 2, f"{evt_id}: rc={r_rej.returncode} stdout={r_rej.stdout}"
+        out_rej = json.loads(r_rej.stdout)
+        assert out_rej["replay_status"] == "REJECTED"
+        assert out_rej["rejection_reason"] == expected_reason
+        assert out_rej["live_decision_eligible"] is False
+        assert out_rej["decision_eligible"] is False
+
+    # Read-only real: nenhuma linha nova ou mutação no SQLite
+    after_stats = store.get_stats()
+    assert after_stats["total_events"] == before_stats["total_events"]

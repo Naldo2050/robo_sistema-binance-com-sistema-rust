@@ -265,6 +265,8 @@ class WindowProcessor:
                     bot._enqueue_seq = seq
                 except Exception:
                     pass
+            from orderbook_core.l2_runtime import get_process_monotonic_clock_domain
+
             envelope = WindowEnvelope(
                 window_uid=quality.window_uid,
                 symbol=str(getattr(bot, "symbol", self.symbol)),
@@ -278,6 +280,7 @@ class WindowProcessor:
                 quality=quality,
                 enqueue_seq=seq,
                 detected_at_mono_ns=time.monotonic_ns(),
+                detected_at_clock_domain=get_process_monotonic_clock_domain(),
             )
 
         effective_blocking = (
@@ -979,10 +982,15 @@ def process_window_snapshot(
             #   e atraso decisório monotônico medido desde envelope.detected_at_mono_ns.
             import copy as _l2_copy
 
+            # A1: nunca substitui relógio decisório ausente por time.monotonic_ns()
+            # e nunca cai em chamada sem monotônico após TypeError.
             _detected_mono_ns = (
-                envelope.detected_at_mono_ns
-                if (envelope is not None and envelope.detected_at_mono_ns is not None)
-                else time.monotonic_ns()
+                envelope.detected_at_mono_ns if envelope is not None else None
+            )
+            _detected_clock_domain = (
+                getattr(envelope, "detected_at_clock_domain", None)
+                if envelope is not None
+                else None
             )
             _l2_window_uid = quality.window_uid if quality is not None else None
             _l2_window_key = _l2_window_uid or f"close:{int(close_ms)}"
@@ -998,18 +1006,17 @@ def process_window_snapshot(
             l2_experimental: Optional[Dict[str, Any]] = None
             try:
                 if hasattr(bot, "get_l2_microstructure_payload"):
-                    try:
-                        l2_snapshot = bot.get_l2_microstructure_payload(
-                            now_ms=close_ms,
-                            window_detected_mono_ns=_detected_mono_ns,
-                            replay_mode="LIVE",
-                        )
-                    except TypeError:
-                        l2_snapshot = bot.get_l2_microstructure_payload(now_ms=close_ms)
+                    l2_snapshot = bot.get_l2_microstructure_payload(
+                        now_ms=close_ms,
+                        window_detected_mono_ns=_detected_mono_ns,
+                        window_detected_clock_domain=_detected_clock_domain,
+                        replay_mode="LIVE",
+                    )
                 elif _l2_svc_ref is not None:
                     l2_snapshot = _l2_svc_ref.get_metrics_payload(
                         now_ms=close_ms,
                         window_detected_mono_ns=_detected_mono_ns,
+                        window_detected_clock_domain=_detected_clock_domain,
                         replay_mode="LIVE",
                     )
                 if isinstance(l2_snapshot, dict):
@@ -1555,22 +1562,13 @@ def process_window_snapshot(
                             _clear_cb2()
                     _enriched_ref = locals().get("enriched_features")
                     scrub_l2_from_window_containers(
+                        signals=signals,
                         flow_metrics=flow_metrics if isinstance(flow_metrics, dict) else None,
                         macro_context=macro_context if isinstance(macro_context, dict) else None,
-                        features=_enriched_ref if isinstance(_enriched_ref, dict) else final_features,
+                        final_features=final_features if isinstance(final_features, dict) else None,
+                        enriched_features=_enriched_ref if isinstance(_enriched_ref, dict) else None,
                         invalidated_payload=l2_snapshot,
                     )
-                    if isinstance(final_features, dict) and final_features is not _enriched_ref:
-                        scrub_l2_from_window_containers(
-                            features=final_features,
-                            invalidated_payload=l2_snapshot,
-                        )
-                    for _sig_inv in signals:
-                        if isinstance(_sig_inv, dict):
-                            scrub_l2_from_window_containers(
-                                signal=_sig_inv,
-                                invalidated_payload=l2_snapshot,
-                            )
 
             quality_payload = quality.to_dict() if quality is not None else None
             trade_eligible = bool(
@@ -1658,8 +1656,10 @@ def process_window_snapshot(
                             }
                         )
                     if isinstance(l2_snapshot, dict):
-                        # F-7: garante que FeatureStore também reflita invalidação ocorrida
-                        # durante _process_signals (sem reescrever sinais já publicados).
+                        # A2 (before_featurestore): garante que FeatureStore também reflita
+                        # qualquer invalidação ocorrida antes do commit lógico (inclusive sem
+                        # sinais publicados). Se a janela já foi commitada/publicada, não
+                        # reescreve o histórico consumido.
                         with _l2_cache_lock:
                             _inv_map_fs = getattr(bot, "_invalidated_l2_window_keys", None)
                             _inv_fs = (
@@ -1667,13 +1667,54 @@ def process_window_snapshot(
                                 if isinstance(_inv_map_fs, dict)
                                 else None
                             )
-                        if isinstance(_inv_fs, dict):
+                            _committed_map_fs = getattr(bot, "_committed_l2_windows", None)
+                            _already_committed_fs = (
+                                isinstance(_committed_map_fs, dict)
+                                and _l2_window_key in _committed_map_fs
+                            )
+                        if (
+                            not isinstance(_inv_fs, dict)
+                            and not _already_committed_fs
+                            and _l2_svc_ref is not None
+                            and _l2_promoted_token is not None
+                            and l2_decision_eligible
+                            and hasattr(_l2_svc_ref, "get_guard_token")
+                        ):
+                            _fs_epoch, _fs_rev, _fs_sync = _l2_svc_ref.get_guard_token()
+                            if not _fs_sync or (_fs_epoch, _fs_rev) != _l2_promoted_token:
+                                from orderbook_core.l2_runtime import build_window_invalidated_l2_payload
+
+                                _inv_fs = build_window_invalidated_l2_payload(
+                                    getattr(bot, "symbol", "UNKNOWN"),
+                                    close_ms=close_ms,
+                                    window_uid=_l2_window_uid,
+                                    sync_epoch=_fs_epoch,
+                                    invalidation_rev=_fs_rev,
+                                    decision_delay_ms=l2_snapshot.get("decision_delay_ms"),
+                                )
+                                with _l2_cache_lock:
+                                    if not isinstance(_inv_map_fs, dict):
+                                        _inv_map_fs = {}
+                                        setattr(bot, "_invalidated_l2_window_keys", _inv_map_fs)
+                                    _inv_map_fs[_l2_window_key] = _l2_copy.deepcopy(_inv_fs)
+                                    while len(_inv_map_fs) > 32:
+                                        _inv_map_fs.pop(next(iter(_inv_map_fs)))
+                                    _clear_cb_fs = getattr(bot, "clear_window_l2_snapshot_cache", None)
+                                    if callable(_clear_cb_fs):
+                                        _clear_cb_fs()
+                        if isinstance(_inv_fs, dict) and not _already_committed_fs:
                             from orderbook_core.l2_runtime import scrub_l2_from_window_containers
 
                             l2_snapshot = _l2_copy.deepcopy(_inv_fs)
                             l2_decision_eligible = False
                             scrub_l2_from_window_containers(
                                 features=features_to_save if isinstance(features_to_save, dict) else None,
+                                final_features=final_features if isinstance(final_features, dict) else None,
+                                enriched_features=(
+                                    locals().get("enriched_features")
+                                    if isinstance(locals().get("enriched_features"), dict)
+                                    else None
+                                ),
                                 features_meta=_meta,
                                 invalidated_payload=l2_snapshot,
                             )

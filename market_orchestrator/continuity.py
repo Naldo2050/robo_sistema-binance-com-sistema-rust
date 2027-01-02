@@ -65,6 +65,7 @@ class WindowEnvelope:
     flush_kind: Optional[str] = None
     orderbook_freshness: Optional[Dict[str, Any]] = None
     detected_at_mono_ns: Optional[int] = None
+    detected_at_clock_domain: Optional[str] = None
 
     @property
     def trade_count(self) -> int:

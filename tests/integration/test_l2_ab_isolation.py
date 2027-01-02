@@ -93,6 +93,8 @@ def _make_envelope(symbol: str, trades: List[Dict[str, Any]], close_ms: int, seq
             "flow_window_integrity": {"1m": full, "5m": full, "15m": full},
         },
     )
+    from orderbook_core.l2_runtime import get_process_monotonic_clock_domain
+
     return WindowEnvelope(
         window_uid=win_uid,
         symbol=symbol,
@@ -105,6 +107,8 @@ def _make_envelope(symbol: str, trades: List[Dict[str, Any]], close_ms: int, seq
         trades=tuple(trades),
         quality=quality,
         enqueue_seq=seq,
+        detected_at_mono_ns=time.monotonic_ns(),
+        detected_at_clock_domain=get_process_monotonic_clock_domain(),
     )
 
 

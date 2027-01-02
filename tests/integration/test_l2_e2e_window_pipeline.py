@@ -156,6 +156,8 @@ def _make_envelope(
             "flow_window_integrity": {"1m": full, "5m": full, "15m": full},
         },
     )
+    from orderbook_core.l2_runtime import get_process_monotonic_clock_domain
+
     return WindowEnvelope(
         window_uid=win_uid,
         symbol=symbol,
@@ -168,6 +170,8 @@ def _make_envelope(
         trades=tuple(trades),
         quality=quality,
         enqueue_seq=seq,
+        detected_at_mono_ns=time.monotonic_ns(),
+        detected_at_clock_domain=get_process_monotonic_clock_domain(),
     )
 
 
@@ -783,7 +787,13 @@ async def test_experimental_l2_opt_in_does_not_enable_decisions_or_claims(monkey
             },
             received_at_ms=None,
         ) is True
-        pre_partial_l2 = bot.get_l2_microstructure_payload(now_ms=close_partial)
+        from orderbook_core.l2_runtime import get_process_monotonic_clock_domain
+
+        pre_partial_l2 = bot.get_l2_microstructure_payload(
+            now_ms=close_partial,
+            window_detected_mono_ns=time.monotonic_ns(),
+            window_detected_clock_domain=get_process_monotonic_clock_domain(),
+        )
         assert pre_partial_l2["fresh_for_decision"] is True
         assert pre_partial_l2["microprice"] is not None
         trades_partial = _make_window_trades(
@@ -824,7 +834,11 @@ async def test_experimental_l2_opt_in_does_not_enable_decisions_or_claims(monkey
             received_at_ms=None,
         ) is True
         ob_state["stale"] = True
-        pre_obstale_l2 = bot.get_l2_microstructure_payload(now_ms=close_obstale)
+        pre_obstale_l2 = bot.get_l2_microstructure_payload(
+            now_ms=close_obstale,
+            window_detected_mono_ns=time.monotonic_ns(),
+            window_detected_clock_domain=get_process_monotonic_clock_domain(),
+        )
         assert pre_obstale_l2["fresh_for_decision"] is True
         trades_obstale = _make_window_trades(
             close_obstale, open_p=50000.0, high_p=50010.0, low_p=49990.0, close_p=49995.0

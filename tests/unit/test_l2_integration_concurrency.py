@@ -5,7 +5,17 @@ import threading
 import time
 import pytest
 
-from orderbook_core.l2_runtime import L2MicrostructureService
+from orderbook_core.l2_runtime import (
+    L2MicrostructureService,
+    get_process_monotonic_clock_domain,
+)
+
+
+def _live_clock():
+    return {
+        "window_detected_mono_ns": time.monotonic_ns(),
+        "window_detected_clock_domain": get_process_monotonic_clock_domain(),
+    }
 from market_orchestrator import capabilities as cap
 from market_orchestrator.ai.payload_builder_compact import build_compact_payload
 
@@ -38,7 +48,7 @@ def test_full_l2_to_compact_payload_and_unsynced_absence(monkeypatch):
     now_ms = int(time.time() * 1000)
 
     # Antes de sincronizar: campos None (nunca 0.0 fabricado)
-    p_unsync = svc.get_metrics_payload(now_ms=now_ms)
+    p_unsync = svc.get_metrics_payload(now_ms=now_ms, **_live_clock())
     assert p_unsync["is_synchronized"] is False
     assert p_unsync["microprice"] is None
     assert p_unsync["microprice_dev_bps"] is None
@@ -50,7 +60,7 @@ def test_full_l2_to_compact_payload_and_unsynced_absence(monkeypatch):
     assert svc.on_depth_update(_delta(999, 1002, 998, now_ms, bids=[["50000.0", "5.0"]], asks=[["50001.0", "1.0"]]), received_at_ms=now_ms) is True
 
     # Capability CONTÍNUA default False: dados frescos são EXPERIMENTAIS e não elegíveis.
-    l2_payload = svc.get_metrics_payload(now_ms=now_ms + 50)
+    l2_payload = svc.get_metrics_payload(now_ms=now_ms + 50, **_live_clock())
     assert l2_payload["is_synchronized"] is True
     assert l2_payload["fresh_for_decision"] is True
     assert l2_payload["microprice"] is not None
@@ -97,7 +107,7 @@ def test_full_l2_to_compact_payload_and_unsynced_absence(monkeypatch):
 
     # Caminho elegível (capability True em teste): métricas L2 entram no payload.
     monkeypatch.setattr(cap, "CONTINUOUS_L2", True)
-    l2_payload_eligible = svc.get_metrics_payload(now_ms=now_ms + 50)
+    l2_payload_eligible = svc.get_metrics_payload(now_ms=now_ms + 50, **_live_clock())
     assert l2_payload_eligible["decision_eligible"] is True
     assert l2_payload_eligible["classification"] == "DECISION_ELIGIBLE"
     base_event["l2_microstructure"] = l2_payload_eligible
@@ -113,7 +123,7 @@ def test_full_l2_to_compact_payload_and_unsynced_absence(monkeypatch):
 
     # Após gap, payload compacto NÃO expõe microprice nem OFI antigos
     svc.on_depth_update(_delta(1010, 1012, 1009, now_ms + 100), received_at_ms=now_ms + 100)
-    stale_l2 = svc.get_metrics_payload(now_ms=now_ms + 100)
+    stale_l2 = svc.get_metrics_payload(now_ms=now_ms + 100, **_live_clock())
     assert stale_l2["is_synchronized"] is False
     assert stale_l2["microprice"] is None
     assert stale_l2["decision_eligible"] is False
@@ -160,7 +170,7 @@ def test_concurrent_updates_and_reads_no_deadlock():
     def reader():
         try:
             while not stop_flag.is_set():
-                p = svc.get_metrics_payload(now_ms=now_ms + 500)
+                p = svc.get_metrics_payload(now_ms=now_ms + 500, **_live_clock())
                 assert "is_synchronized" in p
         except Exception as exc:
             errors.append(exc)
