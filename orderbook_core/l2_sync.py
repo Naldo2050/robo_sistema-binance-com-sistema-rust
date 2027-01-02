@@ -292,6 +292,9 @@ class OrderBookSyncManager:
         self._last_u: int = 0
         self._last_event_time_ms: Optional[int] = None
         self._last_local_update_ms: Optional[int] = None
+        self._last_local_update_mono_ns: Optional[int] = None
+        self._last_applied_t_ms: Optional[int] = None
+        self._last_applied_e_ms: Optional[int] = None
         self._needs_resync: bool = False
         self._needs_depth_refresh: bool = False
         self._last_depth_resync_ms: int = 0
@@ -307,6 +310,9 @@ class OrderBookSyncManager:
         self._gap_count: int = 0
         self._resync_count: int = 0
         self._reconnect_count: int = 0
+        self._non_monotonic_t_count: int = 0
+        self._non_monotonic_e_count: int = 0
+        self._invalid_timestamp_events_count: int = 0
 
     # --- Propriedades ---
 
@@ -350,12 +356,44 @@ class OrderBookSyncManager:
                 return False
             return True
 
-    def is_stale(self, now_ms: Optional[int] = None) -> bool:
+    @property
+    def non_monotonic_t_count(self) -> int:
         with self._lock:
+            return self._non_monotonic_t_count
+
+    @property
+    def non_monotonic_e_count(self) -> int:
+        with self._lock:
+            return self._non_monotonic_e_count
+
+    @property
+    def invalid_timestamp_events_count(self) -> int:
+        with self._lock:
+            return self._invalid_timestamp_events_count
+
+    def get_stream_age_monotonic_ms(self, now_mono_ns: Optional[int] = None) -> Optional[int]:
+        """Idade do stream no relógio monotônico (imune a saltos do relógio de parede)."""
+        with self._lock:
+            if self._last_local_update_mono_ns is None:
+                return None
+            ref = int(now_mono_ns) if now_mono_ns is not None else time.monotonic_ns()
+            return max(0, (ref - self._last_local_update_mono_ns) // 1_000_000)
+
+    def is_stale(
+        self,
+        now_ms: Optional[int] = None,
+        *,
+        now_mono_ns: Optional[int] = None,
+    ) -> bool:
+        with self._lock:
+            if now_ms is None:
+                if self._last_local_update_mono_ns is None:
+                    return True
+                ref_mono = int(now_mono_ns) if now_mono_ns is not None else time.monotonic_ns()
+                return ((ref_mono - self._last_local_update_mono_ns) / 1_000_000.0) > self.max_staleness_ms
             if self._last_local_update_ms is None:
                 return True
-            ref = now_ms if now_ms is not None else int(time.time() * 1000)
-            return (ref - self._last_local_update_ms) > self.max_staleness_ms
+            return (now_ms - self._last_local_update_ms) > self.max_staleness_ms
 
     # --- Transições de ciclo de vida ---
 
@@ -367,6 +405,8 @@ class OrderBookSyncManager:
         with self._lock:
             self._sync_epoch += 1
             self._buffer.clear()
+            self._last_applied_t_ms = None
+            self._last_applied_e_ms = None
             self._state = SyncState.BUFFERING
             self._needs_resync = False
             self._last_error = None
@@ -378,6 +418,8 @@ class OrderBookSyncManager:
             self._sync_epoch += 1
             self._state = SyncState.DISCONNECTED
             self._buffer.clear()
+            self._last_applied_t_ms = None
+            self._last_applied_e_ms = None
             self._needs_resync = True
             self._last_error = reason
             logger.warning("L2Sync [%s] DISCONNECTED: %s", self.symbol, reason)
@@ -388,6 +430,8 @@ class OrderBookSyncManager:
             self._sync_epoch += 1
             self._reconnect_count += 1
             self._buffer.clear()
+            self._last_applied_t_ms = None
+            self._last_applied_e_ms = None
             self._state = SyncState.BUFFERING
             self._needs_resync = True
             self._last_error = None
@@ -406,6 +450,8 @@ class OrderBookSyncManager:
             self._sync_epoch += 1
             self._state = SyncState.RESYNCING
             self._buffer.clear()
+            self._last_applied_t_ms = None
+            self._last_applied_e_ms = None
             self._needs_resync = True
             self._resync_count += 1
             self._last_error = reason
@@ -505,6 +551,9 @@ class OrderBookSyncManager:
             self._last_snapshot_id = last_update_id
             self._last_u = last_update_id
             self._last_local_update_ms = int(time.time() * 1000)
+            self._last_local_update_mono_ns = time.monotonic_ns()
+            self._last_applied_t_ms = None
+            self._last_applied_e_ms = None
             snap_e = _parse_int(snapshot.get("E"))
             if snap_e is not None:
                 self._last_event_time_ms = snap_e
@@ -556,9 +605,19 @@ class OrderBookSyncManager:
                         return False
                 applied_cb = self._apply_event_locked(ev, is_bridge=(i == 0))
                 if applied_cb is None:
+                    self._sync_epoch += 1
                     self._state = SyncState.RESYNCING
                     self._resync_count += 1
                     self._needs_resync = True
+                    self._last_applied_t_ms = None
+                    self._last_applied_e_ms = None
+                    cb_err = self._on_resync_required
+                    err_msg = self._last_error or "invalid_replay_event"
+                    if cb_err is not None:
+                        try:
+                            cb_err(err_msg)
+                        except Exception as exc:
+                            logger.debug("L2Sync on_resync_required falhou: %s", exc)
                     return False
                 cb_events.append(applied_cb)
 
@@ -683,6 +742,26 @@ class OrderBookSyncManager:
             )
         return True, ""
 
+    def _validate_event_timestamps_locked(self, event: ParsedDepthEvent) -> Tuple[bool, Optional[str]]:
+        """F-8: valida timestamp T/E e monotonicidade ANTES de mutar o OrderBook."""
+        ex_ts, ts_source = resolve_exchange_timestamp(event)
+        if ex_ts is None or ts_source is None:
+            self._invalid_timestamp_events_count += 1
+            return False, "L2_INVALID_EVENT_TIMESTAMP"
+
+        t_raw = event.transaction_time_ms
+        e_raw = event.event_time_ms
+        t_valid = isinstance(t_raw, int) and not isinstance(t_raw, bool) and t_raw >= 1_000_000_000_000
+        e_valid = isinstance(e_raw, int) and not isinstance(e_raw, bool) and e_raw >= 1_000_000_000_000
+
+        if t_valid and self._last_applied_t_ms is not None and t_raw < self._last_applied_t_ms:
+            self._non_monotonic_t_count += 1
+            return False, "L2_NON_MONOTONIC_TX_TIME"
+        if e_valid and self._last_applied_e_ms is not None and e_raw < self._last_applied_e_ms:
+            self._non_monotonic_e_count += 1
+            return False, "L2_NON_MONOTONIC_EVENT_TIME"
+        return True, None
+
     def _apply_event_locked(
         self,
         event: ParsedDepthEvent,
@@ -697,7 +776,18 @@ class OrderBookSyncManager:
             ParsedDepthEvent,
         ]
     ]:
-        """Aplica delta ao OrderBook sob lock e valida integridade resultante."""
+        """Valida timestamps (F-8) e aplica delta ao OrderBook sob lock."""
+        ts_ok, ts_err = self._validate_event_timestamps_locked(event)
+        if not ts_ok:
+            self._last_error = ts_err
+            logger.warning(
+                "L2Sync [%s] rejeitou u=%s antes de alterar OrderBook: %s",
+                self.symbol,
+                event.final_update_id,
+                ts_err,
+            )
+            return None
+
         prev_g_bid, prev_g_ask = self.orderbook.get_guaranteed_depth_counts()
         prev_bids, prev_asks = self.orderbook.get_top_levels(self.callback_depth)
         new_bids_all, new_asks_all = self.orderbook.apply_validated_delta(
@@ -722,7 +812,11 @@ class OrderBookSyncManager:
 
         self._last_u = event.final_update_id
         self._last_local_update_ms = event.received_at_ms
-        if event.event_time_ms is not None:
+        self._last_local_update_mono_ns = time.monotonic_ns()
+        if event.transaction_time_ms is not None and event.transaction_time_ms >= 1_000_000_000_000:
+            self._last_applied_t_ms = event.transaction_time_ms
+        if event.event_time_ms is not None and event.event_time_ms >= 1_000_000_000_000:
+            self._last_applied_e_ms = event.event_time_ms
             self._last_event_time_ms = event.event_time_ms
         self._applied_events += 1
 
@@ -758,15 +852,22 @@ class OrderBookSyncManager:
 
     # --- Saúde / Diagnóstico ---
 
-    def get_health(self, now_ms: Optional[int] = None) -> SyncHealth:
+    def get_health(
+        self,
+        now_ms: Optional[int] = None,
+        *,
+        now_mono_ns: Optional[int] = None,
+    ) -> SyncHealth:
         with self._lock:
-            ref = now_ms if now_ms is not None else int(time.time() * 1000)
-            # Não oculta idade negativa (evento posterior a now_ms) com max(0, ...)
-            age_ms = (
-                ref - self._last_local_update_ms
-                if self._last_local_update_ms is not None
-                else None
-            )
+            if now_ms is None:
+                # F-3: relógio monotônico quando now_ms=None (imune a saltos de wall clock)
+                age_ms = self.get_stream_age_monotonic_ms(now_mono_ns=now_mono_ns)
+            else:
+                age_ms = (
+                    now_ms - self._last_local_update_ms
+                    if self._last_local_update_ms is not None
+                    else None
+                )
             is_valid = self.orderbook.is_valid()
             g_bid, g_ask = self.orderbook.get_guaranteed_depth_counts()
             return SyncHealth(

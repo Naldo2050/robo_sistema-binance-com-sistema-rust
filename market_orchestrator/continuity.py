@@ -64,6 +64,7 @@ class WindowEnvelope:
     enqueue_seq: int
     flush_kind: Optional[str] = None
     orderbook_freshness: Optional[Dict[str, Any]] = None
+    detected_at_mono_ns: Optional[int] = None
 
     @property
     def trade_count(self) -> int:

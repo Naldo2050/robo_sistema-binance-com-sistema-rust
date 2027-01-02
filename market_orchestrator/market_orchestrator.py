@@ -458,8 +458,11 @@ class EnhancedMarketBot:
         # para preservar contratos fail-closed até validação live).
         self.l2_service: Optional[Any] = None
         self._l2_task: Optional[asyncio.Task] = None
-        self._window_l2_snapshot_cache: Dict[int, Dict[str, Any]] = {}
+        self._window_l2_cache_lock = threading.RLock()
+        self._window_l2_snapshot_cache: Dict[Any, Dict[str, Any]] = {}
         self._window_l2_cache_epoch: Optional[int] = None
+        self._window_l2_cache_rev: Optional[int] = None
+        self._invalidated_l2_window_keys: Dict[Any, Dict[str, Any]] = {}
         if getattr(config, "ENABLE_CONTINUOUS_L2", False):
             try:
                 from orderbook_core.l2_runtime import L2MicrostructureService
@@ -1774,6 +1777,7 @@ class EnhancedMarketBot:
         enqueue_seq: int,
         flush_kind: Optional[str],
         blocking: bool,
+        detected_at_mono_ns: Optional[int] = None,
     ) -> bool:
         self._last_window_quality = quality
         self._record_window_quality(quality)
@@ -1791,6 +1795,7 @@ class EnhancedMarketBot:
             quality=quality,
             enqueue_seq=enqueue_seq,
             flush_kind=flush_kind,
+            detected_at_mono_ns=detected_at_mono_ns,
         )
 
         if self.window_processor is not None:
@@ -1902,6 +1907,7 @@ class EnhancedMarketBot:
                         enqueue_seq=job["enqueue_seq"],
                         flush_kind=job["flush_kind"],
                         blocking=job["blocking"],
+                        detected_at_mono_ns=job.get("detected_at_mono_ns"),
                     )
             except Exception as close_exc:
                 logging.error(
@@ -1978,6 +1984,8 @@ class EnhancedMarketBot:
             close_ms = self._next_boundary_ms(last_ts) if last_ts else 0
         close_ms = int(close_ms)
         open_ms = close_ms - self.window_ms
+        # F-9: instante monotônico exato da detecção do fechamento da janela
+        detected_at_mono_ns = time.monotonic_ns()
 
         # A janela sai do buffer corrente imediatamente após virar snapshot.
         self.window_data = []
@@ -2045,6 +2053,7 @@ class EnhancedMarketBot:
                     enqueue_seq=enqueue_seq,
                     flush_kind=flush_kind,
                     blocking=blocking,
+                    detected_at_mono_ns=detected_at_mono_ns,
                 )
 
             # Caminho assíncrono não bloqueante: congela continuidade na borda
@@ -2076,6 +2085,7 @@ class EnhancedMarketBot:
                         "enqueue_seq": enqueue_seq,
                         "fence": fence,
                         "coherence_timeout_ms": _coherence_timeout_ms,
+                        "detected_at_mono_ns": detected_at_mono_ns,
                     },
                 )
             )
@@ -2138,6 +2148,7 @@ class EnhancedMarketBot:
             enqueue_seq=enqueue_seq,
             flush_kind=flush_kind,
             blocking=blocking,
+            detected_at_mono_ns=detected_at_mono_ns,
         )
 
     def _process_signals(
@@ -2749,34 +2760,127 @@ class EnhancedMarketBot:
 
         EnhancedMarketBot._enrich_orderbook_metrics(signal, ob_event)
 
-        # Propaga snapshot L2 SOMENTE se decisoriamente elegível pelo contrato.
-        # Coleta experimental/desabilitada fica segregada em l2_experimental.
-        # Resultado único por janela: reutiliza o payload já capturado para close_ms
-        # pelo window_processor antes de fazer qualquer nova leitura, exceto se houve
-        # perda de sincronização ou troca de época.
+        # F-7: promoção única por (window_uid/close_ms, sync_epoch, invalidation_rev).
+        # Se houver invalidação antes da publicação, NÃO relê um estado elegível novo:
+        # promove o envelope fail-closed L2_WINDOW_INVALIDATED e remove métricas L2 já propagadas.
+        import copy as _l2_copy
+
+        _l2_window_key = signal.get("window_uid") or f"close:{int(close_ms)}"
+        _l2_cache_lock = getattr(self, "_window_l2_cache_lock", None)
+        if _l2_cache_lock is None:
+            _l2_cache_lock = threading.RLock()
+            self._window_l2_cache_lock = _l2_cache_lock
         _l2_svc_for_cache = getattr(self, "l2_service", None)
-        if _l2_svc_for_cache is not None:
-            _cur_epoch = _l2_svc_for_cache.sync_manager.sync_epoch
-            _cache_epoch = getattr(self, "_window_l2_cache_epoch", None)
+        _l2_invalidated_for_window: Optional[Dict[str, Any]] = None
+        _cached_l2: Optional[Dict[str, Any]] = None
+
+        with _l2_cache_lock:
+            _inv_map = getattr(self, "_invalidated_l2_window_keys", None)
+            if isinstance(_inv_map, dict) and _l2_window_key in _inv_map:
+                _l2_invalidated_for_window = _l2_copy.deepcopy(_inv_map[_l2_window_key])
+            else:
+                _win_l2_cache = getattr(self, "_window_l2_snapshot_cache", None)
+                if _l2_svc_for_cache is not None and hasattr(_l2_svc_for_cache, "get_guard_token"):
+                    _cur_epoch, _cur_rev, _cur_sync = _l2_svc_for_cache.get_guard_token()
+                    _cache_epoch = getattr(self, "_window_l2_cache_epoch", None)
+                    _cache_rev = getattr(self, "_window_l2_cache_rev", None)
+                    if (
+                        not _cur_sync
+                        or (_cache_epoch is not None and _cache_epoch != _cur_epoch)
+                        or (_cache_rev is not None and _cache_rev != _cur_rev)
+                    ):
+                        self.clear_window_l2_snapshot_cache()
+                        if _cache_epoch is not None or _cache_rev is not None:
+                            from orderbook_core.l2_runtime import build_window_invalidated_l2_payload
+
+                            _l2_invalidated_for_window = build_window_invalidated_l2_payload(
+                                getattr(self, "symbol", "UNKNOWN"),
+                                close_ms=close_ms,
+                                window_uid=signal.get("window_uid"),
+                                sync_epoch=_cur_epoch,
+                                invalidation_rev=_cur_rev,
+                            )
+                            if not isinstance(_inv_map, dict):
+                                _inv_map = {}
+                                self._invalidated_l2_window_keys = _inv_map
+                            _inv_map[_l2_window_key] = _l2_copy.deepcopy(_l2_invalidated_for_window)
+                            while len(_inv_map) > 32:
+                                _inv_map.pop(next(iter(_inv_map)))
+                if _l2_invalidated_for_window is None and isinstance(_win_l2_cache, dict):
+                    _cur_key = (
+                        (_l2_window_key, _l2_svc_for_cache.sync_manager.sync_epoch, _l2_svc_for_cache.invalidation_rev)
+                        if (_l2_svc_for_cache is not None and hasattr(_l2_svc_for_cache, "invalidation_rev"))
+                        else None
+                    )
+                    if _cur_key is not None and _cur_key in _win_l2_cache:
+                        _cached_l2 = _l2_copy.deepcopy(_win_l2_cache[_cur_key])
+                    elif close_ms is not None and int(close_ms) in _win_l2_cache:
+                        _cached_l2 = _l2_copy.deepcopy(_win_l2_cache[int(close_ms)])
+
+        if _l2_invalidated_for_window is not None:
+            from orderbook_core.l2_runtime import scrub_l2_from_window_containers
+
+            scrub_l2_from_window_containers(
+                signal=signal,
+                flow_metrics=flow_metrics if isinstance(flow_metrics, dict) else None,
+                macro_context=macro_context if isinstance(macro_context, dict) else None,
+                invalidated_payload=_l2_invalidated_for_window,
+            )
+            _l2_payload = None
+        else:
+            _l2_payload = (
+                signal.get("l2_microstructure")
+                or macro_context.get("l2_microstructure")
+                or (flow_metrics.get("l2_microstructure") if isinstance(flow_metrics, dict) else None)
+                or _cached_l2
+            )
+            # F-7: mesmo se o cache tiver sido limpo por callback + resync rápido antes de
+            # _enrich_signal entrar, não reutiliza payload de época/revisão anterior.
             if (
-                not _l2_svc_for_cache.sync_manager.is_synchronized
-                or (_cache_epoch is not None and _cache_epoch != _cur_epoch)
+                _l2_svc_for_cache is not None
+                and isinstance(_l2_payload, dict)
+                and hasattr(_l2_svc_for_cache, "get_guard_token")
             ):
-                self.clear_window_l2_snapshot_cache()
-        _win_l2_cache = getattr(self, "_window_l2_snapshot_cache", None)
-        _cached_l2 = (
-            _win_l2_cache.get(int(close_ms))
-            if (isinstance(_win_l2_cache, dict) and close_ms is not None)
-            else None
-        )
-        _l2_payload = (
-            signal.get("l2_microstructure")
-            or macro_context.get("l2_microstructure")
-            or (flow_metrics.get("l2_microstructure") if isinstance(flow_metrics, dict) else None)
-            or _cached_l2
-        )
+                _pe_epoch = _l2_payload.get("sync_epoch")
+                _pe_rev = _l2_payload.get("invalidation_rev")
+                _ne_epoch, _ne_rev, _ne_sync = _l2_svc_for_cache.get_guard_token()
+                if (
+                    not _ne_sync
+                    or (_pe_epoch is not None and _pe_epoch != _ne_epoch)
+                    or (_pe_rev is not None and _pe_rev != _ne_rev)
+                ):
+                    from orderbook_core.l2_runtime import (
+                        build_window_invalidated_l2_payload,
+                        scrub_l2_from_window_containers,
+                    )
+
+                    _l2_invalidated_for_window = build_window_invalidated_l2_payload(
+                        getattr(self, "symbol", "UNKNOWN"),
+                        close_ms=close_ms,
+                        window_uid=signal.get("window_uid"),
+                        sync_epoch=_ne_epoch,
+                        invalidation_rev=_ne_rev,
+                        decision_delay_ms=_l2_payload.get("decision_delay_ms"),
+                    )
+                    with _l2_cache_lock:
+                        _inv_map_e = getattr(self, "_invalidated_l2_window_keys", None)
+                        if not isinstance(_inv_map_e, dict):
+                            _inv_map_e = {}
+                            self._invalidated_l2_window_keys = _inv_map_e
+                        _inv_map_e[_l2_window_key] = _l2_copy.deepcopy(_l2_invalidated_for_window)
+                        while len(_inv_map_e) > 32:
+                            _inv_map_e.pop(next(iter(_inv_map_e)))
+                        self.clear_window_l2_snapshot_cache()
+                    scrub_l2_from_window_containers(
+                        signal=signal,
+                        flow_metrics=flow_metrics if isinstance(flow_metrics, dict) else None,
+                        macro_context=macro_context if isinstance(macro_context, dict) else None,
+                        invalidated_payload=_l2_invalidated_for_window,
+                    )
+                    _l2_payload = None
         if (
-            _l2_payload is None
+            _l2_invalidated_for_window is None
+            and _l2_payload is None
             and not isinstance(signal.get("l2_experimental"), dict)
             and hasattr(self, "get_l2_microstructure_payload")
         ):
@@ -2796,10 +2900,10 @@ class EnhancedMarketBot:
                     )
                 except Exception:
                     _l2_payload = None
-        elif _l2_payload is None and isinstance(signal.get("l2_experimental"), dict):
+        elif _l2_invalidated_for_window is None and _l2_payload is None and isinstance(signal.get("l2_experimental"), dict):
             signal.pop("l2_microstructure", None)
             signal["l2_decision_eligible"] = False
-        if isinstance(_l2_payload, dict):
+        if _l2_invalidated_for_window is None and isinstance(_l2_payload, dict):
             from orderbook_core.l2_contract import (
                 annotate_l2_payload,
                 is_l2_decision_eligible,
@@ -2808,7 +2912,7 @@ class EnhancedMarketBot:
 
             _l2_ann = annotate_l2_payload(_l2_payload) or _l2_payload
             if is_l2_decision_eligible(_l2_ann):
-                signal["l2_microstructure"] = _l2_ann
+                signal["l2_microstructure"] = _l2_copy.deepcopy(_l2_ann)
                 signal["l2_decision_eligible"] = True
             else:
                 signal.pop("l2_microstructure", None)
@@ -2816,7 +2920,7 @@ class EnhancedMarketBot:
                 if not isinstance(signal.get("l2_experimental"), dict):
                     _l2_seg = segregate_l2_diagnostic(_l2_ann)
                     if isinstance(_l2_seg, dict):
-                        signal["l2_experimental"] = _l2_seg
+                        signal["l2_experimental"] = _l2_copy.deepcopy(_l2_seg)
 
         # ====== Institutional Analytics ======
         if self.institutional_analytics is not None:
@@ -3062,6 +3166,48 @@ class EnhancedMarketBot:
             f"epoch_ms={signal.get('epoch_ms')} | "
             f"janela_numero={signal.get('janela_numero')}"
         )
+
+        # F-7: última barreira antes da publicação/persistência do sinal.
+        # Se o L2 foi invalidado entre a captura e a publicação, remove qualquer
+        # métrica L2 já propagada e publica o envelope L2_WINDOW_INVALIDATED.
+        _pub_l2_snap = signal.get("l2_microstructure")
+        if _l2_svc_for_cache is not None and isinstance(_pub_l2_snap, dict):
+            _pub_epoch = _pub_l2_snap.get("sync_epoch")
+            _pub_rev = _pub_l2_snap.get("invalidation_rev")
+            _now_epoch, _now_rev, _now_sync = _l2_svc_for_cache.get_guard_token()
+            if (
+                not _now_sync
+                or (_pub_epoch is not None and _pub_epoch != _now_epoch)
+                or (_pub_rev is not None and _pub_rev != _now_rev)
+            ):
+                from orderbook_core.l2_runtime import (
+                    build_window_invalidated_l2_payload,
+                    scrub_l2_from_window_containers,
+                )
+
+                _inv_pub = build_window_invalidated_l2_payload(
+                    getattr(self, "symbol", "UNKNOWN"),
+                    close_ms=close_ms,
+                    window_uid=signal.get("window_uid"),
+                    sync_epoch=_now_epoch,
+                    invalidation_rev=_now_rev,
+                    decision_delay_ms=_pub_l2_snap.get("decision_delay_ms"),
+                )
+                with _l2_cache_lock:
+                    _inv_map2 = getattr(self, "_invalidated_l2_window_keys", None)
+                    if not isinstance(_inv_map2, dict):
+                        _inv_map2 = {}
+                        self._invalidated_l2_window_keys = _inv_map2
+                    _inv_map2[_l2_window_key] = _l2_copy.deepcopy(_inv_pub)
+                    while len(_inv_map2) > 32:
+                        _inv_map2.pop(next(iter(_inv_map2)))
+                    self.clear_window_l2_snapshot_cache()
+                scrub_l2_from_window_containers(
+                    signal=signal,
+                    flow_metrics=flow_metrics if isinstance(flow_metrics, dict) else None,
+                    macro_context=macro_context if isinstance(macro_context, dict) else None,
+                    invalidated_payload=_inv_pub,
+                )
 
         signal["publish_disposition"] = "SIGNAL"
         self.event_bus.publish("signal", signal)
@@ -3495,14 +3641,27 @@ class EnhancedMarketBot:
                 logging.error(f"Erro ao verificar toques em zonas: {e}")
 
     def clear_window_l2_snapshot_cache(self) -> None:
-        """Limpa cache por janela L2 em gap, desconexão, reconexão ou troca de época."""
-        _cache = getattr(self, "_window_l2_snapshot_cache", None)
-        if isinstance(_cache, dict):
-            _cache.clear()
-        self._window_l2_cache_epoch = None
+        """Limpa cache por janela L2 em gap, desconexão, reconexão, troca de época ou invalidação."""
+        _lock = getattr(self, "_window_l2_cache_lock", None)
+        if _lock is None:
+            _lock = threading.RLock()
+            self._window_l2_cache_lock = _lock
+        with _lock:
+            _cache = getattr(self, "_window_l2_snapshot_cache", None)
+            if isinstance(_cache, dict):
+                _cache.clear()
+            self._window_l2_cache_epoch = None
+            self._window_l2_cache_rev = None
 
     def get_l2_microstructure_payload(
-        self, now_ms: Optional[int] = None
+        self,
+        now_ms: Optional[int] = None,
+        *,
+        window_detected_mono_ns: Optional[int] = None,
+        max_decision_delay_ms: Optional[int] = None,
+        local_now_mono_ns: Optional[int] = None,
+        require_finalized: bool = False,
+        replay_mode: str = "LIVE",
     ) -> Dict[str, Any]:
         """Retorna snapshot consistente de microestrutura L2 (ativo ou explicitamente desabilitado)."""
         from orderbook_core.l2_contract import annotate_l2_payload
@@ -3515,7 +3674,14 @@ class EnhancedMarketBot:
                 now_ms=now_ms,
                 reason="L2_SERVICE_DISABLED",
             )
-        payload = l2_svc.get_metrics_payload(now_ms=now_ms)
+        payload = l2_svc.get_metrics_payload(
+            now_ms=now_ms,
+            window_detected_mono_ns=window_detected_mono_ns,
+            max_decision_delay_ms=max_decision_delay_ms,
+            local_now_mono_ns=local_now_mono_ns,
+            require_finalized=require_finalized,
+            replay_mode=replay_mode,
+        )
         return annotate_l2_payload(payload) or payload
 
     def _update_histories(

@@ -1595,14 +1595,14 @@ Implementacao de blindagem contra corrupcao de dados, poison pills e falhas de i
 | Caminho | Responsabilidade |
 |---------|------------------|
 | `ESTRUTURA_PASTAS.md` | Mapa resumido da hierarquia de pastas do repositorio. |
-| `config/settings.py` | Parametros globais de configuracao do sistema, incluindo a flag opt-in `ENABLE_CONTINUOUS_L2`. |
+| `config/settings.py` | Parametros globais de configuracao do sistema, incluindo a flag opt-in `ENABLE_CONTINUOUS_L2` e `L2_MAX_DECISION_DELAY_MS` (orcamento experimental de atraso decisorio L2). |
 | `orderbook_core/__init__.py` | Exportacoes publicas dos componentes do pacote `orderbook_core`. |
 | `orderbook_core/orderbook.py` | Motor incremental do livro de ofertas L2 com rastreamento de fronteiras de snapshot/poda e profundidade garantida por lado. |
-| `orderbook_core/l2_sync.py` | Maquina de estados de sincronizacao do Diff Depth Binance USD-M Futures (`U`, `u`, `pu`, epocas de snapshot e cooldown de resync). |
+| `orderbook_core/l2_sync.py` | Maquina de estados de sincronizacao do Diff Depth Binance USD-M Futures (`U`, `u`, `pu`, epocas de snapshot, cooldown de resync, validacao de timestamps/monotonicidade antes de alterar o `OrderBook` e idade de stream via `time.monotonic_ns()`). |
 | `orderbook_core/l2_stream.py` | Cliente assincrono de snapshot REST e stream WebSocket Diff Depth para alimentacao do sincronizador L2. |
 | `orderbook_core/microstructure.py` | Calculo de Microprice, serie temporal limitada (`microprice_history`) e OFI multinivel rank-based (`Top 5/10/20`) por janela temporal. |
-| `orderbook_core/l2_runtime.py` | Servico `L2MicrostructureService` e montagem dos payloads L2 continuos, desabilitados (`build_disabled_l2_payload`) e indisponiveis por falha operacional (`build_unavailable_l2_payload`). |
-| `orderbook_core/l2_contract.py` | Contrato central de classificacao de elegibilidade L2 e segregacao diagnostica (`l2_experimental`). |
+| `orderbook_core/l2_runtime.py` | Servico `L2MicrostructureService` (guarda `(sync_epoch, invalidation_rev)`, orcamento monotônico de atraso decisorio e modos `LIVE` / `LIVE_REPLAY_FAITHFUL` / `RESEARCH_FINAL`), payloads fail-closed (`build_disabled_l2_payload`, `build_unavailable_l2_payload`, `build_window_invalidated_l2_payload`), limpeza de containers (`scrub_l2_from_window_containers`) e replay fiel ao vivo (`replay_l2_decision_faithful`). |
+| `orderbook_core/l2_contract.py` | Contrato central de classificacao de elegibilidade L2 (`DECISION_ELIGIBLE`, `EXPERIMENTAL_NON_ELIGIBLE`, `DISABLED`, `RESEARCH_FINAL`) e segregacao diagnostica (`l2_experimental`). |
 | `flow_analyzer/absorption.py` | Detector canonico de absorcao por esforco versus resposta (`effort_response_v2`), persistencia e evidencia L2 elegivel. |
 | `flow_analyzer/core.py` | Orquestracao de metricas continuas de fluxo de trades e calibracao causal de amplitude para absorcao. |
 | `data_processing/data_handler.py` | Construcao de eventos de mercado e metadados informativos de metodo/unidade do indice legado de absorcao (`create_absorption_event`). |
@@ -1610,14 +1610,15 @@ Implementacao de blindagem contra corrupcao de dados, poison pills e falhas de i
 | `institutional/order_flow_imbalance.py` | Analisador institucional auxiliar de desequilibrio de fluxo de trades (`TradeFlowImbalance`). |
 | `events/event_bus.py` | Barramento assincrono de eventos com preservacao de tipos booleanos e payloads estruturados. |
 | `common/ai_payload_optimizer.py` | Otimizador legado de payload para IA com extracao filtrada por elegibilidade de `abs_idx`. |
-| `market_orchestrator/market_orchestrator.py` | Ciclo de vida do `EnhancedMarketBot`, integracao do `L2MicrostructureService` e enriquecimento de sinais (`_enrich_signal`). |
-| `market_orchestrator/windows/window_processor.py` | Processamento de fechamento de janela, leitura do snapshot L2 e roteamento entre caminho decisorio e diagnostico. |
+| `market_orchestrator/continuity.py` | `ContinuityTracker`, `WindowEnvelope` (incluindo `detected_at_mono_ns` para medicao monotônica de atraso decisorio) e carimbo de qualidade por janela. |
+| `market_orchestrator/market_orchestrator.py` | Ciclo de vida do `EnhancedMarketBot`, captura de `detected_at_mono_ns`, integracao do `L2MicrostructureService`, cache L2 sincronizado (`_window_l2_cache_lock`) e barreira fail-closed `L2_WINDOW_INVALIDATED` em `_enrich_signal` antes da publicacao e persistencia. |
+| `market_orchestrator/windows/window_processor.py` | Processamento de fechamento de janela, leitura causal com atraso monotônico, promocao unica por `(window_uid/close_ms, sync_epoch, invalidation_rev)`, limpeza em invalidacao antes de `_process_signals` / `FeatureStore` e roteamento entre caminho decisorio e diagnostico. |
 | `market_orchestrator/signals/signal_processor.py` | Processamento e enriquecimento contextual de sinais emitidos pelo orquestrador. |
 | `market_orchestrator/analysis/institutional_analytics.py` | Agregador de analises institucionais por janela (estrutura, perfil, zonas e `microprice_dynamics`). |
 | `market_orchestrator/ai/ai_payload_builder.py` | Construtor de payload completo da IA com injecao opcional e elegivel de `microprice_dynamics` em `orderbook_context`. |
-| `market_orchestrator/ai/payload_builder_compact.py` | Construtor do payload compacto da IA com campos L2 elegiveis, `mp_series`, `mp_dyn` (alinhado a serie), `abs_idx` e `abs_cont` fail-closed e motivos de indisponibilidade. |
+| `market_orchestrator/ai/payload_builder_compact.py` | Construtor do payload compacto da IA com campos L2 elegiveis, `mp_series`, `mp_dyn` (alinhado a serie), metadados compactos (`l2_ts_src`, `l2_prov`, `l2_fin`, `l2_dd_ms`, `l2_replay`), `abs_idx` e `abs_cont` fail-closed e motivos de indisponibilidade. |
 | `market_orchestrator/ai/payload_sections/skill_bridge.py` | Ponte de skills analiticas read-only sobre payload compacto (`AbsorptionStrengthSkill` preserva `None` para `abs_cont` ausente e `0.0` valido). |
-| `market_orchestrator/ai/analyzer_qwen.py` | Analisador IA live, filtro de resumo Groq (`_build_groq_payload_summary`, encaminhando absorcao elegivel, metadados de estado/idade L2 e `mp_series`/`mp_dyn` sob `l2_eligible=True`) e prompt alinhado aos campos enviados. |
+| `market_orchestrator/ai/analyzer_qwen.py` | Analisador IA live, filtro de resumo Groq (`_build_groq_payload_summary`, encaminhando absorcao elegivel, metadados de estado/idade/fonte/provisorio/atraso/replay L2 e `mp_series`/`mp_dyn` sob `l2_eligible=True`) e prompt alinhado aos campos enviados. |
 | `market_orchestrator/ai/payload_compressor_v3.py` | Compressor v3 de payload para LLM (usado em testes e diagnosticos) com filtragem de elegibilidade decisoria para `abs_idx` e `cont_prob`. |
 | `tests/unit/test_l2_sync.py` | Testes unitarios da maquina de estados de sincronizacao L2. |
 | `tests/unit/test_l2_hardening.py` | Testes unitarios de profundidade garantida, epocas de snapshot, anti-loop de resync e invariantes do livro. |
@@ -1625,7 +1626,7 @@ Implementacao de blindagem contra corrupcao de dados, poison pills e falhas de i
 | `tests/unit/test_l2_integration_concurrency.py` | Testes unitarios de concorrencia, leitura consistente e ciclo de vida do servico L2. |
 | `tests/unit/test_absorption_unified.py` | Testes unitarios do detector de absorcao `effort_response_v2` e calibracao causal. |
 | `tests/unit/test_market_structure_sweep_flow.py` | Testes unitarios de estrutura de mercado, Liquidity Sweep, rejeicao/follow-through e causalidade. |
-| `tests/unit/test_l2_contracts_round2.py` | Testes unitarios dos contratos de absorcao (`abs_idx`), serie temporal de microprice e falha de snapshot L2. |
+| `tests/unit/test_l2_contracts_round2.py` | Testes unitarios e de contrato para absorcao (`abs_idx`), microprice, falha de snapshot L2 e criterios F-7/F-8/F-9/F-10/F-3 (invalidacao, integridade pre-`OrderBook`, atraso monotônico, replay fiel vs `RESEARCH_FINAL` e saltos de wall clock). |
 | `tests/integration/test_l2_e2e_window_pipeline.py` | Testes de integracao ponta a ponta do pipeline de janelas com transporte L2 simulado. |
 | `tests/integration/test_l2_ab_isolation.py` | Testes de integracao comparativos A/B de isolamento entre coleta experimental L2 e caminho decisorio/IA. |
 | `tests/integration/test_continuity_replay_ab.py` | Testes de integracao de replay historico A/B de continuidade. |

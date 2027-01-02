@@ -30,6 +30,9 @@ ORDERBOOK_SYNC_TIMEOUT_SEC = 1.5   # Timeout para fetch síncrono no fechamento 
 # L2 contínuo (microestrutura): opt-in explícito, default desligado.
 # Capability CONTINUOUS_L2 permanece False até validação live prolongada completa.
 ENABLE_CONTINUOUS_L2 = parse_env_bool("ENABLE_CONTINUOUS_L2", default=False)
+# Orçamento experimental de atraso decisório L2 (ms, time.monotonic() desde a detecção do close).
+# Justificativa: máximo observado no soak read-only de 2 h foi 2476 ms (ainda não validado para produção).
+L2_MAX_DECISION_DELAY_MS = max(0, int(os.getenv("L2_MAX_DECISION_DELAY_MS", "3000")))
 
 # CONFIGURAÇÕES DE WEBSOCKET ORDERBOOK (HABILITADO)
 ORDERBOOK_WS_ENABLED = True  # ✅ Habilitado para WebSocket

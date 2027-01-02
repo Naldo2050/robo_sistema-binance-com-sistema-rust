@@ -15,6 +15,7 @@ de payloads da IA, garantindo que:
 
 from __future__ import annotations
 
+import copy
 import logging
 import math
 import time
@@ -22,7 +23,11 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any, Deque, Dict, Optional, Sequence, Tuple
 
-from .l2_contract import annotate_l2_payload, is_l2_decision_eligible
+from .l2_contract import (
+    annotate_l2_payload,
+    is_l2_decision_eligible,
+    segregate_l2_diagnostic,
+)
 from .l2_stream import BinanceFuturesL2Stream
 from .l2_sync import (
     OrderBookSyncManager,
@@ -38,6 +43,178 @@ from .microstructure import (
 from .orderbook import OrderBook
 
 logger = logging.getLogger(__name__)
+
+L2_REPLAY_MODE_LIVE = "LIVE"
+L2_REPLAY_MODE_FAITHFUL = "LIVE_REPLAY_FAITHFUL"
+L2_REPLAY_MODE_RESEARCH_FINAL = "RESEARCH_FINAL"
+# Orçamento experimental padrão (justificado pelo máximo de 2476 ms no soak de 2 h;
+# não validado para produção).
+DEFAULT_L2_MAX_DECISION_DELAY_MS = 3000
+
+
+def _default_max_decision_delay_ms() -> int:
+    try:
+        import config as _cfg
+
+        return max(0, int(getattr(_cfg, "L2_MAX_DECISION_DELAY_MS", DEFAULT_L2_MAX_DECISION_DELAY_MS)))
+    except Exception:
+        return DEFAULT_L2_MAX_DECISION_DELAY_MS
+
+
+def build_window_invalidated_l2_payload(
+    symbol: str,
+    *,
+    close_ms: Optional[int] = None,
+    window_uid: Optional[str] = None,
+    sync_epoch: Optional[int] = None,
+    invalidation_rev: Optional[int] = None,
+    decision_delay_ms: Optional[int] = None,
+    reason: str = "L2_WINDOW_INVALIDATED",
+    replay_mode: str = L2_REPLAY_MODE_LIVE,
+) -> Dict[str, Any]:
+    """Envelope fail-closed para janela L2 invalidada antes da promoção/publicação (F-7)."""
+    payload = build_unavailable_l2_payload(
+        symbol,
+        now_ms=close_ms,
+        reason=reason,
+        enabled=True,
+        sync_state="RESYNCING",
+    )
+    payload.update(
+        {
+            "window_uid": window_uid,
+            "close_ms": int(close_ms) if close_ms is not None else None,
+            "sync_epoch": sync_epoch,
+            "invalidation_rev": invalidation_rev,
+            "decision_delay_ms": decision_delay_ms,
+            "consumption_delay_ms": decision_delay_ms,
+            "replay_mode": replay_mode,
+            "research_only": replay_mode == L2_REPLAY_MODE_RESEARCH_FINAL,
+            "faithful_live_replay": False,
+        }
+    )
+    return annotate_l2_payload(payload) or payload
+
+
+def scrub_l2_from_window_containers(
+    *,
+    signal: Optional[Dict[str, Any]] = None,
+    flow_metrics: Optional[Dict[str, Any]] = None,
+    macro_context: Optional[Dict[str, Any]] = None,
+    features: Optional[Dict[str, Any]] = None,
+    features_meta: Optional[Dict[str, Any]] = None,
+    invalidated_payload: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Remove qualquer métrica L2 elegível previamente propagada em todos os destinos da janela (F-7)."""
+    inv_diag = (
+        segregate_l2_diagnostic(invalidated_payload)
+        if isinstance(invalidated_payload, dict)
+        else None
+    )
+    reason = (
+        str(invalidated_payload.get("unavailable_reason") or "L2_WINDOW_INVALIDATED")
+        if isinstance(invalidated_payload, dict)
+        else "L2_WINDOW_INVALIDATED"
+    )
+    if isinstance(flow_metrics, dict):
+        flow_metrics.pop("l2_microstructure", None)
+        if "l2_ofi_normalized" in flow_metrics:
+            flow_metrics["l2_ofi_normalized"] = None
+        abs_blk = flow_metrics.get("absorption_analysis")
+        if isinstance(abs_blk, dict):
+            cur_abs = abs_blk.get("current_absorption")
+            if isinstance(cur_abs, dict):
+                cur_abs.pop("l2_defense_score", None)
+                if cur_abs.get("l2_evidence_used") is True:
+                    cur_abs["l2_evidence_used"] = False
+                    cur_abs["l2_evidence_status"] = reason
+    if isinstance(macro_context, dict):
+        macro_context.pop("l2_microstructure", None)
+    if isinstance(features, dict):
+        features.pop("l2_microstructure", None)
+    if isinstance(features_meta, dict):
+        features_meta.update(
+            {
+                "l2_fresh_for_decision": False,
+                "l2_decision_eligible": False,
+                "l2_unavailable_reason": reason,
+                "l2_eligibility_reason": reason,
+                "l2_classification": (
+                    inv_diag.get("classification") if isinstance(inv_diag, dict) else "EXPERIMENTAL_NON_ELIGIBLE"
+                ),
+            }
+        )
+        if isinstance(invalidated_payload, dict):
+            if invalidated_payload.get("sync_epoch") is not None:
+                features_meta["l2_sync_epoch"] = invalidated_payload.get("sync_epoch")
+            if invalidated_payload.get("invalidation_rev") is not None:
+                features_meta["l2_invalidation_rev"] = invalidated_payload.get("invalidation_rev")
+            if invalidated_payload.get("decision_delay_ms") is not None:
+                features_meta["l2_decision_delay_ms"] = invalidated_payload.get("decision_delay_ms")
+    if isinstance(signal, dict):
+        signal.pop("l2_microstructure", None)
+        signal["l2_decision_eligible"] = False
+        if isinstance(inv_diag, dict):
+            signal["l2_experimental"] = copy.deepcopy(inv_diag)
+        ia_blk = signal.get("institutional_analytics")
+        if isinstance(ia_blk, dict):
+            ia_blk.pop("microprice_dynamics", None)
+        fluxo = signal.get("fluxo_continuo")
+        if isinstance(fluxo, dict):
+            fluxo.pop("l2_microstructure", None)
+            if "l2_ofi_normalized" in fluxo:
+                fluxo["l2_ofi_normalized"] = None
+            abs_s = fluxo.get("absorption_analysis")
+            if isinstance(abs_s, dict):
+                cur_abs_s = abs_s.get("current_absorption")
+                if isinstance(cur_abs_s, dict):
+                    cur_abs_s.pop("l2_defense_score", None)
+                    if cur_abs_s.get("l2_evidence_used") is True:
+                        cur_abs_s["l2_evidence_used"] = False
+                        cur_abs_s["l2_evidence_status"] = reason
+
+
+def replay_l2_decision_faithful(saved_event: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """F-10: replay fiel da decisão reutilizando exatamente o payload salvo ao vivo.
+
+    Nunca recalcula o estado sobre logs futuros. Diferente de ``RESEARCH_FINAL``,
+    preserva valores, ``is_provisional``, ``is_finalized``, ``timestamp_source``,
+    ``decision_delay_ms`` e elegibilidade exatamente como foram consumidos ao vivo.
+    """
+    if not isinstance(saved_event, dict):
+        out = build_unavailable_l2_payload(
+            "UNKNOWN",
+            reason="L2_LIVE_PAYLOAD_MISSING",
+            enabled=False,
+            sync_state="DISABLED",
+        )
+        out["replay_mode"] = L2_REPLAY_MODE_FAITHFUL
+        out["faithful_live_replay"] = True
+        out["research_only"] = False
+        return out
+
+    live_payload = saved_event.get("l2_microstructure")
+    if not isinstance(live_payload, dict):
+        live_payload = saved_event.get("l2_experimental")
+    if not isinstance(live_payload, dict):
+        out = build_unavailable_l2_payload(
+            str(saved_event.get("symbol") or "UNKNOWN"),
+            now_ms=saved_event.get("epoch_ms"),
+            reason="L2_LIVE_PAYLOAD_MISSING",
+            enabled=False,
+            sync_state="DISABLED",
+        )
+        out["replay_mode"] = L2_REPLAY_MODE_FAITHFUL
+        out["faithful_live_replay"] = True
+        out["research_only"] = False
+        return out
+
+    replayed = copy.deepcopy(live_payload)
+    replayed["replay_mode"] = L2_REPLAY_MODE_FAITHFUL
+    replayed["faithful_live_replay"] = True
+    replayed["research_only"] = False
+    replayed["replayed_from_live"] = True
+    return replayed
 
 _DepthStateTuple = Tuple[int, bool, Optional[str]]
 _WindowStateTuple = Tuple[int, float, bool, Optional[str], int, float, float, Optional[float], Optional[float]]
@@ -281,6 +458,7 @@ class L2MicrostructureService:
         distance_weight_alpha: float = 0.5,
         max_staleness_ms: int = 5000,
         max_causal_age_ms: Optional[int] = None,
+        max_decision_delay_ms: Optional[int] = None,
         max_state_history: int = 2000,
         min_depth_resync_cooldown_ms: int = 10_000,
         require_pu: bool = True,
@@ -294,6 +472,11 @@ class L2MicrostructureService:
             if max_causal_age_ms is not None
             else self.max_staleness_ms
         )
+        self.max_decision_delay_ms: int = (
+            max(0, int(max_decision_delay_ms))
+            if max_decision_delay_ms is not None
+            else _default_max_decision_delay_ms()
+        )
         self.max_state_history: int = max(1, int(max_state_history))
         eff_snap_limit = (
             int(snapshot_limit)
@@ -305,12 +488,8 @@ class L2MicrostructureService:
 
         self._state_history: Deque[L2StateSnapshot] = deque(maxlen=self.max_state_history)
         self._state_history_epoch: Optional[int] = None
-        # F-2 / F-6: rastreamento de monotonicidade (T e E) e invalidação por timestamp ausente/inválido
-        self._last_applied_t_ms: Optional[int] = None
-        self._last_applied_e_ms: Optional[int] = None
-        self._non_monotonic_t_count: int = 0
-        self._non_monotonic_e_count: int = 0
-        self._invalid_timestamp_events_count: int = 0
+        # F-7: revisão monotônica incrementada em qualquer limpeza/invalidação do estado causal
+        self._invalidation_rev: int = 0
         self._causal_state_invalid_reason: Optional[str] = None
         self._cache_invalidators: list = []
 
@@ -339,6 +518,20 @@ class L2MicrostructureService:
             snapshot_limit=eff_snap_limit,
         )
 
+    @property
+    def invalidation_rev(self) -> int:
+        with self.sync_manager._lock:
+            return self._invalidation_rev
+
+    def get_guard_token(self) -> Tuple[int, int, bool]:
+        """Retorna ``(sync_epoch, invalidation_rev, is_synchronized)`` sob lock (F-7)."""
+        with self.sync_manager._lock:
+            return (
+                self.sync_manager._sync_epoch,
+                self._invalidation_rev,
+                self.sync_manager.is_synchronized,
+            )
+
     def register_cache_invalidator(self, callback: Any) -> None:
         """Registra callback idempotente chamado sempre que o estado causal é limpo/invalidado."""
         if callable(callback) and callback not in self._cache_invalidators:
@@ -354,15 +547,15 @@ class L2MicrostructureService:
     def _clear_state_history_locked(self, new_epoch: Optional[int] = None) -> None:
         self._state_history.clear()
         self._state_history_epoch = new_epoch
-        self._last_applied_t_ms = None
-        self._last_applied_e_ms = None
+        self._invalidation_rev += 1
         self._causal_state_invalid_reason = None
         self._notify_cache_invalidators()
 
     def _invalidate_causal_state_locked(self, reason: str, current_epoch: int) -> None:
-        """Invalida todo o estado causal retido até chegar novo evento confiável (F-2 / F-6)."""
+        """Invalida todo o estado causal retido e exige resync antes de nova elegibilidade (F-7 / F-8)."""
         self._state_history.clear()
         self._state_history_epoch = current_epoch
+        self._invalidation_rev += 1
         self._causal_state_invalid_reason = reason
         self.tracker.mark_unsynchronized()
         self._notify_cache_invalidators()
@@ -387,53 +580,22 @@ class L2MicrostructureService:
             elif self._state_history_epoch is None:
                 self._state_history_epoch = current_epoch
 
-            # F-6: evento aplicado sem timestamp T/E válido invalida o estado causal
-            # até chegar um novo estado confiável (relógio local nunca decide causalidade).
+            # F-8: validação primária ocorre em OrderBookSyncManager._apply_event_locked
+            # antes de alterar o OrderBook. Se algum caller direto invocar _on_sync_update
+            # sem timestamp válido, falha fechado e exige resync (não reabilita sozinho).
             if ex_ts is None or ts_source is None:
-                self._invalid_timestamp_events_count += 1
+                self.sync_manager._invalid_timestamp_events_count += 1
                 self._invalidate_causal_state_locked("L2_INVALID_EVENT_TIMESTAMP", current_epoch)
+                self.sync_manager.trigger_resync("L2_INVALID_EVENT_TIMESTAMP")
                 logger.warning(
-                    "L2Service [%s] update u=%s sem T/E válido; estado causal invalidado até novo evento confiável",
+                    "L2Service [%s] update u=%s sem T/E válido; exigindo resync",
                     self.symbol,
                     event.final_update_id,
                 )
                 return
 
-            # F-2: regressão temporal em T ou E é tratada como fail-closed e contabilizada.
-            t_raw = event.transaction_time_ms
-            e_raw = event.event_time_ms
-            t_valid = isinstance(t_raw, int) and not isinstance(t_raw, bool) and t_raw >= 1_000_000_000_000
-            e_valid = isinstance(e_raw, int) and not isinstance(e_raw, bool) and e_raw >= 1_000_000_000_000
-            if t_valid and self._last_applied_t_ms is not None and t_raw < self._last_applied_t_ms:
-                self._non_monotonic_t_count += 1
-                self._invalidate_causal_state_locked("L2_NON_MONOTONIC_TX_TIME", current_epoch)
-                logger.warning(
-                    "L2Service [%s] T regrediu (%d < %d) em u=%s; estado causal invalidado",
-                    self.symbol,
-                    t_raw,
-                    self._last_applied_t_ms,
-                    event.final_update_id,
-                )
-                return
-            if e_valid and self._last_applied_e_ms is not None and e_raw < self._last_applied_e_ms:
-                self._non_monotonic_e_count += 1
-                self._invalidate_causal_state_locked("L2_NON_MONOTONIC_EVENT_TIME", current_epoch)
-                logger.warning(
-                    "L2Service [%s] E regrediu (%d < %d) em u=%s; estado causal invalidado",
-                    self.symbol,
-                    e_raw,
-                    self._last_applied_e_ms,
-                    event.final_update_id,
-                )
-                return
-
-            # Novo evento válido e monotônico restaura confiabilidade causal
             if self._causal_state_invalid_reason is not None:
-                self._causal_state_invalid_reason = None
-            if t_valid:
-                self._last_applied_t_ms = t_raw
-            if e_valid:
-                self._last_applied_e_ms = e_raw
+                return
 
             with self.tracker._lock:
                 upd_res = self.tracker.on_book_update(
@@ -579,13 +741,10 @@ class L2MicrostructureService:
         is_finalized: bool = False,
         is_provisional: bool = False,
         finalized_by_exchange_ts_ms: Optional[int] = None,
+        decision_delay_ms: Optional[int] = None,
+        max_decision_delay_ms: Optional[int] = None,
+        replay_mode: str = L2_REPLAY_MODE_LIVE,
     ) -> Dict[str, Any]:
-        # F-1: atraso de consumo em campo separado, sem alterar age_ms.
-        consumption_delay_ms = (
-            wall_ms - ref_close_ms
-            if ref_close_ms is not None
-            else None
-        )
         payload = {
             "symbol": self.symbol,
             "source": "binance_futures_l2_ws",
@@ -616,15 +775,21 @@ class L2MicrostructureService:
             "timestamp_ms": timestamp_ms,
             "timestamp_source": timestamp_source,
             "consumed_at_ms": ref_close_ms if ref_close_ms is not None else wall_ms,
-            "consumption_delay_ms": consumption_delay_ms,
+            "decision_delay_ms": decision_delay_ms,
+            "max_decision_delay_ms": max_decision_delay_ms,
+            "consumption_delay_ms": decision_delay_ms,
             "age_ms": age_ms,
             "exchange_age_ms": exchange_age_ms,
             "local_stream_age_ms": health.age_ms,
             "sync_epoch": current_epoch,
+            "invalidation_rev": self._invalidation_rev,
             "last_update_id": last_update_id,
-            "non_monotonic_t_count": self._non_monotonic_t_count,
-            "non_monotonic_e_count": self._non_monotonic_e_count,
-            "invalid_timestamp_events_count": self._invalid_timestamp_events_count,
+            "replay_mode": replay_mode,
+            "research_only": replay_mode == L2_REPLAY_MODE_RESEARCH_FINAL,
+            "faithful_live_replay": replay_mode == L2_REPLAY_MODE_FAITHFUL,
+            "non_monotonic_t_count": self.sync_manager.non_monotonic_t_count,
+            "non_monotonic_e_count": self.sync_manager.non_monotonic_e_count,
+            "invalid_timestamp_events_count": self.sync_manager.invalid_timestamp_events_count,
             "metric_type": "continuous_l2_microstructure",
         }
         return annotate_l2_payload(payload) or payload
@@ -634,39 +799,51 @@ class L2MicrostructureService:
         now_ms: Optional[int] = None,
         *,
         local_now_ms: Optional[int] = None,
+        local_now_mono_ns: Optional[int] = None,
         require_finalized: bool = False,
+        window_detected_mono_ns: Optional[int] = None,
+        max_decision_delay_ms: Optional[int] = None,
+        replay_mode: str = L2_REPLAY_MODE_LIVE,
     ) -> Dict[str, Any]:
         """Snapshot consistente e causal para pipeline quantitativo e IA.
 
-        Separação estrita de relógios:
-        - **Stream parado** é detectado exclusivamente no relógio local
-          (``local_now_ms`` vs ``_last_local_update_ms``).
+        Separação estrita de relógios (F-3 / F-9):
+        - **Stream parado** (quando ``local_now_ms`` não é injetado): avaliado
+          exclusivamente via ``time.monotonic_ns()`` (imune a saltos de wall clock).
         - **Causalidade e obsolescência da janela** (quando ``now_ms=close_ms`` é
-          informado) são avaliadas exclusivamente no relógio da exchange
-          (``L2StateSnapshot.exchange_ts_ms <= close_ms`` e
-          ``close_ms - exchange_ts_ms <= max_causal_age_ms``).
-        - ``consumption_delay_ms`` (``wall_ms - close_ms``) expõe o atraso de
-          consumo sem alterar ``age_ms``.
-        - Quando ``require_finalized=True`` em modo causal, exige que já tenha
-          chegado um evento na época corrente com ``exchange_ts_ms > close_ms``;
-          antes disso retorna provisório/não elegível (``L2_WINDOW_PROVISIONAL``)
-          sem bloquear o loop.
+          informado): avaliadas exclusivamente no relógio da exchange
+          (``exchange_ts_ms <= close_ms`` e ``close_ms - exchange_ts_ms <= max_causal_age_ms``).
+        - **Atraso de decisão** (F-9): medido via ``time.monotonic_ns()`` desde
+          ``window_detected_mono_ns`` (nunca ``wall_ms - close_ms``).
+        - **Replay** (F-10): ``RESEARCH_FINAL`` é explicitamente marcado com
+          ``research_only=True`` e ``faithful_live_replay=False``.
         """
         causal_mode = now_ms is not None
         ref_close_ms = int(now_ms) if causal_mode else None
+        use_mono_for_stream = local_now_ms is None
+        mono_now = int(local_now_mono_ns) if local_now_mono_ns is not None else time.monotonic_ns()
         wall_ms = int(local_now_ms) if local_now_ms is not None else int(time.time() * 1000)
-        consumption_delay_ms = (
-            wall_ms - ref_close_ms
-            if (causal_mode and ref_close_ms is not None)
+        eff_max_delay_ms = (
+            max(0, int(max_decision_delay_ms))
+            if max_decision_delay_ms is not None
+            else self.max_decision_delay_ms
+        )
+        decision_delay_ms = (
+            max(0, (mono_now - int(window_detected_mono_ns)) // 1_000_000)
+            if (causal_mode and window_detected_mono_ns is not None)
             else None
         )
 
         with self.sync_manager._lock:
             current_epoch = self.sync_manager._sync_epoch
-            health = self.sync_manager.get_health(now_ms=wall_ms)
+            if use_mono_for_stream:
+                health = self.sync_manager.get_health(now_ms=None, now_mono_ns=mono_now)
+                stream_stale = self.sync_manager.is_stale(now_ms=None, now_mono_ns=mono_now)
+            else:
+                health = self.sync_manager.get_health(now_ms=wall_ms)
+                stream_stale = self.sync_manager.is_stale(now_ms=wall_ms)
             live_depth_validity = self.orderbook.get_depth_validity(requested_depths=self._requested_depths)
             is_sync = self.sync_manager.is_synchronized
-            stream_stale = self.sync_manager.is_stale(now_ms=wall_ms)
 
             if self._state_history_epoch != current_epoch:
                 self._clear_state_history_locked(current_epoch)
@@ -676,12 +853,21 @@ class L2MicrostructureService:
                     health=health,
                     depth_validity=live_depth_validity,
                     is_sync=False,
-                    unavail_reason=f"L2_STATE_{health.state}",
+                    unavail_reason=health.last_error
+                    if health.last_error in (
+                        "L2_NON_MONOTONIC_TX_TIME",
+                        "L2_NON_MONOTONIC_EVENT_TIME",
+                        "L2_INVALID_EVENT_TIMESTAMP",
+                    )
+                    else f"L2_STATE_{health.state}",
                     ref_close_ms=ref_close_ms,
                     wall_ms=wall_ms,
                     current_epoch=current_epoch,
                     timestamp_ms=health.last_event_time_ms,
                     age_ms=health.age_ms,
+                    decision_delay_ms=decision_delay_ms,
+                    max_decision_delay_ms=eff_max_delay_ms,
+                    replay_mode=replay_mode,
                 )
 
             if self._causal_state_invalid_reason is not None:
@@ -696,6 +882,9 @@ class L2MicrostructureService:
                     timestamp_ms=health.last_event_time_ms,
                     age_ms=health.age_ms,
                     series_status="INVALID_TIMESTAMP",
+                    decision_delay_ms=decision_delay_ms,
+                    max_decision_delay_ms=eff_max_delay_ms,
+                    replay_mode=replay_mode,
                 )
 
             if stream_stale:
@@ -712,6 +901,33 @@ class L2MicrostructureService:
                     series_status="STREAM_STALE",
                     stale_reason="LOCAL_STREAM_STALE",
                     local_stream_stale=True,
+                    decision_delay_ms=decision_delay_ms,
+                    max_decision_delay_ms=eff_max_delay_ms,
+                    replay_mode=replay_mode,
+                )
+
+            # F-9: leitura acima do orçamento monotônico de atraso decisório fica inelegível
+            if (
+                causal_mode
+                and replay_mode == L2_REPLAY_MODE_LIVE
+                and decision_delay_ms is not None
+                and decision_delay_ms > eff_max_delay_ms
+            ):
+                return self._build_fail_closed_payload(
+                    health=health,
+                    depth_validity=live_depth_validity,
+                    is_sync=True,
+                    unavail_reason="L2_DECISION_DELAY_EXCEEDED",
+                    ref_close_ms=ref_close_ms,
+                    wall_ms=wall_ms,
+                    current_epoch=current_epoch,
+                    timestamp_ms=health.last_event_time_ms,
+                    age_ms=health.age_ms,
+                    series_status="DECISION_DELAY_EXCEEDED",
+                    stale_reason="DECISION_DELAY_EXCEEDED",
+                    decision_delay_ms=decision_delay_ms,
+                    max_decision_delay_ms=eff_max_delay_ms,
+                    replay_mode=replay_mode,
                 )
 
             # Seleção do estado imutável no histórico da época corrente
@@ -791,6 +1007,9 @@ class L2MicrostructureService:
                     wall_ms=wall_ms,
                     current_epoch=current_epoch,
                     series_status="TRUNCATED" if truncated else "NO_CAUSAL_DATA",
+                    decision_delay_ms=decision_delay_ms,
+                    max_decision_delay_ms=eff_max_delay_ms,
+                    replay_mode=replay_mode,
                 )
 
             exchange_age_ms = (
@@ -814,6 +1033,9 @@ class L2MicrostructureService:
                     last_update_id=selected.last_update_id,
                     series_status="EXPIRED",
                     stale_reason="CAUSAL_STATE_EXPIRED",
+                    decision_delay_ms=decision_delay_ms,
+                    max_decision_delay_ms=eff_max_delay_ms,
+                    replay_mode=replay_mode,
                 )
 
             is_finalized = (finalized_by_ts is not None) if causal_mode else True
@@ -836,6 +1058,9 @@ class L2MicrostructureService:
                     is_finalized=False,
                     is_provisional=True,
                     finalized_by_exchange_ts_ms=None,
+                    decision_delay_ms=decision_delay_ms,
+                    max_decision_delay_ms=eff_max_delay_ms,
+                    replay_mode=replay_mode,
                 )
 
             if not selected.top1_guaranteed:
@@ -856,6 +1081,9 @@ class L2MicrostructureService:
                     is_finalized=is_finalized,
                     is_provisional=is_provisional,
                     finalized_by_exchange_ts_ms=finalized_by_ts,
+                    decision_delay_ms=decision_delay_ms,
+                    max_decision_delay_ms=eff_max_delay_ms,
+                    replay_mode=replay_mode,
                 )
 
             mp_series = series_rev or None
@@ -892,15 +1120,21 @@ class L2MicrostructureService:
                 "timestamp_ms": selected.exchange_ts_ms,
                 "timestamp_source": selected.timestamp_source,
                 "consumed_at_ms": ref_close_ms if ref_close_ms is not None else wall_ms,
-                "consumption_delay_ms": consumption_delay_ms,
+                "decision_delay_ms": decision_delay_ms,
+                "max_decision_delay_ms": eff_max_delay_ms,
+                "consumption_delay_ms": decision_delay_ms,
                 "age_ms": exchange_age_ms if exchange_age_ms is not None else health.age_ms,
                 "exchange_age_ms": exchange_age_ms,
                 "local_stream_age_ms": health.age_ms,
                 "sync_epoch": selected.sync_epoch,
+                "invalidation_rev": self._invalidation_rev,
                 "last_update_id": selected.last_update_id,
-                "non_monotonic_t_count": self._non_monotonic_t_count,
-                "non_monotonic_e_count": self._non_monotonic_e_count,
-                "invalid_timestamp_events_count": self._invalid_timestamp_events_count,
+                "replay_mode": replay_mode,
+                "research_only": replay_mode == L2_REPLAY_MODE_RESEARCH_FINAL,
+                "faithful_live_replay": replay_mode == L2_REPLAY_MODE_FAITHFUL,
+                "non_monotonic_t_count": self.sync_manager.non_monotonic_t_count,
+                "non_monotonic_e_count": self.sync_manager.non_monotonic_e_count,
+                "invalid_timestamp_events_count": self.sync_manager.invalid_timestamp_events_count,
                 "metric_type": "continuous_l2_microstructure",
             }
             return annotate_l2_payload(payload) or payload

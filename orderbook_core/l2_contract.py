@@ -27,6 +27,7 @@ from typing import Any, Dict, Optional
 L2_CLASSIFICATION_DISABLED = "DISABLED"
 L2_CLASSIFICATION_EXPERIMENTAL_NON_ELIGIBLE = "EXPERIMENTAL_NON_ELIGIBLE"
 L2_CLASSIFICATION_DECISION_ELIGIBLE = "DECISION_ELIGIBLE"
+L2_CLASSIFICATION_RESEARCH_FINAL = "RESEARCH_FINAL"
 
 
 def continuous_l2_capability_enabled() -> bool:
@@ -77,6 +78,14 @@ def classify_l2_payload(
             "eligibility_reason": reason_str
             or payload.get("eligibility_reason")
             or "L2_DISABLED",
+        }
+
+    if payload.get("research_only") is True or payload.get("replay_mode") == "RESEARCH_FINAL":
+        return {
+            **base,
+            "classification": L2_CLASSIFICATION_RESEARCH_FINAL,
+            "decision_eligible": False,
+            "eligibility_reason": reason_str or "L2_RESEARCH_FINAL_NOT_LIVE_DECISION",
         }
 
     if payload.get("diagnostic_only") is True:
@@ -167,7 +176,10 @@ def segregate_l2_diagnostic(
     if annotated is None:
         return None
     annotated["diagnostic_only"] = True
-    if annotated.get("classification") != L2_CLASSIFICATION_DISABLED:
+    if annotated.get("classification") not in (
+        L2_CLASSIFICATION_DISABLED,
+        L2_CLASSIFICATION_RESEARCH_FINAL,
+    ):
         annotated["classification"] = L2_CLASSIFICATION_EXPERIMENTAL_NON_ELIGIBLE
         annotated["eligibility_reason"] = (
             annotated.get("eligibility_reason") or "L2_DIAGNOSTIC_ONLY"

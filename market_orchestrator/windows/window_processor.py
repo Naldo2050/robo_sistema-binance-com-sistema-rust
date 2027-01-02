@@ -277,6 +277,7 @@ class WindowProcessor:
                 trades=snapshot,
                 quality=quality,
                 enqueue_seq=seq,
+                detected_at_mono_ns=time.monotonic_ns(),
             )
 
         effective_blocking = (
@@ -971,18 +972,46 @@ def process_window_snapshot(
             ob_event = fetch_orderbook_with_retry(bot, close_ms)
 
             # Snapshot consistente e atômico do serviço L2 contínuo (quando presente no bot).
-            # Contrato explícito: coleta experimental NÃO é elegível para decisão sem
-            # capability CONTINUOUS_L2=True. Dados não elegíveis ficam segregados em
-            # ``l2_experimental`` (diagnóstico) e nunca entram em flow/macro/features.
+            # Contrato explícito (F-7 / F-9 / F-10):
+            # - Uma única promoção imutável por (window_uid/close_ms, sync_epoch, invalidation_rev).
+            # - Coleta experimental NÃO é elegível sem capability CONTINUOUS_L2=True.
+            # - Leitura viva usa require_finalized=False (is_provisional/is_finalized explícitos)
+            #   e atraso decisório monotônico medido desde envelope.detected_at_mono_ns.
+            import copy as _l2_copy
+
+            _detected_mono_ns = (
+                envelope.detected_at_mono_ns
+                if (envelope is not None and envelope.detected_at_mono_ns is not None)
+                else time.monotonic_ns()
+            )
+            _l2_window_uid = quality.window_uid if quality is not None else None
+            _l2_window_key = _l2_window_uid or f"close:{int(close_ms)}"
+            _l2_cache_lock = getattr(bot, "_window_l2_cache_lock", None)
+            if _l2_cache_lock is None:
+                _l2_cache_lock = threading.RLock()
+                setattr(bot, "_window_l2_cache_lock", _l2_cache_lock)
+            _l2_svc_ref = getattr(bot, "l2_service", None)
+            _l2_promoted_token: Optional[Tuple[int, int]] = None
             l2_snapshot: Optional[Dict[str, Any]] = None
             l2_ofi_t10_5s: Optional[float] = None
             l2_decision_eligible: bool = False
             l2_experimental: Optional[Dict[str, Any]] = None
             try:
                 if hasattr(bot, "get_l2_microstructure_payload"):
-                    l2_snapshot = bot.get_l2_microstructure_payload(now_ms=close_ms)
-                elif getattr(bot, "l2_service", None) is not None:
-                    l2_snapshot = bot.l2_service.get_metrics_payload(now_ms=close_ms)
+                    try:
+                        l2_snapshot = bot.get_l2_microstructure_payload(
+                            now_ms=close_ms,
+                            window_detected_mono_ns=_detected_mono_ns,
+                            replay_mode="LIVE",
+                        )
+                    except TypeError:
+                        l2_snapshot = bot.get_l2_microstructure_payload(now_ms=close_ms)
+                elif _l2_svc_ref is not None:
+                    l2_snapshot = _l2_svc_ref.get_metrics_payload(
+                        now_ms=close_ms,
+                        window_detected_mono_ns=_detected_mono_ns,
+                        replay_mode="LIVE",
+                    )
                 if isinstance(l2_snapshot, dict):
                     from orderbook_core.l2_contract import (
                         annotate_l2_payload,
@@ -991,30 +1020,39 @@ def process_window_snapshot(
                     from orderbook_core.l2_runtime import extract_validated_l2_ofi
 
                     l2_snapshot = annotate_l2_payload(l2_snapshot) or l2_snapshot
-                    # Resultado único por janela (item 1): cache limitado em bot para garantir
-                    # que window_processor e _enrich_signal recebam o mesmo payload para close_ms.
-                    # Limpo em gap, desconexão, reconexão ou troca de época.
-                    _l2_svc_ref = getattr(bot, "l2_service", None)
                     _clear_cb = getattr(bot, "clear_window_l2_snapshot_cache", None)
                     if _l2_svc_ref is not None and callable(_clear_cb):
                         _l2_svc_ref.register_cache_invalidator(_clear_cb)
-                    _win_l2_cache = getattr(bot, "_window_l2_snapshot_cache", None)
-                    if not isinstance(_win_l2_cache, dict):
-                        _win_l2_cache = {}
-                        setattr(bot, "_window_l2_snapshot_cache", _win_l2_cache)
                     _snap_epoch = l2_snapshot.get("sync_epoch")
-                    _prev_cache_epoch = getattr(bot, "_window_l2_cache_epoch", None)
-                    if (
-                        l2_snapshot.get("is_synchronized") is not True
-                        or (_prev_cache_epoch is not None and _snap_epoch is not None and _prev_cache_epoch != _snap_epoch)
-                    ):
-                        _win_l2_cache.clear()
-                        setattr(bot, "_window_l2_cache_epoch", None)
-                    if l2_snapshot.get("is_synchronized") is True:
-                        _win_l2_cache[int(close_ms)] = dict(l2_snapshot)
-                        setattr(bot, "_window_l2_cache_epoch", _snap_epoch)
-                        while len(_win_l2_cache) > 16:
-                            _win_l2_cache.pop(next(iter(_win_l2_cache)))
+                    _snap_rev = l2_snapshot.get("invalidation_rev")
+                    if _snap_epoch is not None and _snap_rev is not None:
+                        _l2_promoted_token = (int(_snap_epoch), int(_snap_rev))
+                    with _l2_cache_lock:
+                        _win_l2_cache = getattr(bot, "_window_l2_snapshot_cache", None)
+                        if not isinstance(_win_l2_cache, dict):
+                            _win_l2_cache = {}
+                            setattr(bot, "_window_l2_snapshot_cache", _win_l2_cache)
+                        _prev_cache_epoch = getattr(bot, "_window_l2_cache_epoch", None)
+                        _prev_cache_rev = getattr(bot, "_window_l2_cache_rev", None)
+                        if (
+                            l2_snapshot.get("is_synchronized") is not True
+                            or (_prev_cache_epoch is not None and _snap_epoch is not None and _prev_cache_epoch != _snap_epoch)
+                            or (_prev_cache_rev is not None and _snap_rev is not None and _prev_cache_rev != _snap_rev)
+                        ):
+                            _win_l2_cache.clear()
+                            setattr(bot, "_window_l2_cache_epoch", None)
+                            setattr(bot, "_window_l2_cache_rev", None)
+                        if l2_snapshot.get("is_synchronized") is True:
+                            _cache_key = (
+                                (_l2_window_key, _snap_epoch, _snap_rev)
+                                if (_snap_epoch is not None and _snap_rev is not None)
+                                else int(close_ms)
+                            )
+                            _win_l2_cache[_cache_key] = _l2_copy.deepcopy(l2_snapshot)
+                            setattr(bot, "_window_l2_cache_epoch", _snap_epoch)
+                            setattr(bot, "_window_l2_cache_rev", _snap_rev)
+                            while len(_win_l2_cache) > 16:
+                                _win_l2_cache.pop(next(iter(_win_l2_cache)))
                     l2_decision_eligible = bool(
                         l2_snapshot.get("decision_eligible") is True
                     )
@@ -1054,13 +1092,14 @@ def process_window_snapshot(
                     l2_snapshot = None
                     l2_experimental = None
                 if isinstance(l2_snapshot, dict):
-                    _win_l2_cache = getattr(bot, "_window_l2_snapshot_cache", None)
-                    if not isinstance(_win_l2_cache, dict):
-                        _win_l2_cache = {}
-                        setattr(bot, "_window_l2_snapshot_cache", _win_l2_cache)
-                    _win_l2_cache[int(close_ms)] = dict(l2_snapshot)
-                    while len(_win_l2_cache) > 16:
-                        _win_l2_cache.pop(next(iter(_win_l2_cache)))
+                    with _l2_cache_lock:
+                        _win_l2_cache = getattr(bot, "_window_l2_snapshot_cache", None)
+                        if not isinstance(_win_l2_cache, dict):
+                            _win_l2_cache = {}
+                            setattr(bot, "_window_l2_snapshot_cache", _win_l2_cache)
+                        _win_l2_cache[int(close_ms)] = _l2_copy.deepcopy(l2_snapshot)
+                        while len(_win_l2_cache) > 16:
+                            _win_l2_cache.pop(next(iter(_win_l2_cache)))
 
             # ----------------------------
             # Macro contexto + VP histórico
@@ -1472,6 +1511,67 @@ def process_window_snapshot(
 
             # Carimba o contrato de continuidade e freshness do book em TODOS os
             # sinais antes de qualquer publicação, sem rebaixar a continuidade dos trades.
+            # F-7: antes de promover/publicar, verifica se o estado L2 foi invalidado
+            # entre a captura e a promoção. Nunca relê um estado elegível novo.
+            if (
+                _l2_svc_ref is not None
+                and _l2_promoted_token is not None
+                and l2_decision_eligible
+                and hasattr(_l2_svc_ref, "get_guard_token")
+            ):
+                _chk_epoch, _chk_rev, _chk_sync = _l2_svc_ref.get_guard_token()
+                if not _chk_sync or (_chk_epoch, _chk_rev) != _l2_promoted_token:
+                    from orderbook_core.l2_contract import segregate_l2_diagnostic
+                    from orderbook_core.l2_runtime import (
+                        build_window_invalidated_l2_payload,
+                        scrub_l2_from_window_containers,
+                    )
+
+                    l2_snapshot = build_window_invalidated_l2_payload(
+                        getattr(bot, "symbol", "UNKNOWN"),
+                        close_ms=close_ms,
+                        window_uid=_l2_window_uid,
+                        sync_epoch=_chk_epoch,
+                        invalidation_rev=_chk_rev,
+                        decision_delay_ms=(
+                            l2_snapshot.get("decision_delay_ms")
+                            if isinstance(l2_snapshot, dict)
+                            else None
+                        ),
+                    )
+                    l2_decision_eligible = False
+                    l2_ofi_t10_5s = None
+                    l2_experimental = segregate_l2_diagnostic(l2_snapshot)
+                    with _l2_cache_lock:
+                        _inv_map = getattr(bot, "_invalidated_l2_window_keys", None)
+                        if not isinstance(_inv_map, dict):
+                            _inv_map = {}
+                            setattr(bot, "_invalidated_l2_window_keys", _inv_map)
+                        _inv_map[_l2_window_key] = _l2_copy.deepcopy(l2_snapshot)
+                        while len(_inv_map) > 32:
+                            _inv_map.pop(next(iter(_inv_map)))
+                        _clear_cb2 = getattr(bot, "clear_window_l2_snapshot_cache", None)
+                        if callable(_clear_cb2):
+                            _clear_cb2()
+                    _enriched_ref = locals().get("enriched_features")
+                    scrub_l2_from_window_containers(
+                        flow_metrics=flow_metrics if isinstance(flow_metrics, dict) else None,
+                        macro_context=macro_context if isinstance(macro_context, dict) else None,
+                        features=_enriched_ref if isinstance(_enriched_ref, dict) else final_features,
+                        invalidated_payload=l2_snapshot,
+                    )
+                    if isinstance(final_features, dict) and final_features is not _enriched_ref:
+                        scrub_l2_from_window_containers(
+                            features=final_features,
+                            invalidated_payload=l2_snapshot,
+                        )
+                    for _sig_inv in signals:
+                        if isinstance(_sig_inv, dict):
+                            scrub_l2_from_window_containers(
+                                signal=_sig_inv,
+                                invalidated_payload=l2_snapshot,
+                            )
+
             quality_payload = quality.to_dict() if quality is not None else None
             trade_eligible = bool(
                 quality.decision_eligible if quality is not None else False
@@ -1493,9 +1593,9 @@ def process_window_snapshot(
                     if isinstance(l2_snapshot, dict):
                         _signal["l2_decision_eligible"] = bool(l2_decision_eligible)
                         if l2_decision_eligible:
-                            _signal["l2_microstructure"] = dict(l2_snapshot)
+                            _signal["l2_microstructure"] = _l2_copy.deepcopy(l2_snapshot)
                         elif isinstance(l2_experimental, dict):
-                            _signal["l2_experimental"] = dict(l2_experimental)
+                            _signal["l2_experimental"] = _l2_copy.deepcopy(l2_experimental)
                     _signal["decision_eligible"] = effective_eligible
                     if not effective_eligible:
                         _signal["publish_disposition"] = "AUDIT_ONLY"
@@ -1558,6 +1658,25 @@ def process_window_snapshot(
                             }
                         )
                     if isinstance(l2_snapshot, dict):
+                        # F-7: garante que FeatureStore também reflita invalidação ocorrida
+                        # durante _process_signals (sem reescrever sinais já publicados).
+                        with _l2_cache_lock:
+                            _inv_map_fs = getattr(bot, "_invalidated_l2_window_keys", None)
+                            _inv_fs = (
+                                _inv_map_fs.get(_l2_window_key)
+                                if isinstance(_inv_map_fs, dict)
+                                else None
+                            )
+                        if isinstance(_inv_fs, dict):
+                            from orderbook_core.l2_runtime import scrub_l2_from_window_containers
+
+                            l2_snapshot = _l2_copy.deepcopy(_inv_fs)
+                            l2_decision_eligible = False
+                            scrub_l2_from_window_containers(
+                                features=features_to_save if isinstance(features_to_save, dict) else None,
+                                features_meta=_meta,
+                                invalidated_payload=l2_snapshot,
+                            )
                         _l2_s = l2_snapshot.get("l2_sync") if isinstance(l2_snapshot.get("l2_sync"), dict) else {}
                         _meta.update(
                             {
@@ -1570,6 +1689,13 @@ def process_window_snapshot(
                                 "l2_capability_continuous_l2": l2_snapshot.get(
                                     "capability_continuous_l2"
                                 ),
+                                "l2_sync_epoch": l2_snapshot.get("sync_epoch"),
+                                "l2_invalidation_rev": l2_snapshot.get("invalidation_rev"),
+                                "l2_timestamp_source": l2_snapshot.get("timestamp_source"),
+                                "l2_is_provisional": l2_snapshot.get("is_provisional"),
+                                "l2_is_finalized": l2_snapshot.get("is_finalized"),
+                                "l2_decision_delay_ms": l2_snapshot.get("decision_delay_ms"),
+                                "l2_replay_mode": l2_snapshot.get("replay_mode"),
                             }
                         )
                     feature_store.save_features(

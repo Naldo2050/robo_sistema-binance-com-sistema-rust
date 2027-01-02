@@ -804,6 +804,29 @@ def _build_orderbook(event_data: dict) -> dict:
         state = sync_info.get("state") or ("SYNCHRONIZED" if l2_sync.get("is_synchronized") else None)
         if state:
             ob["l2_sync_state"] = state
+        # F-3/F-9: metadados compactos explícitos (sem aumentar prompt nem expor contadores operacionais)
+        _ts_src = l2_sync.get("timestamp_source")
+        if _ts_src == "exchange_tx_time":
+            ob["l2_ts_src"] = "T"
+        elif _ts_src == "exchange_event_time":
+            ob["l2_ts_src"] = "E"
+        elif _ts_src:
+            ob["l2_ts_src"] = str(_ts_src)
+        if isinstance(l2_sync.get("is_provisional"), bool):
+            ob["l2_prov"] = l2_sync["is_provisional"]
+        if isinstance(l2_sync.get("is_finalized"), bool):
+            ob["l2_fin"] = l2_sync["is_finalized"]
+        _dd_ms = l2_sync.get("decision_delay_ms")
+        if _dd_ms is not None and not isinstance(_dd_ms, bool):
+            try:
+                _dd_i = int(_dd_ms)
+                if _dd_i >= 0:
+                    ob["l2_dd_ms"] = _dd_i
+            except (TypeError, ValueError):
+                pass
+        _replay_mode = l2_sync.get("replay_mode")
+        if _replay_mode in ("RESEARCH_FINAL", "LIVE_REPLAY_FAITHFUL"):
+            ob["l2_replay"] = _replay_mode
         if not l2_eligible:
             unavail = (
                 l2_sync.get("unavailable_reason")

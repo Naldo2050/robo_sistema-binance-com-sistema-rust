@@ -1793,8 +1793,20 @@ class AIAnalyzer:
                          "bid", "ask", "top5_imb"):
                 if key in ob:
                     ob_out[key] = ob[key]
-            # N2: metadados de estado/elegibilidade/idade L2 (distinguem desativado, erro, experimental e elegível)
-            for l2_meta in ("l2_eligible", "l2_sync_state", "l2_unavail", "l2_class", "l2_ts_ms", "l2_age_ms"):
+            # N2/F-3/F-9: metadados de estado/elegibilidade/idade/fonte/provisório/atraso L2
+            for l2_meta in (
+                "l2_eligible",
+                "l2_sync_state",
+                "l2_unavail",
+                "l2_class",
+                "l2_ts_ms",
+                "l2_age_ms",
+                "l2_ts_src",
+                "l2_prov",
+                "l2_fin",
+                "l2_dd_ms",
+                "l2_replay",
+            ):
                 if l2_meta in ob:
                     ob_out[l2_meta] = ob[l2_meta]
             # Defesa em profundidade: só encaminha séries/métricas L2 contínuas quando l2_eligible=True
