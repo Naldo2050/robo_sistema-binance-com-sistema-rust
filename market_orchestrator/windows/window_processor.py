@@ -991,6 +991,30 @@ def process_window_snapshot(
                     from orderbook_core.l2_runtime import extract_validated_l2_ofi
 
                     l2_snapshot = annotate_l2_payload(l2_snapshot) or l2_snapshot
+                    # Resultado único por janela (item 1): cache limitado em bot para garantir
+                    # que window_processor e _enrich_signal recebam o mesmo payload para close_ms.
+                    # Limpo em gap, desconexão, reconexão ou troca de época.
+                    _l2_svc_ref = getattr(bot, "l2_service", None)
+                    _clear_cb = getattr(bot, "clear_window_l2_snapshot_cache", None)
+                    if _l2_svc_ref is not None and callable(_clear_cb):
+                        _l2_svc_ref.register_cache_invalidator(_clear_cb)
+                    _win_l2_cache = getattr(bot, "_window_l2_snapshot_cache", None)
+                    if not isinstance(_win_l2_cache, dict):
+                        _win_l2_cache = {}
+                        setattr(bot, "_window_l2_snapshot_cache", _win_l2_cache)
+                    _snap_epoch = l2_snapshot.get("sync_epoch")
+                    _prev_cache_epoch = getattr(bot, "_window_l2_cache_epoch", None)
+                    if (
+                        l2_snapshot.get("is_synchronized") is not True
+                        or (_prev_cache_epoch is not None and _snap_epoch is not None and _prev_cache_epoch != _snap_epoch)
+                    ):
+                        _win_l2_cache.clear()
+                        setattr(bot, "_window_l2_cache_epoch", None)
+                    if l2_snapshot.get("is_synchronized") is True:
+                        _win_l2_cache[int(close_ms)] = dict(l2_snapshot)
+                        setattr(bot, "_window_l2_cache_epoch", _snap_epoch)
+                        while len(_win_l2_cache) > 16:
+                            _win_l2_cache.pop(next(iter(_win_l2_cache)))
                     l2_decision_eligible = bool(
                         l2_snapshot.get("decision_eligible") is True
                     )
@@ -1011,7 +1035,32 @@ def process_window_snapshot(
                                 )
                             )
             except Exception as _l2_snap_err:
-                logging.debug(f"Falha ao obter snapshot L2 na janela {close_ms}: {_l2_snap_err}")
+                logging.warning(
+                    f"Falha ao obter snapshot L2 na janela {close_ms}: {_l2_snap_err}"
+                )
+                l2_decision_eligible = False
+                l2_ofi_t10_5s = None
+                try:
+                    from orderbook_core.l2_contract import segregate_l2_diagnostic
+                    from orderbook_core.l2_runtime import build_unavailable_l2_payload
+
+                    l2_snapshot = build_unavailable_l2_payload(
+                        getattr(bot, "symbol", "UNKNOWN"),
+                        now_ms=close_ms,
+                        reason="L2_SNAPSHOT_ERROR",
+                    )
+                    l2_experimental = segregate_l2_diagnostic(l2_snapshot)
+                except Exception:
+                    l2_snapshot = None
+                    l2_experimental = None
+                if isinstance(l2_snapshot, dict):
+                    _win_l2_cache = getattr(bot, "_window_l2_snapshot_cache", None)
+                    if not isinstance(_win_l2_cache, dict):
+                        _win_l2_cache = {}
+                        setattr(bot, "_window_l2_snapshot_cache", _win_l2_cache)
+                    _win_l2_cache[int(close_ms)] = dict(l2_snapshot)
+                    while len(_win_l2_cache) > 16:
+                        _win_l2_cache.pop(next(iter(_win_l2_cache)))
 
             # ----------------------------
             # Macro contexto + VP histórico

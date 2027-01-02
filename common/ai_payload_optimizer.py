@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -1520,6 +1521,21 @@ class AIPayloadOptimizer:
         if isinstance(clusters, list):
             heatmap = dict(heatmap)
             heatmap["clusters"] = clusters[:2]
+        raw_abs_idx = current_abs.get("index")
+        abs_idx_usable_flag = current_abs.get("usable_for_decision") is True
+        abs_idx_canonical: Optional[float] = None
+        if (
+            abs_idx_usable_flag
+            and raw_abs_idx is not None
+            and not isinstance(raw_abs_idx, bool)
+        ):
+            try:
+                _parsed_idx = float(raw_abs_idx)
+                if math.isfinite(_parsed_idx):
+                    abs_idx_canonical = _parsed_idx
+            except (TypeError, ValueError):
+                abs_idx_canonical = None
+
         return {
             "delta": raw_event.get("delta") or raw_event.get("delta_fechamento"),
             "cvd": fluxo.get("cvd"),
@@ -1534,7 +1550,8 @@ class AIPayloadOptimizer:
                 or current_abs.get("label")
                 or raw_event.get("resultado_da_batalha")
             ),
-            "abs_idx": current_abs.get("index") or raw_event.get("indice_absorcao"),
+            "abs_idx": abs_idx_canonical,
+            "abs_idx_usable": bool(abs_idx_usable_flag and abs_idx_canonical is not None),
             "abs_side": raw_event.get("absorption_side"),
             "liq_hm": heatmap if isinstance(heatmap, dict) else None,
         }

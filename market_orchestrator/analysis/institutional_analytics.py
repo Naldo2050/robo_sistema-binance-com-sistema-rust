@@ -304,6 +304,13 @@ class InstitutionalAnalyticsEngine:
         )
         logger.debug("[TIMING] market_structure: %.0fms", (time.monotonic() - _t0) * 1000)
 
+        # ═══════════════════════════════════════
+        # SEÇÃO 10: MICROPRICE DYNAMICS (L2 CONTINUO — SOMENTE QUANDO ELEGIVEL)
+        # ═══════════════════════════════════════
+        _mp_dyn = self._compute_microprice_metrics(flow_metrics)
+        if _mp_dyn is not None:
+            result["microprice_dynamics"] = _mp_dyn
+
         logger.info("[TIMING] institutional_analytics.compute_all total: %.0fms",
                     (time.monotonic() - _t_start) * 1000)
         result["computed_at_ms"] = int(time.time() * 1000)  # atualiza ao final (mais preciso)
@@ -966,6 +973,94 @@ class InstitutionalAnalyticsEngine:
                 self.reference_prices.update_from_candles(self.symbol, candles)
             except Exception as e:
                 logger.warning(f"Failed to update reference prices from candles: {e}")
+
+    def _compute_microprice_metrics(
+        self, flow_metrics: Optional[Dict[str, Any]]
+    ) -> Optional[Dict[str, Any]]:
+        """Consome ``microprice_series`` somente quando o payload L2 é decisoriamente elegível.
+
+        Fail-closed: com ``CONTINUOUS_L2=False``, dessincronizado, stale, erro ou
+        dados inválidos/ausentes, retorna ``None`` sem alterar o payload quantitativo.
+        """
+        if not isinstance(flow_metrics, dict):
+            return None
+        l2_payload = flow_metrics.get("l2_microstructure")
+        if not isinstance(l2_payload, dict):
+            return None
+        try:
+            from orderbook_core.l2_contract import is_l2_decision_eligible
+
+            if not is_l2_decision_eligible(l2_payload):
+                return None
+        except Exception:
+            return None
+
+        series = l2_payload.get("microprice_series")
+        if not isinstance(series, list) or not series:
+            return None
+
+        import math as _math
+
+        valid_pts = []
+        for pt in series:
+            if not isinstance(pt, dict):
+                continue
+            ts_raw = pt.get("ts_ms")
+            mp_raw = pt.get("microprice")
+            mid_raw = pt.get("mid_price")
+            dev_raw = pt.get("dev_bps")
+            if (
+                ts_raw is None
+                or mp_raw is None
+                or mid_raw is None
+                or dev_raw is None
+                or isinstance(ts_raw, bool)
+                or isinstance(mp_raw, bool)
+                or isinstance(mid_raw, bool)
+                or isinstance(dev_raw, bool)
+            ):
+                continue
+            try:
+                ts_val = int(ts_raw)
+                mp_val = float(mp_raw)
+                mid_val = float(mid_raw)
+                dev_val = float(dev_raw)
+            except (TypeError, ValueError):
+                continue
+            if (
+                ts_val <= 0
+                or mp_val <= 0.0
+                or mid_val <= 0.0
+                or not (
+                    _math.isfinite(mp_val)
+                    and _math.isfinite(mid_val)
+                    and _math.isfinite(dev_val)
+                )
+            ):
+                continue
+            valid_pts.append((ts_val, mp_val, mid_val, dev_val))
+
+        if not valid_pts:
+            return None
+
+        valid_pts.sort(key=lambda item: item[0])
+        first_ts, _, _, first_dev = valid_pts[0]
+        last_ts, last_mp, last_mid, last_dev = valid_pts[-1]
+        devs = [item[3] for item in valid_pts]
+        return {
+            "count": len(valid_pts),
+            "latest_microprice": last_mp,
+            "latest_mid_price": last_mid,
+            "latest_dev_bps": last_dev,
+            "mean_dev_bps": sum(devs) / len(devs),
+            "slope_dev_bps": last_dev - first_dev,
+            "max_abs_dev_bps": max(abs(d) for d in devs),
+            "span_ms": max(0, last_ts - first_ts),
+            "timestamp_ms": last_ts,
+            "unit": "usd_and_bps",
+            "source": str(l2_payload.get("source") or "binance_futures_l2_ws"),
+            "decision_eligible": True,
+        }
 
     def record_absorption_event(
         self, price: float, classification: str, index: float, **kwargs

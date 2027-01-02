@@ -704,7 +704,17 @@ def _build_flow(event_data: dict) -> dict:
         seller_exh = abs_data.get("seller_exhaustion")
         cont_prob = abs_data.get("continuation_probability")
         q_status = abs_data.get("quality_status")
-        usable_abs = abs_data.get("usable_for_decision", True)
+        # Fail-closed: ausência de usable_for_decision NÃO valida índice nem probabilidade de continuação.
+        # Preserva 0.0 quando usable_for_decision=True e o valor é numérico finito não-booleano.
+        raw_abs_idx = abs_data.get("index")
+        usable_abs = abs_data.get("usable_for_decision") is True
+        if usable_abs and raw_abs_idx is not None and not isinstance(raw_abs_idx, bool):
+            try:
+                _idx_f = float(raw_abs_idx)
+            except (TypeError, ValueError):
+                _idx_f = float("nan")
+            if math.isfinite(_idx_f):
+                flow["abs_idx"] = round(_idx_f, 2)
         if buyer_str is not None and seller_exh is not None:
             flow["abs_buy_str"] = round(buyer_str, 1)
             flow["abs_sell_exh"] = round(seller_exh, 1)
@@ -715,9 +725,13 @@ def _build_flow(event_data: dict) -> dict:
                 "LEGACY_FLOW_ONLY": "LEG",
             }
             flow["abs_q"] = _q_map.get(str(q_status), str(q_status)[:6])
-        # Bloqueia prob. de continuação não calibrada (fallback 10 bps / legado) de parecer confiável
-        if usable_abs is not False and cont_prob is not None and cont_prob > 0.1:
-            flow["abs_cont"] = round(cont_prob, 2)
+        if usable_abs and cont_prob is not None and not isinstance(cont_prob, bool):
+            try:
+                _cp_f = float(cont_prob)
+            except (TypeError, ValueError):
+                _cp_f = float("nan")
+            if math.isfinite(_cp_f) and 0.0 <= _cp_f <= 1.0:
+                flow["abs_cont"] = round(_cp_f, 2)
 
     flow_quality = _build_flow_quality(fluxo)
     if flow_quality:
@@ -822,12 +836,110 @@ def _build_orderbook(event_data: dict) -> dict:
             ob["l2_eligible"] = True
             mp_val = l2_sync.get("microprice")
             mp_bps = l2_sync.get("microprice_dev_bps")
-            if mp_val is not None:
-                ob["microprice"] = round(float(mp_val), 4)
-            elif l2_sync.get("microprice_unavailable_reason"):
+            _mp_ok = False
+            if mp_val is not None and not isinstance(mp_val, bool):
+                try:
+                    _mp_f = float(mp_val)
+                    if math.isfinite(_mp_f) and _mp_f > 0.0:
+                        ob["microprice"] = round(_mp_f, 4)
+                        _mp_ok = True
+                except (TypeError, ValueError):
+                    pass
+            if not _mp_ok and l2_sync.get("microprice_unavailable_reason"):
                 ob["l2_mp_unavail"] = str(l2_sync["microprice_unavailable_reason"])
-            if mp_bps is not None:
-                ob["microprice_dev_bps"] = round(float(mp_bps), 4)
+            if mp_bps is not None and not isinstance(mp_bps, bool):
+                try:
+                    _bps_f = float(mp_bps)
+                    if math.isfinite(_bps_f):
+                        ob["microprice_dev_bps"] = round(_bps_f, 4)
+                except (TypeError, ValueError):
+                    pass
+            mp_series = l2_sync.get("microprice_series")
+            if isinstance(mp_series, list) and mp_series:
+                compact_series = []
+                for pt in mp_series[-5:]:
+                    if not isinstance(pt, dict):
+                        continue
+                    _ts_r = pt.get("ts_ms")
+                    _mp_r = pt.get("microprice")
+                    _dv_r = pt.get("dev_bps")
+                    _mid_r = pt.get("mid_price")
+                    if any(v is None or isinstance(v, bool) for v in (_ts_r, _mp_r, _dv_r)):
+                        continue
+                    if "mid_price" in pt:
+                        if _mid_r is None or isinstance(_mid_r, bool):
+                            continue
+                        try:
+                            _mid_sf = float(_mid_r)
+                        except (TypeError, ValueError):
+                            continue
+                        if not math.isfinite(_mid_sf) or _mid_sf <= 0.0:
+                            continue
+                    try:
+                        _ts_i = int(_ts_r)
+                        _mp_sf = float(_mp_r)
+                        _dv_sf = float(_dv_r)
+                    except (TypeError, ValueError):
+                        continue
+                    if (
+                        _ts_i <= 0
+                        or _mp_sf <= 0.0
+                        or not (math.isfinite(_mp_sf) and math.isfinite(_dv_sf))
+                    ):
+                        continue
+                    compact_series.append([
+                        _ts_i,
+                        round(_mp_sf, 2),
+                        round(_dv_sf, 4),
+                    ])
+                if compact_series:
+                    ob["mp_series"] = compact_series
+                    ob["mp_series_unit"] = "ts_ms,usd,bps"
+            # Dinâmica agregada de microprice produzida pelo motor quantitativo (compute_all).
+            # Só é exposta quando L2 está elegível e decision_eligible=True; ausentes/inválidos são omitidos.
+            mp_dyn = (event_data.get("institutional_analytics") or {}).get("microprice_dynamics")
+            if isinstance(mp_dyn, dict) and mp_dyn.get("decision_eligible") is True:
+                _cnt = mp_dyn.get("count")
+                _ts_d = mp_dyn.get("timestamp_ms")
+                _span = mp_dyn.get("span_ms")
+                _mean = mp_dyn.get("mean_dev_bps")
+                _slope = mp_dyn.get("slope_dev_bps")
+                _max_abs = mp_dyn.get("max_abs_dev_bps")
+                if not any(
+                    v is None or isinstance(v, bool)
+                    for v in (_cnt, _ts_d, _span, _mean, _slope, _max_abs)
+                ):
+                    try:
+                        _cnt_i = int(_cnt)
+                        _ts_di = int(_ts_d)
+                        _span_i = int(_span)
+                        _mean_f = float(_mean)
+                        _slope_f = float(_slope)
+                        _max_abs_f = float(_max_abs)
+                    except (TypeError, ValueError):
+                        _cnt_i = 0
+                    else:
+                        _last_series_ts = compact_series[-1][0] if "mp_series" in ob else None
+                        if (
+                            _cnt_i >= 1
+                            and _ts_di > 0
+                            and _span_i >= 0
+                            and math.isfinite(_mean_f)
+                            and math.isfinite(_slope_f)
+                            and math.isfinite(_max_abs_f)
+                            # H2: exige série confiável alinhada; sem série ou com timestamp divergente descarta mp_dyn
+                            and _last_series_ts is not None
+                            and _ts_di == _last_series_ts
+                        ):
+                            ob["mp_dyn"] = {
+                                "n": _cnt_i,
+                                "mean_bps": round(_mean_f, 4),
+                                "slope_bps": round(_slope_f, 4),
+                                "max_abs_bps": round(_max_abs_f, 4),
+                                "span_ms": _span_i,
+                                "ts_ms": _ts_di,
+                                "unit": "bps",
+                            }
             static_imb = l2_sync.get("static_book_imbalance")
             if static_imb is not None and not isinstance(static_imb, bool):
                 ob["static_imb_t10"] = round(float(static_imb), 4)

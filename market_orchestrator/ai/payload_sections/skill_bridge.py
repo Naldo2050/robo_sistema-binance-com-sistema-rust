@@ -19,6 +19,7 @@ Filosofia:
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any, Protocol, runtime_checkable
 
 logger = logging.getLogger(__name__)
@@ -333,7 +334,15 @@ class AbsorptionStrengthSkill(BaseAnalyticalSkill):
         flow = payload.get("flow", {})
         abs_buy = flow.get("abs_buy_str") or 0.0
         abs_sell = flow.get("abs_sell_exh") or 0.0
-        abs_cont = flow.get("abs_cont") or 0.0
+        raw_abs_cont = flow.get("abs_cont")
+        cont_prob_val: float | None = None
+        if raw_abs_cont is not None and not isinstance(raw_abs_cont, bool):
+            try:
+                _cp_f = float(raw_abs_cont)
+            except (TypeError, ValueError):
+                _cp_f = float("nan")
+            if math.isfinite(_cp_f):
+                cont_prob_val = round(_cp_f, 2)
         pa = str(flow.get("pa", "")).lower()
 
         if abs_buy == 0 and abs_sell == 0:
@@ -356,7 +365,7 @@ class AbsorptionStrengthSkill(BaseAnalyticalSkill):
         return {
             "quality": quality,
             "operable": operable,
-            "cont_prob": round(abs_cont, 2) if abs_cont else 0.0,
+            "cont_prob": cont_prob_val,
             "signal": pa[:10] if pa else "unknown",
         }
 

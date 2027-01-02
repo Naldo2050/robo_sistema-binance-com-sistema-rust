@@ -1375,6 +1375,10 @@ def create_absorption_event(
 
             "delta": delta_btc,
             "indice_absorcao": indice_absorcao,
+            "indice_absorcao_method": "legacy_btc_per_price_range",
+            "indice_absorcao_unit": "btc_per_usdt_range",
+            "indice_absorcao_usable_for_decision": False,
+            "canonical_absorption_source": "flow_analyzer.absorption.effort_response_v2",
             "absorption_side": absorption_side,
             "aggression_side": aggression_side,
 

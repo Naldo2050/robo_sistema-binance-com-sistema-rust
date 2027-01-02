@@ -270,7 +270,7 @@ def _inject_institutional_analytics(
                 flow["absorption_zones_count"] = abs_zones.get("total_zones", 0)
 
     # ═══════════════════════════════════════════════════════
-    # 4. ORDERBOOK CONTEXT — Spread Percentile
+    # 4. ORDERBOOK CONTEXT — Spread Percentile + Microprice Dynamics (L2 elegível)
     # ═══════════════════════════════════════════════════════
     ob = ai_payload.get("orderbook_context")
     if isinstance(ob, dict):
@@ -279,6 +279,69 @@ def _inject_institutional_analytics(
         if sp and sp.get("status") == "ok":
             ob["spread_percentile"] = sp.get("spread_percentile")
             ob["liquidity_signal"] = sp.get("liquidity_signal")
+        mp_dyn = ia.get("microprice_dynamics")
+        l2_sig = signal.get("l2_microstructure")
+        if (
+            signal.get("l2_decision_eligible") is True
+            and isinstance(l2_sig, dict)
+            and isinstance(mp_dyn, dict)
+            and mp_dyn.get("decision_eligible") is True
+        ):
+            try:
+                from orderbook_core.l2_contract import is_l2_decision_eligible
+
+                _l2_ok = is_l2_decision_eligible(l2_sig)
+            except Exception:
+                _l2_ok = False
+            if _l2_ok:
+                import math as _math
+
+                _cnt = mp_dyn.get("count")
+                _ts_d = mp_dyn.get("timestamp_ms")
+                _span = mp_dyn.get("span_ms")
+                _mean = mp_dyn.get("mean_dev_bps")
+                _slope = mp_dyn.get("slope_dev_bps")
+                _max_abs = mp_dyn.get("max_abs_dev_bps")
+                _latest_mp = mp_dyn.get("latest_microprice")
+                _latest_dev = mp_dyn.get("latest_dev_bps")
+                if not any(
+                    v is None or isinstance(v, bool)
+                    for v in (_cnt, _ts_d, _span, _mean, _slope, _max_abs, _latest_mp, _latest_dev)
+                ):
+                    try:
+                        _cnt_i = int(_cnt)
+                        _ts_di = int(_ts_d)
+                        _span_i = int(_span)
+                        _mean_f = float(_mean)
+                        _slope_f = float(_slope)
+                        _max_abs_f = float(_max_abs)
+                        _latest_mp_f = float(_latest_mp)
+                        _latest_dev_f = float(_latest_dev)
+                    except (TypeError, ValueError):
+                        pass
+                    else:
+                        if (
+                            _cnt_i >= 1
+                            and _ts_di > 0
+                            and _span_i >= 0
+                            and _latest_mp_f > 0.0
+                            and all(
+                                _math.isfinite(x)
+                                for x in (_mean_f, _slope_f, _max_abs_f, _latest_mp_f, _latest_dev_f)
+                            )
+                        ):
+                            ob["microprice_dynamics"] = {
+                                "count": _cnt_i,
+                                "latest_microprice": round(_latest_mp_f, 4),
+                                "latest_dev_bps": round(_latest_dev_f, 4),
+                                "mean_dev_bps": round(_mean_f, 4),
+                                "slope_dev_bps": round(_slope_f, 4),
+                                "max_abs_dev_bps": round(_max_abs_f, 4),
+                                "span_ms": _span_i,
+                                "timestamp_ms": _ts_di,
+                                "unit": str(mp_dyn.get("unit") or "usd_and_bps"),
+                                "source": str(mp_dyn.get("source") or "binance_futures_l2_ws"),
+                            }
 
     # ═══════════════════════════════════════════════════════
     # 5. MACRO CONTEXT — Calendar

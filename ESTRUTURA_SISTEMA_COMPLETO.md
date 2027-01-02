@@ -416,7 +416,12 @@ orderbook_core/
 ├── constants.py
 ├── event_factory.py
 ├── exceptions.py
+├── l2_contract.py         # Contrato de classificacao e segregacao de elegibilidade L2
+├── l2_runtime.py          # Servico L2MicrostructureService e construcao de payloads L2
+├── l2_stream.py           # Transporte REST snapshot + WebSocket Diff Depth Binance Futures
+├── l2_sync.py             # Maquina de estados de sincronizacao L2 (U, u, pu, epocas e resync)
 ├── metrics.py
+├── microstructure.py      # Calculo de Microprice, serie temporal e OFI multinivel rank-based
 ├── orderbook_config.py
 ├── orderbook.py
 ├── protocols.py
@@ -925,7 +930,8 @@ docs/
 │   ├── COMMIT_FLOW_INVARIANTS_2026-08-10.md
 │   ├── EVENT_BUS_METRICS_FLAKE_2026-08-10.md
 │   ├── ETAPA_5B_HLC_VP_SEMANTICA_2026-08-11.md
-│   └── ETAPA_6_MACRO_NAN_FRED_CACHE_2026-08-11.md
+│   ├── ETAPA_6_MACRO_NAN_FRED_CACHE_2026-08-11.md
+│   └── L2_STATUS_2026-12-29.md
 ```
 
 ---
@@ -1584,34 +1590,43 @@ Implementacao de blindagem contra corrupcao de dados, poison pills e falhas de i
 
 ---
 
-## Contrato de Integridade L2 Contínuo, OFI e Gates de Decisão (working tree 2026-12-27)
+## Mapa Estrutural — Modulos L2 Continuo, Microestrutura e Contratos (12/2026)
 
-> Alteracoes locais ainda nao commitadas sobre HEAD `2a2e1f2`. `CONTINUOUS_L2` permanece `False` em `market_orchestrator/capabilities.py` e o servico so e inicializado com `config.ENABLE_CONTINUOUS_L2` opt-in; sem opt-in o payload L2 e explicito `DISABLED`/fail-closed.
-
-* **Profundidade garantida por lado e por nivel (`orderbook_core/orderbook.py`):** o snapshot registra fronteira de cobertura (`_snapshot_bid_floor`/`_snapshot_ask_ceiling`) quando pode haver niveis ocultos na exchange; a poda local (`hard_cap = 2 * max_depth`) registra `_pruned_bid_max`/`_pruned_ask_min` e as flags `_bid_depth_truncated`/`_ask_depth_truncated`. `get_guaranteed_depth_counts()` conta apenas niveis acima da fronteira podada e dentro da cobertura do snapshot; `is_depth_guaranteed(N)`/`get_depth_validity()` retornam validade por lado e por profundidade com motivo explicito (`*_SNAPSHOT_BOUNDARY_BREACHED`, `*_PRUNED_FRONTIER_BREACHED`, `*_GUARANTEED_DEPTH_INSUFFICIENT`). Top 1 garantido e requisito minimo para Microprice/snapshot fresco; Top 5/10/20 sao bloqueados individualmente quando a fronteira e violada.
-* **Resync e refresh anti-loop (`orderbook_core/l2_sync.py`, `orderbook_core/l2_stream.py`):** cada snapshot carrega `sync_epoch` e respostas de epoca obsoleta sao descartadas; falhas de sequencia/`pu`/livro cruzado levam a `RESYNCING` com backoff exponencial; refresh por erosao de profundidade respeita `min_depth_resync_cooldown_ms` (default 10 s), `needs_depth_refresh` e limitado por `min(target_guaranteed_depth, capacidade_recuperavel_do_snapshot)` para nao entrar em loop quando o `snapshot_limit` e menor que a profundidade OFI pedida.
-* **OFI L2 rank-based (`orderbook_core/microstructure.py`):** semantica explicita `semantics="rank_based_l2_queue_ofi"` (Cont, Kukanov & Stoikov 2014 / Xu et al. 2019): compara fila na mesma posicao ordenada entre estados consecutivos, pondera por `w_i = 1/(1+alpha*i)` e normaliza pelo depth medio; reducoes de fila em Diff Depth nao sao rotuladas como execucao agressiva. `is_valid` exige profundidade visivel e garantida em ambos os lados/estados; com `require_full_depth=True`, campos numericos sao `None` quando invalido. Janela temporal ausente/invalida nunca e substituida por `last_delta` silenciosamente; o payload expoe `unavailable_reason` e `window_status`.
-* **Absorcao calibrada (`flow_analyzer/absorption.py`, `flow_analyzer/core.py`):** `reference_range_bps` usa ATR ou mediana causal de janelas anteriores fechadas; o fallback legado de 10 bps e marcado `quality_status="UNCALIBRATED_FALLBACK"`, `reference_range_calibrated=False` e `usable_for_decision=False`, bloqueando continuacao/zonas/IA; modo antigo sem OHLC fica `LEGACY_FLOW_ONLY` e tambem nao e decisorio. O payload compacto expoe `abs_q` e omite `abs_cont` quando nao usavel.
-* **Liquidity Sweep causal (`institutional/market_structure.py`, `market_orchestrator/analysis/institutional_analytics.py`):** baseline de volume usa apenas candles fechados anteriores; dominancia direcional exige >=55%; follow-through sem candle posterior permanece `PEND` (`follow_through_confirmed=None`) e so confirma em janela seguinte fechada (sem lookahead); cascata multi-nivel e exposta apenas como hipotese (`sw_casc_hyp`).
-* **Transporte ao quant/IA (`orderbook_core/l2_runtime.py`, `market_orchestrator/windows/window_processor.py`, payload):** snapshot L2 e lido sob lock do sync manager no fechamento da janela, propagado a `flow_metrics`, `macro_context`, `final_features`, FeatureStore (metadata de sync) e payload compacto (`l2_src`, `l2_sync_state`, `l2_ts_ms`, `l2_age_ms`, `l2_g_lvl`, `l2_unavail`, `microprice`, `ofi_l2_t5/t10/t20`, `l2_ofi_win`, `l2_depth_deg`). Livro stale/desincronizado/desabilitado retorna campos `None` com motivo explicito.
-* **Evidencias de teste:** `tests/unit/test_l2_hardening.py`, `tests/unit/test_l2_microstructure.py`, `tests/unit/test_l2_sync.py`, `tests/unit/test_l2_integration_concurrency.py`, `tests/integration/test_l2_e2e_window_pipeline.py` (transporte WS+REST Binance Futures simulado localmente, L2 desabilitado/stale/gap/shutdown) e suites de absorcao/sweep/payload/golden.
-
----
-
-## Segregacao Experimental L2 e Validacao Pre-Commit (2026-12-28)
-
-> `CONTINUOUS_L2` permanece `False` em `market_orchestrator/capabilities.py` e `ENABLE_CONTINUOUS_L2` permanece `False` por padrao em `config/settings.py`.
-
-* **Contrato de segregacao (`orderbook_core/l2_contract.py`, nao rastreado ate commit):** classifica payloads L2 em `DISABLED`, `EXPERIMENTAL_NON_ELIGIBLE` e `DECISION_ELIGIBLE`. Exige `enabled=True`, `CONTINUOUS_L2=True` (lida dinamicamente), `is_synchronized=True`, `fresh_for_decision=True`, `unavailable_reason` ausente e `diagnostic_only != True`. Quando `CONTINUOUS_L2=False`, dados coletados em modo opt-in sao segregados em `l2_experimental` (`diagnostic_only=True`) e nao alimentam `l2_microstructure`, `FeatureStore`, absorcao, zonas, sweep ou payload da IA.
-* **Precedencia de motivo no payload compacto (`market_orchestrator/ai/payload_builder_compact.py`):** preserva `eligibility_reason` (ex.: `CAPABILITY_CONTINUOUS_L2_FALSE`) em vez de mascarar com `L2_DIAGNOSTIC_ONLY`, sem expor `microprice`/`ofi_l2` quando inelegivel.
-* **Novos arquivos L2 desta etapa:**
-  * `orderbook_core/l2_contract.py` — contrato central de elegibilidade e segregacao diagnostica L2.
-  * `tests/unit/test_l2_hardening.py` — testes de profundidade garantida, epoca de snapshot, anti-loop de resync e invariantes de livro.
-  * `tests/integration/test_l2_e2e_window_pipeline.py` — integracao E2E com transporte Binance simulado ate `window_processor` e `payload_builder_compact`.
-  * `tests/integration/test_l2_ab_isolation.py` — teste comparativo A/B (mesmos trades/janelas, L2 desligado vs experimental com `CONTINUOUS_L2=False`), cobrindo absorcao, zonas, sweep, sinais, `FeatureStore`, `build_compact_payload`, `build_ai_input`, `compress_payload_v3`, `build_semantic_payload_v3` e `guardrail_rewrap`.
-* **Auditoria de consumidores do evento `signal`:** `signal_adapter.py` (paper trading), `FeatureStore`, `export_signals.py` (CSV/MT5), `ai_payload_builder.py`, `payload_compressor_v3.py`, `semantic_payload_builder_v3.py` e `guardrail_rewrap` nao consomem nem vazam `l2_experimental`. `EventSaver`/`EventStore` persistem o dict bruto com `classification="EXPERIMENTAL_NON_ELIGIBLE"` e `diagnostic_only=True` apenas para diagnostico.
-* **Smoke live read-only (`BTCUSDT`, 300 s, harness fora do repo):** `status=PASSED`, `trades_accepted=3900`, `trades_processed=3900`, `trades_dropped=0`, `window_count_final=6`, `signals_written=2`, `l2_applied_events=2878`, `gaps=0`, `resyncs=0`, `reconnects=0`, `age_ms` P50=`53 ms`/P95=`99 ms`/P99=`108 ms`, `isolation_violations=0`. Nas 6 linhas do Parquet gerado: `l2_defense_score=None`, `l2_evidence_used=False`, `l2_evidence_status='NOT_PROVIDED'`, `l2_decision_eligible=False`, `l2_classification='EXPERIMENTAL_NON_ELIGIBLE'`.
-* **Pendencias (nao concluidas):**
-  * Soak prolongado (ex.: 2–6 h) com `event_origin=live_only` e validacao live separada de gaps, resyncs, reconexoes e sweeps (`fault_injected`).
-  * Replays A/B historicos em `tests/integration/test_continuity_replay_ab.py`: artefatos `messages.jsonl` / `reconnect_metadata.json` de 2026-12-12 estao ausentes (apenas `harness/obs_runner.py` existe no diretorio default).
-  * Execucao completa da suite geral sob carga controlada (investigacao anterior isolada nao reproduziu o timeout em `test_trade_buffer_integrity.py` nem o p99 > 500 us em `test_forced_liquidation_benchmark.py`).
+| Caminho | Responsabilidade |
+|---------|------------------|
+| `ESTRUTURA_PASTAS.md` | Mapa resumido da hierarquia de pastas do repositorio. |
+| `config/settings.py` | Parametros globais de configuracao do sistema, incluindo a flag opt-in `ENABLE_CONTINUOUS_L2`. |
+| `orderbook_core/__init__.py` | Exportacoes publicas dos componentes do pacote `orderbook_core`. |
+| `orderbook_core/orderbook.py` | Motor incremental do livro de ofertas L2 com rastreamento de fronteiras de snapshot/poda e profundidade garantida por lado. |
+| `orderbook_core/l2_sync.py` | Maquina de estados de sincronizacao do Diff Depth Binance USD-M Futures (`U`, `u`, `pu`, epocas de snapshot e cooldown de resync). |
+| `orderbook_core/l2_stream.py` | Cliente assincrono de snapshot REST e stream WebSocket Diff Depth para alimentacao do sincronizador L2. |
+| `orderbook_core/microstructure.py` | Calculo de Microprice, serie temporal limitada (`microprice_history`) e OFI multinivel rank-based (`Top 5/10/20`) por janela temporal. |
+| `orderbook_core/l2_runtime.py` | Servico `L2MicrostructureService` e montagem dos payloads L2 continuos, desabilitados (`build_disabled_l2_payload`) e indisponiveis por falha operacional (`build_unavailable_l2_payload`). |
+| `orderbook_core/l2_contract.py` | Contrato central de classificacao de elegibilidade L2 e segregacao diagnostica (`l2_experimental`). |
+| `flow_analyzer/absorption.py` | Detector canonico de absorcao por esforco versus resposta (`effort_response_v2`), persistencia e evidencia L2 elegivel. |
+| `flow_analyzer/core.py` | Orquestracao de metricas continuas de fluxo de trades e calibracao causal de amplitude para absorcao. |
+| `data_processing/data_handler.py` | Construcao de eventos de mercado e metadados informativos de metodo/unidade do indice legado de absorcao (`create_absorption_event`). |
+| `institutional/market_structure.py` | Detector causal de estrutura de mercado (BOS/CHoCH) e Liquidity Sweep com evidencias de fluxo/L2 e follow-through. |
+| `institutional/order_flow_imbalance.py` | Analisador institucional auxiliar de desequilibrio de fluxo de trades (`TradeFlowImbalance`). |
+| `events/event_bus.py` | Barramento assincrono de eventos com preservacao de tipos booleanos e payloads estruturados. |
+| `common/ai_payload_optimizer.py` | Otimizador legado de payload para IA com extracao filtrada por elegibilidade de `abs_idx`. |
+| `market_orchestrator/market_orchestrator.py` | Ciclo de vida do `EnhancedMarketBot`, integracao do `L2MicrostructureService` e enriquecimento de sinais (`_enrich_signal`). |
+| `market_orchestrator/windows/window_processor.py` | Processamento de fechamento de janela, leitura do snapshot L2 e roteamento entre caminho decisorio e diagnostico. |
+| `market_orchestrator/signals/signal_processor.py` | Processamento e enriquecimento contextual de sinais emitidos pelo orquestrador. |
+| `market_orchestrator/analysis/institutional_analytics.py` | Agregador de analises institucionais por janela (estrutura, perfil, zonas e `microprice_dynamics`). |
+| `market_orchestrator/ai/ai_payload_builder.py` | Construtor de payload completo da IA com injecao opcional e elegivel de `microprice_dynamics` em `orderbook_context`. |
+| `market_orchestrator/ai/payload_builder_compact.py` | Construtor do payload compacto da IA com campos L2 elegiveis, `mp_series`, `mp_dyn` (alinhado a serie), `abs_idx` e `abs_cont` fail-closed e motivos de indisponibilidade. |
+| `market_orchestrator/ai/payload_sections/skill_bridge.py` | Ponte de skills analiticas read-only sobre payload compacto (`AbsorptionStrengthSkill` preserva `None` para `abs_cont` ausente e `0.0` valido). |
+| `market_orchestrator/ai/analyzer_qwen.py` | Analisador IA live, filtro de resumo Groq (`_build_groq_payload_summary`, encaminhando absorcao elegivel, metadados de estado/idade L2 e `mp_series`/`mp_dyn` sob `l2_eligible=True`) e prompt alinhado aos campos enviados. |
+| `market_orchestrator/ai/payload_compressor_v3.py` | Compressor v3 de payload para LLM (usado em testes e diagnosticos) com filtragem de elegibilidade decisoria para `abs_idx` e `cont_prob`. |
+| `tests/unit/test_l2_sync.py` | Testes unitarios da maquina de estados de sincronizacao L2. |
+| `tests/unit/test_l2_hardening.py` | Testes unitarios de profundidade garantida, epocas de snapshot, anti-loop de resync e invariantes do livro. |
+| `tests/unit/test_l2_microstructure.py` | Testes unitarios de Microprice e OFI multinivel. |
+| `tests/unit/test_l2_integration_concurrency.py` | Testes unitarios de concorrencia, leitura consistente e ciclo de vida do servico L2. |
+| `tests/unit/test_absorption_unified.py` | Testes unitarios do detector de absorcao `effort_response_v2` e calibracao causal. |
+| `tests/unit/test_market_structure_sweep_flow.py` | Testes unitarios de estrutura de mercado, Liquidity Sweep, rejeicao/follow-through e causalidade. |
+| `tests/unit/test_l2_contracts_round2.py` | Testes unitarios dos contratos de absorcao (`abs_idx`), serie temporal de microprice e falha de snapshot L2. |
+| `tests/integration/test_l2_e2e_window_pipeline.py` | Testes de integracao ponta a ponta do pipeline de janelas com transporte L2 simulado. |
+| `tests/integration/test_l2_ab_isolation.py` | Testes de integracao comparativos A/B de isolamento entre coleta experimental L2 e caminho decisorio/IA. |
+| `tests/integration/test_continuity_replay_ab.py` | Testes de integracao de replay historico A/B de continuidade. |
+| `docs/audit/L2_STATUS_2026-12-29.md` | Relatorio de auditoria com status, resultados de testes, validacoes live/soak e pendencias da frente L2. |
