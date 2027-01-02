@@ -458,6 +458,8 @@ class EnhancedMarketBot:
         # para preservar contratos fail-closed até validação live).
         self.l2_service: Optional[Any] = None
         self._l2_task: Optional[asyncio.Task] = None
+        self._window_l2_snapshot_cache: Dict[int, Dict[str, Any]] = {}
+        self._window_l2_cache_epoch: Optional[int] = None
         if getattr(config, "ENABLE_CONTINUOUS_L2", False):
             try:
                 from orderbook_core.l2_runtime import L2MicrostructureService
@@ -466,6 +468,7 @@ class EnhancedMarketBot:
                     max_depth=int(getattr(config, "L2_MAX_DEPTH", 1000)),
                     update_speed=str(getattr(config, "L2_UPDATE_SPEED", "100ms")),
                 )
+                self.l2_service.register_cache_invalidator(self.clear_window_l2_snapshot_cache)
                 logging.info(f"📘 L2MicrostructureService inicializado (opt-in) para {self.symbol}")
             except Exception as _l2_err:
                 self.l2_service = None
@@ -2748,10 +2751,29 @@ class EnhancedMarketBot:
 
         # Propaga snapshot L2 SOMENTE se decisoriamente elegível pelo contrato.
         # Coleta experimental/desabilitada fica segregada em l2_experimental.
+        # Resultado único por janela: reutiliza o payload já capturado para close_ms
+        # pelo window_processor antes de fazer qualquer nova leitura, exceto se houve
+        # perda de sincronização ou troca de época.
+        _l2_svc_for_cache = getattr(self, "l2_service", None)
+        if _l2_svc_for_cache is not None:
+            _cur_epoch = _l2_svc_for_cache.sync_manager.sync_epoch
+            _cache_epoch = getattr(self, "_window_l2_cache_epoch", None)
+            if (
+                not _l2_svc_for_cache.sync_manager.is_synchronized
+                or (_cache_epoch is not None and _cache_epoch != _cur_epoch)
+            ):
+                self.clear_window_l2_snapshot_cache()
+        _win_l2_cache = getattr(self, "_window_l2_snapshot_cache", None)
+        _cached_l2 = (
+            _win_l2_cache.get(int(close_ms))
+            if (isinstance(_win_l2_cache, dict) and close_ms is not None)
+            else None
+        )
         _l2_payload = (
             signal.get("l2_microstructure")
             or macro_context.get("l2_microstructure")
             or (flow_metrics.get("l2_microstructure") if isinstance(flow_metrics, dict) else None)
+            or _cached_l2
         )
         if (
             _l2_payload is None
@@ -3471,6 +3493,13 @@ class EnhancedMarketBot:
 
             except Exception as e:
                 logging.error(f"Erro ao verificar toques em zonas: {e}")
+
+    def clear_window_l2_snapshot_cache(self) -> None:
+        """Limpa cache por janela L2 em gap, desconexão, reconexão ou troca de época."""
+        _cache = getattr(self, "_window_l2_snapshot_cache", None)
+        if isinstance(_cache, dict):
+            _cache.clear()
+        self._window_l2_cache_epoch = None
 
     def get_l2_microstructure_payload(
         self, now_ms: Optional[int] = None
